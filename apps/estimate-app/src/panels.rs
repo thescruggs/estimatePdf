@@ -1,0 +1,622 @@
+//! The chrome around the sheet: toolbar, sheet list, the takeoff list and its details, dialogs.
+
+use std::path::PathBuf;
+
+use egui::{Align, Align2, Color32, Key, Layout, Modifiers, RichText};
+use takeoff::{scale::Unit, symbol::Rotation};
+
+use crate::{App, Dialog, Scope, Tool, fmt_length};
+
+fn pick_pdfs() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .set_title("Add drawings")
+        .add_filter("PDF drawings", &["pdf"])
+        .pick_files()
+}
+
+fn open_job(app: &mut App) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_title("Open takeoff")
+        .add_filter("Takeoff", &["json"])
+        .pick_file()
+    {
+        app.open_job(&path);
+    }
+}
+
+fn save_as(app: &mut App) -> bool {
+    let picked = rfd::FileDialog::new()
+        .set_title("Save takeoff")
+        .add_filter("Takeoff", &["json"])
+        .set_file_name("takeoff.json")
+        .save_file();
+    picked.is_some_and(|path| app.save_job(&path))
+}
+
+fn save(app: &mut App) -> bool {
+    match app.job_path.clone() {
+        Some(path) => app.save_job(&path),
+        None => save_as(app),
+    }
+}
+
+fn export(app: &mut App) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_title("Export quantities")
+        .add_filter("CSV", &["csv"])
+        .set_file_name("takeoff.csv")
+        .save_file()
+    {
+        app.export_csv(&path);
+    }
+}
+
+pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
+    let dropped: Vec<PathBuf> = ui.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .collect()
+    });
+    if !dropped.is_empty() {
+        let (jobs, pdfs): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        });
+        if let Some(job) = jobs.first() {
+            app.open_job(job);
+        }
+        if !pdfs.is_empty() {
+            app.add_files(&pdfs);
+        }
+    }
+    if app.dialog.is_some() || ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let pressed = |ui: &mut egui::Ui, m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
+    if pressed(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+        || pressed(ui, Modifiers::COMMAND, Key::Y)
+    {
+        app.redo();
+    } else if pressed(ui, Modifiers::COMMAND, Key::Z) {
+        app.undo();
+    }
+    if pressed(ui, Modifiers::COMMAND, Key::S) {
+        save(app);
+    }
+    if pressed(ui, Modifiers::NONE, Key::Escape) {
+        if !app.measure.is_empty() {
+            app.measure.clear();
+        } else if !app.calibrate.is_empty() {
+            app.calibrate.clear();
+        } else if app.selected.is_some() {
+            app.selected = None;
+        } else {
+            app.set_tool(Tool::Select);
+        }
+    }
+    if pressed(ui, Modifiers::NONE, Key::Enter) && app.tool == Tool::Measure {
+        app.finish_measure();
+    }
+    if pressed(ui, Modifiers::NONE, Key::Backspace) {
+        if app.tool == Tool::Measure && !app.measure.is_empty() {
+            app.measure.pop();
+        } else {
+            app.delete_selected();
+        }
+    }
+    if pressed(ui, Modifiers::NONE, Key::Delete) {
+        app.delete_selected();
+    }
+}
+
+pub fn top(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::top("toolbar").show(ui, |ui| {
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            if ui.button("Add drawings…").clicked()
+                && let Some(files) = pick_pdfs()
+            {
+                app.add_files(&files);
+            }
+            if ui.button("Open takeoff…").clicked() {
+                open_job(app);
+            }
+            if ui.button("Save").clicked() {
+                save(app);
+            }
+            if ui.button("Save as…").clicked() {
+                save_as(app);
+            }
+            if ui.button("Export CSV…").clicked() {
+                export(app);
+            }
+            ui.separator();
+            if ui
+                .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+                .clicked()
+            {
+                app.undo();
+            }
+            if ui
+                .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+                .clicked()
+            {
+                app.redo();
+            }
+            ui.separator();
+            if ui.button("Fit").clicked() {
+                app.view.fit();
+            }
+        });
+        ui.horizontal(|ui| {
+            for tool in Tool::ALL {
+                if ui
+                    .selectable_label(app.tool == tool, tool.label())
+                    .on_hover_text(tool.hint())
+                    .clicked()
+                {
+                    app.set_tool(tool);
+                }
+            }
+            if app.tool == Tool::Trace {
+                ui.checkbox(&mut app.trace_whole_style, "Whole line style on the sheet");
+            }
+            ui.separator();
+            scale_controls(app, ui);
+        });
+        ui.add_space(3.0);
+    });
+}
+
+fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
+    let Some(sheet) = app.current else {
+        return;
+    };
+    if app.scale_text_for != Some(sheet) {
+        app.scale_text_for = Some(sheet);
+        app.scale_text = match app
+            .job
+            .sheet(sheet)
+            .and_then(|s| s.scale.as_ref())
+            .map(|s| &s.source)
+        {
+            Some(takeoff::job::ScaleSource::Typed { text }) => text.clone(),
+            _ => String::new(),
+        };
+    }
+    let label = app
+        .job
+        .sheet(sheet)
+        .and_then(|s| s.scale.as_ref())
+        .map(|s| s.label());
+    ui.label("Scale");
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut app.scale_text)
+            .hint_text("1/8in=1ft or 1:100")
+            .desired_width(130.0),
+    );
+    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let text = app.scale_text.clone();
+    if (ui
+        .button("Set")
+        .on_hover_text("Set this sheet's scale")
+        .clicked()
+        || entered)
+        && !text.trim().is_empty()
+    {
+        app.set_scale(&text, Scope::Sheet);
+    }
+    if ui.button("Set all sheets").clicked() && !text.trim().is_empty() {
+        app.set_scale(&text, Scope::All);
+    }
+    match label {
+        Some(l) => ui.label(RichText::new(l).weak()),
+        None => ui.label(
+            RichText::new("no scale: lengths show as inches on the sheet")
+                .color(Color32::from_rgb(200, 120, 0)),
+        ),
+    };
+    ui.separator();
+    ui.label("Report in");
+    let before = app.job.unit;
+    egui::ComboBox::from_id_salt("unit")
+        .width(50.0)
+        .selected_text(app.job.unit.name())
+        .show_ui(ui, |ui| {
+            for unit in [Unit::Ft, Unit::In, Unit::M, Unit::Mm] {
+                ui.selectable_value(&mut app.job.unit, unit, unit.name());
+            }
+        });
+    if app.job.unit != before {
+        app.dirty = true;
+    }
+}
+
+pub fn status(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::bottom("status").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if app.busy() {
+                ui.spinner();
+            }
+            ui.label(&app.status);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(format!("{:.0}%", app.view.zoom * 100.0));
+                if let Some(h) = app.view.hover {
+                    ui.label(format!(
+                        "{:.2}, {:.2} in",
+                        h.point[0] / 72.0,
+                        h.point[1] / 72.0
+                    ));
+                }
+            });
+        });
+    });
+}
+
+pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::left("sheets")
+        .default_size(190.0)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.strong(format!("Sheets ({})", app.job.sheets.len()));
+            ui.separator();
+            let mut show = None;
+            let mut remove = None;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for s in &app.job.sheets {
+                        let row = ui.selectable_label(app.current == Some(s.id), &s.name);
+                        if row.clicked() {
+                            show = Some(s.id);
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Remove sheet").clicked() {
+                                remove = Some(s.id);
+                            }
+                        });
+                        let scale = s
+                            .scale
+                            .as_ref()
+                            .map_or_else(|| "no scale".to_string(), |x| x.label());
+                        ui.label(RichText::new(format!("   {scale}")).small().weak());
+                    }
+                });
+            if let Some(id) = show {
+                app.show_sheet(id);
+            }
+            if let Some(id) = remove {
+                app.edit(|job| {
+                    job.remove_sheet(id);
+                    Ok(())
+                });
+                app.pages.remove(&id);
+                if app.current == Some(id) {
+                    app.current = None;
+                    if let Some(first) = app.job.sheets.first().map(|s| s.id) {
+                        app.show_sheet(first);
+                    }
+                }
+            }
+        });
+}
+
+enum Act {
+    Activate(u64),
+    Delete(u64),
+    Recount(u64),
+    Show(u64),
+}
+
+pub fn items(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::right("items").default_size(300.0).show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.strong("Takeoff");
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("+ Count").on_hover_text("A new symbol to count").clicked() {
+                app.new_count();
+                app.set_tool(Tool::Symbol);
+            }
+            if ui.button("+ Length").on_hover_text("A new size or type of run to measure").clicked() {
+                app.new_length();
+                app.set_tool(Tool::Measure);
+            }
+        });
+        ui.add_space(4.0);
+        let summary = app.job.summary();
+        let unit = app.job.unit;
+        let mut acts: Vec<Act> = Vec::new();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for i in 0..app.job.items.len() {
+                let (id, name, is_count) = {
+                    let item = &app.job.items[i];
+                    (item.id, item.name.clone(), item.is_count())
+                };
+                let total = if is_count {
+                    format!("{} ea", summary.count_total(id))
+                } else {
+                    let (v, missing) = summary.length_total(id);
+                    format!("{}{}", fmt_length(v, unit), if missing > 0 { " +?" } else { "" })
+                };
+                ui.horizontal(|ui| {
+                    let mut color = app.job.items[i].color;
+                    if ui.color_edit_button_srgb(&mut color).changed() {
+                        app.job.items[i].color = color;
+                        app.dirty = true;
+                    }
+                    if ui.selectable_label(app.active == Some(id), &name).clicked() {
+                        acts.push(Act::Activate(id));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if app.counting(id) {
+                            ui.spinner();
+                        }
+                        ui.strong(total);
+                    });
+                });
+            }
+            if app.job.items.is_empty() {
+                ui.label(RichText::new("Nothing yet. Add a count or a length, or choose a tool and click on the sheet.").weak());
+            }
+            ui.add_space(6.0);
+            if let Some(index) = app.active.and_then(|id| app.job.items.iter().position(|i| i.id == id)) {
+                ui.separator();
+                details(app, ui, index, &summary, &mut acts);
+            }
+        });
+        for act in acts {
+            match act {
+                Act::Activate(id) => {
+                    app.active = Some(id);
+                    // Keep the tool usable with the newly active item.
+                    let is_count = app.job.item(id).is_some_and(|i| i.is_count());
+                    match (app.tool, is_count) {
+                        (Tool::Measure | Tool::Trace, true) => app.set_tool(Tool::Count),
+                        (Tool::Symbol | Tool::Count, false) => app.set_tool(Tool::Measure),
+                        _ => {}
+                    }
+                    app.active = Some(id);
+                }
+                Act::Delete(id) => app.remove_item(id),
+                Act::Recount(id) => app.start_count(id),
+                Act::Show(id) => app.show_sheet(id),
+            }
+        }
+    });
+}
+
+fn details(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    index: usize,
+    summary: &takeoff::job::Summary,
+    acts: &mut Vec<Act>,
+) {
+    let id = app.job.items[index].id;
+    let unit = app.job.unit;
+    let mut name = app.job.items[index].name.clone();
+    ui.horizontal(|ui| {
+        ui.label("Name");
+        if ui.text_edit_singleline(&mut name).changed() {
+            app.job.items[index].name = name.clone();
+            app.dirty = true;
+        }
+    });
+    let sheet_names: Vec<(u64, String)> = app
+        .job
+        .sheets
+        .iter()
+        .map(|s| (s.id, s.name.clone()))
+        .collect();
+    let sheet_name = |id: u64| {
+        sheet_names
+            .iter()
+            .find(|s| s.0 == id)
+            .map_or(String::new(), |s| s.1.clone())
+    };
+    let mut changed = false;
+    if let takeoff::job::ItemKind::Count(c) = &mut app.job.items[index].kind {
+        match &mut c.symbol {
+            Some(s) => {
+                ui.label(RichText::new(format!("Symbol picked on {}", sheet_name(s.sheet))).weak());
+                ui.horizontal(|ui| {
+                    ui.label("Tolerance");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut s.tolerance).range(0.1..=3.0).speed(0.02).suffix(" pt"))
+                        .on_hover_text("How far a copy's lines may be from the picked symbol's. Raise it if copies are missed; lower it if look-alikes are counted.")
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Copies may be");
+                    let text = |r: Rotation| match r {
+                        Rotation::Any => "turned any way",
+                        Rotation::RightAngles => "turned by 90°",
+                        Rotation::None => "upright only",
+                    };
+                    egui::ComboBox::from_id_salt("rotation")
+                        .selected_text(text(s.rotation))
+                        .show_ui(ui, |ui| {
+                            for r in [Rotation::Any, Rotation::RightAngles, Rotation::None] {
+                                changed |=
+                                    ui.selectable_value(&mut s.rotation, r, text(r)).changed();
+                            }
+                        });
+                });
+                changed |= ui
+                    .checkbox(&mut s.mirror, "Also count mirror images")
+                    .changed();
+                if ui
+                    .button("Count again")
+                    .on_hover_text(
+                        "Search every sheet again. Your added and removed marks are kept.",
+                    )
+                    .clicked()
+                {
+                    acts.push(Act::Recount(id));
+                }
+            }
+            None => {
+                ui.label(RichText::new("No symbol picked. Choose Pick symbol and drag a box around one, or add marks by hand with Add / remove.").weak());
+            }
+        }
+        ui.add_space(4.0);
+        egui::Grid::new("count-rows")
+            .striped(true)
+            .num_columns(5)
+            .show(ui, |ui| {
+                for h in ["Sheet", "Found", "Added", "Removed", "Total"] {
+                    ui.label(RichText::new(h).small().strong());
+                }
+                ui.end_row();
+                for r in summary.counts.iter().filter(|r| r.item == id) {
+                    if ui.link(sheet_name(r.sheet)).clicked() {
+                        acts.push(Act::Show(r.sheet));
+                    }
+                    ui.label(r.found.to_string());
+                    ui.label(r.added.to_string());
+                    ui.label(r.excluded.to_string());
+                    ui.strong(r.total.to_string());
+                    ui.end_row();
+                }
+                ui.strong("All sheets");
+                ui.label("");
+                ui.label("");
+                ui.label("");
+                ui.strong(summary.count_total(id).to_string());
+                ui.end_row();
+            });
+    } else {
+        egui::Grid::new("length-rows")
+            .striped(true)
+            .num_columns(3)
+            .show(ui, |ui| {
+                for h in ["Sheet", "Runs", "Length"] {
+                    ui.label(RichText::new(h).small().strong());
+                }
+                ui.end_row();
+                for r in summary.lengths.iter().filter(|r| r.item == id) {
+                    if ui.link(sheet_name(r.sheet)).clicked() {
+                        acts.push(Act::Show(r.sheet));
+                    }
+                    ui.label(r.runs.to_string());
+                    match r.length {
+                        Some(v) => ui.strong(fmt_length(v, unit)),
+                        None => ui.label(
+                            RichText::new(format!("{:.2} in on sheet (no scale)", r.points / 72.0))
+                                .color(Color32::from_rgb(200, 120, 0)),
+                        ),
+                    };
+                    ui.end_row();
+                }
+                let (total, missing) = summary.length_total(id);
+                ui.strong("All sheets");
+                ui.label("");
+                ui.strong(fmt_length(total, unit));
+                ui.end_row();
+                if missing > 0 {
+                    ui.end_row();
+                }
+            });
+        if summary.length_total(id).1 > 0 {
+            ui.label(
+                RichText::new("Sheets without a scale are not in the total.")
+                    .small()
+                    .color(Color32::from_rgb(200, 120, 0)),
+            );
+        }
+    }
+    if changed {
+        app.dirty = true;
+    }
+    ui.add_space(8.0);
+    if ui.button("Delete item").clicked() {
+        acts.push(Act::Delete(id));
+    }
+}
+
+pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let Some(mut dialog) = app.dialog.take() else {
+        return;
+    };
+    let mut keep = true;
+    match &mut dialog {
+        Dialog::Calibrate { a, b, text, scope } => {
+            egui::Window::new("Calibrate scale")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("Real distance between the two points:");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("10ft, 25'-6\", 3m")
+                            .desired_width(180.0),
+                    );
+                    if !field.has_focus() && text.is_empty() {
+                        field.request_focus();
+                    }
+                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    ui.label(
+                        RichText::new(format!("A bare number is in {}.", app.job.unit.name()))
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("Apply to");
+                    ui.radio_value(scope, Scope::Sheet, "This sheet");
+                    ui.radio_value(scope, Scope::File, "Every sheet of this PDF");
+                    ui.radio_value(scope, Scope::All, "Every sheet");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if (ui.button("Set scale").clicked() || entered)
+                            && app.apply_calibration(*a, *b, text, *scope)
+                        {
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            app.calibrate.clear();
+                            keep = false;
+                        }
+                    });
+                    if !app.status.is_empty() && keep {
+                        ui.label(RichText::new(&app.status).small().weak());
+                    }
+                });
+        }
+        Dialog::ConfirmClose => {
+            egui::Window::new("Unsaved takeoff")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("Save your changes before closing?");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            keep = false;
+                            if save(app) {
+                                app.allow_close = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        if ui.button("Don't save").clicked() {
+                            keep = false;
+                            app.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+        }
+    }
+    if keep {
+        app.dialog = Some(dialog);
+    }
+}

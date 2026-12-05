@@ -1,0 +1,225 @@
+# estimatePdf (Takeoff)
+
+Quantity takeoff from PDF drawings: pick a symbol and count it on every sheet, correct the count
+by hand, set each sheet's scale, and measure runs of conduit or pipe by size.
+
+It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so counts and
+lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
+can still calibrate and measure them by hand, but symbols on them are not found automatically.
+
+> **Alpha.** Version 0.1.0-alpha.1. Expect rough edges, save often, and check quantities before
+> relying on them.
+
+## Install
+
+Download the archive for your system from the
+[Releases page](https://github.com/thescruggs/estimatePdf/releases). Nothing is installed: unpack
+it and run. Each archive holds the viewer (`estimate-app`), the command-line tool (`estimate`),
+`QUICKSTART.txt` and licence files.
+
+### Windows (64-bit, Windows 10 or later)
+
+1. Download `takeoff-0.1.0-alpha.1-windows-x64.zip`.
+2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\Takeoff`).
+3. Double-click `estimate-app.exe`.
+4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
+   **More info**, then **Run anyway**.
+
+To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
+
+```powershell
+cd C:\Takeoff\takeoff-0.1.0-alpha.1-windows-x64
+.\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
+```
+
+### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
+
+```sh
+tar -xzf takeoff-0.1.0-alpha.1-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.1-linux-x64
+./estimate-app ~/drawings/*.pdf
+```
+
+It needs a working graphics driver (Vulkan or OpenGL) and runs on both Wayland and X11. The
+file-open and save dialogs use the desktop portal (`xdg-desktop-portal`, present on GNOME, KDE and
+most desktops); without it, pass the PDFs on the command line or drop them on the window.
+
+To check a download, compare it with `SHA256SUMS` from the same release:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+## Usage
+
+### 1. Open the drawings
+
+Start `estimate-app`, then choose **Add drawings…** or drop PDFs on the window. Every page of
+every PDF becomes a sheet in the list on the left; click a sheet to show it.
+
+- **Zoom:** scroll the mouse wheel. **Fit** shows the whole sheet.
+- **Pan:** drag with the middle or right mouse button, or hold Space and drag.
+
+### 2. Count a symbol
+
+1. Choose **Pick symbol** and drag a tight box around one copy of the symbol.
+2. It is counted on every sheet. The item appears on the right with its count by sheet.
+3. Rename the item ("Duplex receptacle") and pick its colour in the right-hand panel.
+
+If copies are missed, raise **Tolerance** and press **Count again**; if look-alikes are counted,
+lower it. Copies can be limited to upright or 90° turns, and mirror images can be included.
+
+### 3. Correct the count by hand
+
+Choose **Add / remove** with the count item selected:
+
+- Click a **missed symbol** to add it. It is shown as a ring.
+- Click a **counted symbol** to stop counting it. It is struck out in grey; click again to restore.
+- Click a **ring** to remove it.
+
+Corrections are kept when you press **Count again**.
+
+### 4. Set the scale
+
+Each sheet has its own scale. Either:
+
+- type it in the toolbar (`1/8in=1ft`, `1"=20'`, `1:100`) and press **Set** or **Set all sheets**, or
+- choose **Calibrate**, click the two ends of a known distance (a dimension or the scale bar),
+  type its real length (`10ft`, `25'-6"`, `3m`) and choose this sheet, this PDF or every sheet.
+
+Calibrating is the safer choice when a PDF may have been printed at a different size. A sheet
+without a scale shows lengths as inches on the sheet and is left out of totals, with a warning.
+
+### 5. Measure runs
+
+Press **+ Length** for each size or type ("3/4 in EMT") and select it, then:
+
+- **Measure:** click along the run; double-click or press Enter to finish. Clicks snap to line
+  ends, crossings and lines. The run is highlighted in the item's colour with its length as you
+  draw. Backspace undoes a point, Esc cancels, Shift keeps lines square, Alt turns snapping off.
+- **Trace run:** click a line to take the whole connected run it belongs to, or tick **Whole line
+  style on the sheet** to take every line drawn the same way.
+- **Select:** click a measured run and press Delete to remove it.
+
+### 6. Save and export
+
+- **Save** (Ctrl+S) writes the takeoff as a `.json` file. Keep it beside the drawings: they are
+  then stored by relative path, so the folder can be moved or shared.
+- **Open takeoff…** reopens it, or pass it on the command line: `estimate-app takeoff.json`.
+- **Export CSV…** writes quantities by item and sheet, with totals, for a spreadsheet.
+- **Undo / Redo** (Ctrl+Z, Ctrl+Shift+Z) cover every edit.
+
+## Command line
+
+`estimate` (`estimate.exe` on Windows) runs the engine without the window. It is useful for
+checking what a drawing set is made of before taking it off.
+
+```sh
+# What is each page made of? Vector or scan, line styles, layers, repeated blocks.
+estimate inspect --styles drawings/*.pdf
+
+# The quantities of a takeoff saved by the viewer.
+estimate report takeoff.json
+estimate report takeoff.json --csv quantities.csv
+
+# Count a symbol. The region is the symbol's box on --page of the first file (or --from).
+estimate count drawings/*.pdf --page 2 --region 350,257,376,284 --name relay \
+    --csv out/relay.csv --svg-dir out/overlays
+
+# Length of every line style on every sheet, at a scale.
+estimate length drawings/*.pdf --scale '1/8in=1ft' --csv out/lengths.csv
+
+# Length of everything drawn like the line under a point, or of just that connected run.
+estimate length drawings/E-101.pdf --scale '1/8in=1ft' --pick 412,300 --mode run
+```
+
+Coordinates are **display points**: 1/72 inch, origin at the top-left of the page as shown, y
+down. The viewer's status bar shows the pointer position in inches (multiply by 72).
+`--svg-dir` writes what the engine saw with the hits boxed and numbered; open it beside the PDF
+to check a count. Run `estimate <command> --help` for every option.
+
+## Build from source
+
+You need [Rust](https://rustup.rs) 1.90 or newer. PDF parsing and page display come from
+[PdfCraft](https://github.com/storytold/pdfcraft), used as path dependencies on a checkout at
+`../storytold/pdfcraft` relative to this repository, so clone both like this:
+
+```sh
+mkdir takeoff-src && cd takeoff-src
+git clone https://github.com/thescruggs/estimatePdf
+git clone https://github.com/thescruggs/pdfcraft storytold/pdfcraft
+cd estimatePdf
+cargo test                 # synthetic drawings only; needs no sample files
+cargo build --release      # target/release/estimate-app and target/release/estimate
+```
+
+Last built against PdfCraft commit `2f42c74`. The renderer needs PdfCraft's patched PDF
+libraries, so the workspace `Cargo.toml` repeats its `[patch.crates-io]` entries.
+
+Release archives:
+
+```sh
+# Windows, cross-compiled from Linux (needs mingw-w64 and the Rust target)
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+
+# Linux, built in Debian 12 so the binary runs on older distributions (run from takeoff-src/)
+docker run --rm -v "$PWD":/w -w /w/estimatePdf rust:bookworm cargo build --release --locked
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/takeoff` | The engine. No UI. Page → styled segments, symbol matching, run lengths, scales, SVG overlay. |
+| `apps/estimate-app` | `estimate-app`, the takeoff viewer: count, correct by hand, set scales, measure. |
+| `apps/estimate-cli` | `estimate`, a command line over the engine, for testing on real drawings. |
+| `samples/` | Drawings to test with. Git-ignored: work sets are confidential and web samples aren't ours to redistribute. |
+
+## How it works
+
+**Extraction** interprets each page's content stream (paths, transforms, colour, line width, dash,
+ExtGState, nested Form XObjects, optional-content layers) into segments, each with a *style*:
+paint, colour, width, dash and layer. Curves become a fixed number of chords.
+
+**Symbol counting** takes the segments inside the picked region as a template. A few distinctive
+template segments (the ones whose lengths are rarest on the page) are laid over every page segment
+of the same length; each placement fixes a rotation and position, is slid onto the nearby ink, and
+the rest of the template is then checked point by point against the page's linework. It does not
+depend on how the exporter grouped lines into paths. Command-line options: `--rotation any|right|none`,
+`--mirror`, `--min-score` (how much of the symbol must be there), `--tolerance`,
+`--max-clutter` (reject a hit that has other linework inside it, to tell a bare symbol from a
+busier one that contains it), `--strokes-only`.
+
+**Lengths** are summed per style, counting a line drawn twice once, and converted with the sheet
+scale. A picked run follows touching ends and tees but not crossings.
+
+## Known limits
+
+- **Symbol size must match.** A copy drawn 5% smaller is not found. CAD blocks are normally
+  identical; hand-sized shapes (Word/Visio diagrams) are not. Scale-tolerant matching is next.
+- **Lines converted to filled outlines** (e.g. "Microsoft: Print To PDF") still count as symbols,
+  but have no stroke to measure: lengths need a centreline step that doesn't exist yet.
+- **Dashed lines exploded into separate dashes** measure as ink, not as the run. Needs collinear
+  gap bridging.
+- **One scale per sheet** in the viewer (one per command in the CLI). A detail drawn at another
+  scale on the same sheet needs per-area scales.
+- **Manual marks are points.** They are counted, but not matched to linework.
+- **Whole PDFs are held in memory** while open, and each page is shown from one render of the
+  visible area; very large sets and extreme zoom on E-size sheets are untested.
+- **Plan lengths only.** Drops, risers and stub-ups are not on the sheet.
+- **Conduit size from text tags** (`3/4"C`) is not read; sizes are told apart by style or layer.
+- **Scans**: symbols are not found automatically; calibrate and measure by hand.
+- **Windows build** is cross-compiled and has had little testing on real Windows machines.
+
+## Next
+
+1. Run the viewer and `inspect` on a real work set: do layers survive, are symbols kept as blocks, how are sizes shown?
+2. Scale-tolerant matching, dash bridging, centrelines for outlined lines.
+3. Per-area scales, drop/riser allowances per run, fittings counted from a run's corners.
+4. Move the takeoff panel into the PdfCraft fork if its other tools (markup, compare) are wanted alongside.
+
+## Credits
+
+Built on [PdfCraft](https://github.com/storytold/pdfcraft) (MIT or Apache-2.0); its licence and
+notice files ship in each release archive.

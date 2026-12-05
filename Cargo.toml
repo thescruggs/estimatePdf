@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+takeoff = { path = "crates/takeoff" }
+# PdfCraft's PDF layers, from the local fork (gitProjects/storytold/pdfcraft).
+pdfcraft-cos = { path = "../storytold/pdfcraft/crates/cos" }
+pdfcraft-content = { path = "../storytold/pdfcraft/crates/content" }
+pdfcraft-model = { path = "../storytold/pdfcraft/crates/model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+# viewer (same versions as PdfCraft)
+pdfcraft-render = { path = "../storytold/pdfcraft/crates/render" }
+egui = "0.36"
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }
+rfd = "0.17"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# PdfCraft's renderer needs its patched copies of these (see its vendor/README.md).
+[patch.crates-io]
+hayro-interpret = { path = "../storytold/pdfcraft/vendor/hayro-interpret" }
+hayro = { path = "../storytold/pdfcraft/vendor/hayro" }
+hayro-syntax = { path = "../storytold/pdfcraft/vendor/hayro-syntax" }
+lopdf = { path = "../storytold/pdfcraft/vendor/lopdf" }

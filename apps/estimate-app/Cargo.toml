@@ -1,0 +1,19 @@
+[package]
+name = "estimate-app"
+description = "Takeoff viewer: count symbols and measure runs on PDF drawings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+takeoff = { workspace = true }
+pdfcraft-render = { workspace = true }
+egui = { workspace = true }
+eframe = { workspace = true }
+rfd = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
