@@ -10,6 +10,34 @@ can still calibrate and measure them by hand, but symbols on them are not found 
 > **Alpha.** Version 0.1.0-alpha.4. Expect rough edges, save often, and check quantities before
 > relying on them.
 
+## Screenshots
+
+Each is shown as drawn and with **Dark sheet** on. The drawing is a made-up power plan generated
+by the test suite, not a real project.
+
+| | As drawn | Dark sheet |
+|---|---|---|
+| **Count symbols and tags.** A receptacle and a light fixture picked once and counted everywhere; the tag `LP-1` counted as text. | ![Counting symbols](docs/images/count.png) | ![Counting symbols, dark sheet](docs/images/count-dark.png) |
+| **Zones and count regions.** The legend is marked "not counted"; the conference room is a zone, and the count is broken down by zone. | ![Zones and regions](docs/images/zones.png) | ![Zones and regions, dark sheet](docs/images/zones-dark.png) |
+| **Measure runs.** Runs traced from the linework, one of them named, with the length to order: three conductors, a drop per receptacle and 10% waste. | ![Measuring runs](docs/images/measure.png) | ![Measuring runs, dark sheet](docs/images/measure-dark.png) |
+| **Areas and volumes.** A polygon area with a cut-out and its perimeter, and a slab volume. | ![Areas and volumes](docs/images/areas.png) | ![Areas and volumes, dark sheet](docs/images/areas-dark.png) |
+| **Revisions.** The sheet replaced with its revision: added linework in green, removed in red, each change boxed, and the takeoff kept. | ![A revision compared](docs/images/revision.png) | ![A revision compared, dark sheet](docs/images/revision-dark.png) |
+
+**Find symbols** offers the shapes that repeat, with a picture and a count:
+
+![Find symbols](docs/images/find-symbols.png)
+
+**Export marked PDF** writes a copy of the drawing with the takeoff and a legend on it (shown
+here in another PDF viewer):
+
+![The marked-up PDF](docs/images/marked-pdf.png)
+
+To make these pictures again after a change to the interface:
+
+```sh
+TAKEOFF_README_SHOTS=docs/images cargo test -p estimate-app --test screenshots
+```
+
 ## Install
 
 Download the archive for your system from the
