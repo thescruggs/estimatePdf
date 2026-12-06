@@ -9,6 +9,9 @@
 //! * [`scale`] parses drawing scales (`1/8in=1ft`, `1:100`).
 //! * [`job`] is the saved takeoff: sheets, their scales, counted items with manual corrections,
 //!   and measured runs. [`snap`] snaps a clicked point to the drawing's linework.
+//! * [`text`] reads the page's text: tags to count, sheet numbers, scale notes.
+//! * [`revise`] compares a sheet with its revision; [`markup`] writes the takeoff onto a copy
+//!   of the drawings.
 //! * [`svg`] writes a debugging overlay of the extracted geometry and the results.
 //!
 //! Everything read from a PDF is untrusted: extraction is lenient, bounded, and reports what it
@@ -18,11 +21,14 @@ pub mod discover;
 pub mod extract;
 pub mod grid;
 pub mod job;
+pub mod markup;
+pub mod revise;
 pub mod runs;
 pub mod scale;
 pub mod snap;
 pub mod svg;
 pub mod symbol;
+pub mod text;
 
 #[cfg(test)]
 mod synth;

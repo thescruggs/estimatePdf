@@ -287,6 +287,18 @@ fn a_run_follows_joins_and_tees_but_not_crossings() {
 #[test]
 fn scales() {
     let ft = |s: &str| Scale::parse(s, Unit::Ft).unwrap();
+    // Lengths that would be misread are refused rather than guessed at.
+    use crate::scale::parse_length;
+    assert!(parse_length("-5ft", Unit::Ft).is_none());
+    assert!(parse_length("10m 50", Unit::Ft).is_none());
+    assert!(close(
+        parse_length("5' 6", Unit::Ft).unwrap().0,
+        5.5 * 0.3048
+    ));
+    assert!(close(
+        parse_length("5'-6\"", Unit::Ft).unwrap().0,
+        5.5 * 0.3048
+    ));
     assert!(close(ft("1/8in=1ft").real(72.0), 8.0));
     assert!(close(ft("1\"=20'").real(72.0), 20.0));
     assert!(close(ft("1/4\" = 1'-0\"").real(72.0), 4.0));
@@ -359,7 +371,7 @@ mod job {
     use crate::{
         extract::extract_page,
         job::{ItemKind, Job, MarkEdit, Outline, ScaleSource, Symbol},
-        runs::{RunIndex, TraceOptions, lines},
+        runs::{RunIndex, TraceOptions, length, lines, style_totals},
         scale::Unit,
         snap::{SnapKind, Snapper},
         symbol::{PageIndex, Rotation, find, template_from_region},
@@ -398,6 +410,7 @@ mod job {
                 rotation: Rotation::Any,
                 mirror: false,
                 strokes_only: false,
+                max_clutter: None,
             },
         )
         .unwrap();
@@ -665,6 +678,80 @@ mod job {
     }
 
     #[test]
+    fn a_symbol_in_two_facing_halves_is_found_whole() {
+        use crate::discover::{clusters, discover};
+        // A winding: four humps in a row, 40 long and 6 tall. A transformer is two of them
+        // facing each other across a gap; a lone winding is a coil.
+        let winding = "0 0 m 0 6 l 10 6 l 10 0 l 10 6 l 20 6 l 20 0 l 20 6 l 30 6 l 30 0 l 30 6 l 40 6 l 40 0 l S";
+        let at = |x: f64, y: f64, flip: bool| {
+            let d = if flip { -1 } else { 1 };
+            format!("q 1 0 0 {d} {x} {y} cm {winding} Q\n")
+        };
+        let transformer = |x: f64, y: f64| [at(x, y, false), at(x, y - 4.0, true)].concat();
+        let content = [
+            transformer(50.0, 200.0),
+            transformer(200.0, 120.0),
+            transformer(300.0, 240.0),
+            at(60.0, 60.0, false),
+        ]
+        .concat();
+        let page = extract_page(&pdf(400.0, 300.0, "", "", &content, &[]), 0).unwrap();
+        let pieces = clusters(&page);
+        assert_eq!(pieces.iter().filter(|c| c.paired).count(), 3, "{pieces:?}");
+        assert_eq!(pieces.len(), 4);
+
+        // With two lone coils the coil is a symbol too: 2 of its own, and the six windings
+        // set aside as parts of the transformers. Added as counts, a re-count keeps it at 2.
+        let more = [content.clone(), at(250.0, 40.0, false)].concat();
+        let both = extract_page(&pdf(400.0, 300.0, "", "", &more, &[]), 0).unwrap();
+        let options = crate::symbol::MatchOptions {
+            tolerance: 0.6,
+            min_score: 0.9,
+            rotation: Rotation::Any,
+            mirror: false,
+            max_clutter: None,
+        };
+        let found = discover(&[&both], &options, 40);
+        let counts: Vec<usize> = found.iter().map(|d| d.count()).collect();
+        assert_eq!(counts, vec![3, 2], "{found:?}");
+        let (big, coil) = (&found[0], &found[1]);
+        assert_eq!(coil.inside[0].len(), 6);
+        assert!(coil.inside[0].iter().all(|i| i.1 == big.id));
+        let mut job = Job::new();
+        let sheet = job.add_sheet(Path::new("t.pdf"), 0, "T-1");
+        let item = job.add_count("Coil");
+        let mut all = coil.hits[0].clone();
+        all.extend(coil.inside[0].iter().map(|i| i.0));
+        job.merge_hits(item, sheet, &all).unwrap();
+        for (hit, _) in &coil.inside[0] {
+            assert!(job.exclude_found(item, sheet, hit.center));
+        }
+        assert_eq!(job.summary().count_total(item), 2);
+        let again = find(&PageIndex::new(&both), &coil.template, &options);
+        assert_eq!(again.len(), 8, "the matcher alone finds the windings too");
+        job.merge_hits(item, sheet, &again).unwrap();
+        assert_eq!(job.summary().count_total(item), 2);
+        // A variant copy is kept as a mark of its own through a re-count that misses it.
+        job.add_found_mark(item, sheet, &hit(350.0, 20.0)).unwrap();
+        job.merge_hits(item, sheet, &again).unwrap();
+        assert_eq!(job.summary().count_total(item), 3);
+
+        let options = crate::symbol::MatchOptions {
+            tolerance: 0.6,
+            min_score: 0.9,
+            rotation: Rotation::Any,
+            mirror: false,
+            max_clutter: None,
+        };
+        let found = discover(&[&page], &options, 40);
+        // Three whole transformers; their windings are not offered again as six coils.
+        let counts: Vec<usize> = found.iter().map(|d| d.count()).collect();
+        assert_eq!(counts, vec![3], "{found:?}");
+        let r = found[0].rect;
+        assert!(r[3] - r[1] > 15.0, "both halves: {r:?}");
+    }
+
+    #[test]
     fn areas_and_volumes() {
         let mut job = Job::new();
         let sheet = job.add_sheet(Path::new("s.pdf"), 0, "S-1");
@@ -678,7 +765,7 @@ mod job {
         let rect = Outline::Rect {
             rect: [72.0, 72.0, 216.0, 144.0],
         };
-        let a = job.add_shape(slab, sheet, rect, None).unwrap();
+        let a = job.add_shape(slab, sheet, rect.clone(), None).unwrap();
         // A circle of 1 in radius is 10 ft radius.
         let circle = Outline::Circle {
             center: [300.0, 300.0],
@@ -691,14 +778,19 @@ mod job {
         assert_eq!(s.areas[0].shapes, 2);
 
         // A volume needs a readable, positive height or depth.
-        assert!(job.add_shape(pour, sheet, rect, None).is_err());
-        assert!(job.add_shape(pour, sheet, rect, Some("deep")).is_err());
-        assert!(job.add_shape(pour, sheet, rect, Some("0")).is_err());
-        let v = job.add_shape(pour, sheet, rect, Some("18in")).unwrap();
+        assert!(job.add_shape(pour, sheet, rect.clone(), None).is_err());
+        assert!(
+            job.add_shape(pour, sheet, rect.clone(), Some("deep"))
+                .is_err()
+        );
+        assert!(job.add_shape(pour, sheet, rect.clone(), Some("0")).is_err());
+        let v = job
+            .add_shape(pour, sheet, rect.clone(), Some("18in"))
+            .unwrap();
         // 200 sq ft, 1.5 ft deep.
         assert!(close(job.summary().area_total(pour).0, 300.0));
         // A bare number is in the job's unit.
-        job.add_shape(pour, other, rect, Some("2")).unwrap();
+        job.add_shape(pour, other, rect.clone(), Some("2")).unwrap();
         let (total, missing) = job.summary().area_total(pour);
         assert!(close(total, 300.0) && missing == 1);
         job.set_scale(&[other], "1in=10ft").unwrap();
@@ -710,7 +802,7 @@ mod job {
         };
         assert!(job.add_shape(slab, sheet, flat, None).is_err());
         let emt = job.add_length("EMT");
-        assert!(job.add_shape(emt, sheet, rect, None).is_err());
+        assert!(job.add_shape(emt, sheet, rect.clone(), None).is_err());
 
         // Picking takes the smallest shape under the point; names and the CSV.
         assert_eq!(job.shape_at(sheet, [100.0, 100.0], 1.0), Some((slab, a)));
@@ -732,6 +824,650 @@ mod job {
         assert!(job.remove_shape(slab, a));
         job.remove_sheet(sheet);
         assert!(job.item(slab).unwrap().shapes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn polygons_cut_outs_and_perimeters() {
+        let mut job = Job::new();
+        let sheet = job.add_sheet(Path::new("s.pdf"), 0, "A-1");
+        job.set_scale(&[sheet], "1in=10ft").unwrap();
+        let floor = job.add_area("Floor");
+        // An L-shaped room: a 3 in by 2 in box with a 1 in by 1 in corner missing.
+        let room = Outline::Polygon {
+            points: vec![
+                [72.0, 72.0],
+                [288.0, 72.0],
+                [288.0, 144.0],
+                [216.0, 144.0],
+                [216.0, 216.0],
+                [72.0, 216.0],
+            ],
+        };
+        assert!(close(room.area(), 5.0 * 5184.0));
+        assert!(close(room.perimeter(), 10.0 * 72.0));
+        assert!(room.contains([100.0, 200.0], 0.0));
+        assert!(!room.contains([250.0, 200.0], 0.0), "the missing corner");
+        let id = job.add_shape(floor, sheet, room, None).unwrap();
+        let s = job.summary();
+        assert!(close(s.area_total(floor).0, 500.0));
+        assert!(close(s.perimeter_total(floor), 100.0));
+
+        // A column cut out of it: 0.5 in square, 25 sq ft. The perimeter is the outline's.
+        let column = Outline::Rect {
+            rect: [100.0, 100.0, 136.0, 136.0],
+        };
+        job.add_hole(floor, id, column.clone()).unwrap();
+        let s = job.summary();
+        assert!(close(s.area_total(floor).0, 475.0), "{:?}", s.areas);
+        assert!(close(s.perimeter_total(floor), 100.0));
+        // A click in the cut-out is not a click on the floor.
+        assert_eq!(job.shape_at(sheet, [118.0, 118.0], 0.5), None);
+        assert_eq!(job.shape_at(sheet, [80.0, 200.0], 0.5), Some((floor, id)));
+
+        // A cut-out outside the shape, or as big as it, is refused.
+        let outside = Outline::Circle {
+            center: [250.0, 200.0],
+            radius: 10.0,
+        };
+        assert!(job.add_hole(floor, id, outside).is_err());
+        let huge = Outline::Circle {
+            center: [120.0, 120.0],
+            radius: 400.0,
+        };
+        assert!(job.add_hole(floor, id, huge).is_err());
+        // Fewer than three corners is no polygon.
+        let line = Outline::Polygon {
+            points: vec![[0.0, 0.0], [10.0, 10.0]],
+        };
+        assert!(job.add_shape(floor, sheet, line, None).is_err());
+
+        let csv = job.csv();
+        assert!(csv.contains("Floor,area,TOTAL,475.00,sq ft"), "{csv}");
+        assert!(csv.contains("Floor,perimeter,TOTAL,100.00,ft"), "{csv}");
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back, job);
+        job.clear_holes(floor, id).unwrap();
+        assert!(close(job.summary().area_total(floor).0, 500.0));
+    }
+
+    #[test]
+    fn zones_break_the_quantities_down_and_regions_limit_the_count() {
+        use crate::job::RegionKind;
+        let page = three();
+        let mut job = Job::new();
+        let (item, sheet) = counted(&mut job, &page);
+        assert_eq!(job.summary().count_total(item), 3);
+        assert!(job.summary().zones.is_empty(), "no zones, no breakdown");
+
+        // The sheet is Level 1; its right-hand part is the plant room.
+        job.set_sheet_zone(sheet, " Level 1 ").unwrap();
+        let zone = RegionKind::Zone {
+            name: "Plant room".into(),
+        };
+        let plant = job
+            .add_region(sheet, [200.0, 0.0, 400.0, 300.0], zone)
+            .unwrap();
+        assert_eq!(job.zone_names(), vec!["Level 1", "Plant room"]);
+        assert_eq!(job.zone_at(sheet, [250.0, 200.0]), "Plant room");
+        assert_eq!(job.zone_at(sheet, [50.0, 100.0]), "Level 1");
+        let rows: Vec<(String, f64)> = job
+            .summary()
+            .zones
+            .iter()
+            .map(|z| (z.zone.clone(), z.quantity))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("Level 1".to_string(), 2.0),
+                ("Plant room".to_string(), 1.0)
+            ]
+        );
+        // A run is in the zone its middle is in; an area where its centre is.
+        job.set_scale(&[sheet], "1in=10ft").unwrap();
+        let emt = job.add_length("EMT");
+        job.add_run(emt, sheet, vec![vec![[210.0, 50.0], [354.0, 50.0]]], false)
+            .unwrap();
+        let s = job.summary();
+        let z = s.zones.iter().find(|z| z.item == emt).unwrap();
+        assert_eq!(
+            (z.zone.as_str(), z.kind),
+            ("Plant room", crate::job::Kind::Length)
+        );
+        assert!(close(z.quantity, 20.0));
+        let csv = job.csv();
+        assert!(csv.contains("zone,item,type,quantity,unit,note"), "{csv}");
+        assert!(csv.contains("Plant room,Receptacle,count,1,ea,"), "{csv}");
+        assert!(csv.contains("Plant room,EMT,length,20.00,ft,"), "{csv}");
+        assert!(
+            job.add_region(sheet, [0.0, 0.0, 0.5, 50.0], RegionKind::Exclude)
+                .is_err()
+        );
+        let unnamed = RegionKind::Zone { name: " ".into() };
+        assert!(
+            job.add_region(sheet, [0.0, 0.0, 50.0, 50.0], unnamed)
+                .is_err()
+        );
+
+        // The legend at the left is not to be counted: the symbol found there drops out, but
+        // one added there by hand still counts.
+        let legend = job
+            .add_region(sheet, [30.0, 60.0, 80.0, 120.0], RegionKind::Exclude)
+            .unwrap();
+        let row = job.summary().counts[0].clone();
+        assert_eq!((row.found, row.outside, row.total), (2, 1, 2));
+        assert_eq!(
+            job.toggle_mark(item, sheet, [55.0, 95.0]).unwrap(),
+            MarkEdit::Added
+        );
+        assert_eq!(job.summary().count_total(item), 3);
+        job.toggle_mark(item, sheet, [55.0, 95.0]).unwrap();
+        // Taking the region away brings the found one back.
+        assert!(job.remove_region(legend));
+        assert_eq!(job.summary().count_total(item), 3);
+
+        // Count only in the plant room.
+        job.add_region(sheet, [200.0, 0.0, 400.0, 300.0], RegionKind::Only)
+            .unwrap();
+        let row = job.summary().counts[0].clone();
+        assert_eq!((row.found, row.outside, row.total), (1, 2, 1));
+
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back, job);
+        assert!(job.remove_region(plant));
+        job.remove_sheet(sheet);
+        assert!(job.regions.is_empty());
+    }
+
+    #[test]
+    fn a_measured_length_becomes_a_length_to_order() {
+        let page = three();
+        let mut job = Job::new();
+        let (boxes, sheet) = counted(&mut job, &page);
+        job.set_scale(&[sheet], "1in=10ft").unwrap();
+        let wire = job.add_length("#12 THHN");
+        job.add_run(wire, sheet, vec![vec![[0.0, 0.0], [72.0, 0.0]]], false)
+            .unwrap();
+        job.add_run(wire, sheet, vec![vec![[0.0, 9.0], [144.0, 9.0]]], false)
+            .unwrap();
+        // Nothing set: to order is what was measured, and the CSV says nothing more.
+        let s = job.summary();
+        assert!(close(s.length_total(wire).0, 30.0));
+        assert!(close(s.order_total(wire), 30.0));
+        assert!(!job.csv().contains("length to order"));
+
+        // An 8 ft drop at both ends of each run and one per box (3), three conductors, 10%
+        // waste: (30 + 8 x (2 x 2 + 3)) x 3 x 1.1.
+        let drop = job.parse_depth("8ft").unwrap();
+        match &mut job.item_mut(wire).unwrap().kind {
+            ItemKind::Length(l) => {
+                l.drop = Some(drop);
+                l.drops_per_run = 2;
+                l.drop_for = Some(boxes);
+                l.multiplier = 3.0;
+                l.waste = 10.0;
+            }
+            _ => unreachable!(),
+        }
+        let s = job.summary();
+        assert!(close(s.length_total(wire).0, 30.0), "measured is unchanged");
+        assert!(close(s.order_total(wire), (30.0 + 8.0 * 7.0) * 3.0 * 1.1));
+        let csv = job.csv();
+        assert!(csv.contains("#12 THHN,length,TOTAL,30.00,ft"), "{csv}");
+        assert!(
+            csv.contains("#12 THHN,length to order,TOTAL,283.80,ft,,,,\"measured 30.00 ft, 2 x 8ft per run, 8ft per Receptacle, x 3, + 10% waste\""),
+            "{csv}"
+        );
+        // Boxes counted on a sheet with none of the wire's runs add their drops too.
+        let other = job.add_sheet(Path::new("/set/e102.pdf"), 0, "E-102");
+        job.toggle_mark(boxes, other, [10.0, 10.0]).unwrap();
+        let s = job.summary();
+        assert!(
+            close(s.order_total(wire), (30.0 + 8.0 * 8.0) * 3.0 * 1.1),
+            "{:?}",
+            s.lengths
+        );
+        assert!(close(s.length_total(wire).0, 30.0) && s.length_total(wire).1 == 0);
+        job.remove_sheet(other);
+        // A drop that can't be read as a length adds nothing and is not an extra.
+        let unread = crate::job::LengthItem {
+            drop: Some(crate::job::Depth {
+                text: "8f".into(),
+                meters: 0.0,
+            }),
+            drops_per_run: 2,
+            ..Default::default()
+        };
+        assert!(!unread.has_extras());
+        // A removed symbol no longer adds its drop.
+        let first = job.item(boxes).unwrap().count().unwrap().marks[0].at;
+        job.toggle_mark(boxes, sheet, first).unwrap();
+        assert!(close(
+            job.summary().order_total(wire),
+            (30.0 + 8.0 * 6.0) * 3.0 * 1.1
+        ));
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back, job);
+        // A job saved before these existed still loads, with nothing added.
+        let old: crate::job::LengthItem = serde_json::from_str("{\"runs\":[]}").unwrap();
+        assert!(!old.has_extras() && old.multiplier == 1.0);
+    }
+
+    const FONT: &str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+
+    fn lettered(extra: &str) -> crate::Page {
+        let content = format!(
+            "BT /F1 8 Tf 1 0 0 1 50 250 Tm (LP-1) Tj ET\n\
+             BT /F1 8 Tf 1 0 0 1 150 250 Tm (LP-1 AND LP-12) Tj ET\n\
+             BT /F1 8 Tf 1 0 0 1 50 150 Tm (lp-1) Tj ET\n\
+             BT /F1 6 Tf 1 0 0 1 60 100 Tm (M-2) Tj ET\n\
+             BT /F1 6 Tf 1 0 0 1 250 30 Tm (SCALE: 1/8\" = 1'-0\") Tj ET\n\
+             BT /F1 18 Tf 1 0 0 1 330 12 Tm (E-101) Tj ET\n\
+             10 10 m 390 10 l S\n{extra}"
+        );
+        extract_page(&pdf(400.0, 300.0, "", FONT, &content, &[]), 0).unwrap()
+    }
+
+    #[test]
+    fn text_is_counted_and_the_title_block_is_read() {
+        use crate::{
+            job::TextQuery,
+            text::{find_text, scale_notes, sheet_number},
+        };
+        let page = lettered("");
+        assert_eq!(page.texts.len(), 6, "{:?}", page.texts);
+        // In display space: the first tag is written 250 up a 300-high page.
+        let first = &page.texts[0];
+        assert_eq!(first.text, "LP-1");
+        assert!(first.rect[0] >= 49.0 && first.rect[3] <= 52.0 && first.rect[1] >= 40.0);
+
+        // Whole tags only: LP-12 is not LP-1; case doesn't matter.
+        let query = |text: &str, whole_word| TextQuery {
+            text: text.into(),
+            whole_word,
+        };
+        let hits = find_text(&page, &query("LP-1", true));
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert_eq!(find_text(&page, &query("LP-1", false)).len(), 4);
+        assert_eq!(find_text(&page, &query("nothing", true)).len(), 0);
+        // A hit inside a longer line is the part of the line it takes up.
+        let part = hits[1].rect;
+        let line = page.texts[1].rect;
+        assert!(part[0] == line[0] && part[2] < line[0] + (line[2] - line[0]) / 2.0);
+
+        // As a count item.
+        let mut job = Job::new();
+        let sheet = job.add_sheet(Path::new("e.pdf"), 0, "p1");
+        let item = job.add_count("LP-1");
+        assert!(job.set_text(item, query("  ", true)).is_err());
+        job.set_text(item, query(" LP-1 ", true)).unwrap();
+        let q = job
+            .item(item)
+            .unwrap()
+            .count()
+            .unwrap()
+            .text
+            .clone()
+            .unwrap();
+        job.merge_hits(item, sheet, &find_text(&page, &q)).unwrap();
+        assert_eq!(job.summary().count_total(item), 3);
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back, job);
+
+        // The big number at the bottom right is the sheet; the tag in the drawing is not.
+        assert_eq!(sheet_number(&page).as_deref(), Some("E-101"));
+        assert_eq!(scale_notes(&page, Unit::Ft), vec!["1/8\" = 1'-0\""]);
+        job.set_scale(&[sheet], &scale_notes(&page, Unit::Ft)[0])
+            .unwrap();
+        assert!(close(job.real(sheet, 9.0).unwrap(), 1.0));
+        // A sheet without text has neither.
+        let bare = three();
+        assert_eq!(sheet_number(&bare), None);
+        assert!(scale_notes(&bare, Unit::Ft).is_empty());
+    }
+
+    #[test]
+    fn a_revision_is_compared_with_the_drawing_it_replaces() {
+        use crate::revise::{affected, diff};
+        let old = three();
+        // The revision: the third symbol is gone, a new line is drawn, and the first two
+        // symbols are as they were (one of them drawn in a different order).
+        let content = [
+            placed(
+                "5 0 m 5 -8 l S 0 0 10 10 re S 0 0 m 10 10 l S",
+                50.0,
+                200.0,
+                0.0,
+            ),
+            placed(SYMBOL, 150.0, 200.0, 90.0),
+            "300 250 m 380 250 l S\n".to_string(),
+        ]
+        .concat();
+        let new = extract_page(&pdf(400.0, 300.0, "", "", &content, &[]), 0).unwrap();
+        assert!(diff(&old, &old, 0.5).is_empty());
+        let d = diff(&old, &new, 0.5);
+        assert_eq!((d.added.len(), d.removed.len()), (1, 6), "{d:?}");
+        assert_eq!(d.boxes.len(), 2, "{:?}", d.boxes);
+        assert!(
+            d.touches([255.0, 195.0, 260.0, 200.0]),
+            "where the symbol was"
+        );
+        assert!(
+            !d.touches([40.0, 80.0, 70.0, 110.0]),
+            "the first symbol is unchanged"
+        );
+
+        // The takeoff moves to the revision: the count keeps its marks, and the one that sat
+        // on the removed symbol is the one to check.
+        let mut job = Job::new();
+        let (item, sheet) = counted(&mut job, &old);
+        assert_eq!(affected(&job, sheet, &d), 1);
+        job.revise_sheet(sheet, Path::new("/set/e101-rev1.pdf"), 0)
+            .unwrap();
+        let s = job.sheet(sheet).unwrap();
+        assert_eq!(s.file, Path::new("/set/e101-rev1.pdf"));
+        assert_eq!(
+            s.previous.as_ref().unwrap().file,
+            Path::new("/set/e101.pdf")
+        );
+        assert_eq!(
+            job.summary().count_total(item),
+            3,
+            "until it is counted again"
+        );
+        // Counting again on the revision finds the two that are left.
+        let symbol = job
+            .item(item)
+            .unwrap()
+            .count()
+            .unwrap()
+            .symbol
+            .clone()
+            .unwrap();
+        let hits = find(&PageIndex::new(&new), &symbol.template, &symbol.options());
+        job.merge_hits(item, sheet, &hits).unwrap();
+        assert_eq!(job.summary().count_total(item), 2);
+        assert!(
+            job.revise_sheet(sheet, Path::new("/set/e101-rev1.pdf"), 0)
+                .is_err()
+        );
+
+        // A gap cut out of a line is a change, though both of the line's ends are still there.
+        let line =
+            |content: &str| extract_page(&pdf(400.0, 300.0, "", "", content, &[]), 0).unwrap();
+        let whole = line("100 100 m 300 100 l S");
+        let cut = line("100 100 m 220 100 l S 260 100 m 300 100 l S");
+        let d = diff(&whole, &cut, 0.5);
+        assert_eq!((d.added.len(), d.removed.len(), d.boxes.len()), (0, 1, 1));
+        assert!(diff(&cut, &whole, 0.5).added.len() == 1);
+
+        // Text that changed is a change too.
+        let d = diff(
+            &lettered(""),
+            &lettered("BT /F1 8 Tf 1 0 0 1 200 200 Tm (NEW) Tj ET"),
+            0.5,
+        );
+        assert_eq!(
+            (d.added_text.len(), d.removed_text.len(), d.boxes.len()),
+            (1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn the_takeoff_is_drawn_onto_a_copy_of_the_drawing() {
+        let content = [
+            placed(SYMBOL, 50.0, 200.0, 0.0),
+            placed(SYMBOL, 150.0, 200.0, 90.0),
+            placed(SYMBOL, 250.0, 100.0, 0.0),
+        ]
+        .concat();
+        let doc = pdf(400.0, 300.0, "/Rotate 90", "", &content, &[]);
+        let dir = std::env::temp_dir().join(format!("takeoff-markup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("e101.pdf");
+        std::fs::write(&file, doc.bytes().as_slice()).unwrap();
+        let page = extract_page(&doc, 0).unwrap();
+
+        let mut job = Job::new();
+        let sheet = job.add_sheet(&file, 0, "E-101");
+        job.set_scale(&[sheet], "1in=10ft").unwrap();
+        let item = job.add_count("Receptacle");
+        // Hand marks at the three symbols as the rotated page shows them.
+        let before = page.segments.len();
+        for at in [[100.0, 55.0], [100.0, 150.0], [200.0, 255.0]] {
+            job.toggle_mark(item, sheet, at).unwrap();
+        }
+        let emt = job.add_length("EMT");
+        job.add_run(emt, sheet, vec![vec![[20.0, 20.0], [20.0, 164.0]]], false)
+            .unwrap();
+        let slab = job.add_area("Slab");
+        let pad = Outline::Rect {
+            rect: [150.0, 300.0, 250.0, 380.0],
+        };
+        let id = job.add_shape(slab, sheet, pad, None).unwrap();
+        let hole = Outline::Circle {
+            center: [200.0, 340.0],
+            radius: 10.0,
+        };
+        job.add_hole(slab, id, hole).unwrap();
+
+        let written = crate::markup::export(&job, &dir).unwrap();
+        assert_eq!(written, vec![dir.join("e101-takeoff.pdf")]);
+        // The original is untouched; the copy has the marks where the viewer shows them.
+        assert_eq!(std::fs::read(&file).unwrap(), doc.bytes().as_slice());
+        let marked = extract_page(&crate::open(&written[0]).unwrap(), 0).unwrap();
+        assert_eq!((marked.width, marked.height), (page.width, page.height));
+        assert!(
+            marked.segments.len() > before + 12,
+            "{}",
+            marked.segments.len()
+        );
+        let run = marked
+            .segments
+            .iter()
+            .any(|s| (s.a[0] - 20.0).abs() < 0.01 && (s.length() - 144.0).abs() < 0.01);
+        assert!(run, "the run is drawn where it was measured");
+        let texts: Vec<&str> = marked.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.contains(&"Takeoff: E-101"), "{texts:?}");
+        assert!(texts.contains(&"Receptacle: 3 ea"), "{texts:?}");
+        // A name outside ASCII survives, and a source drawing is never written over.
+        job.rename_item(emt, "Câble 3×2,5").unwrap();
+        let again = crate::markup::marked(&job, &file).unwrap();
+        let doc = pdfcraft_cos::Document::open(std::sync::Arc::new(again)).unwrap();
+        let named = extract_page(&doc, 0).unwrap();
+        assert!(
+            named
+                .texts
+                .iter()
+                .any(|t| t.text == "Câble 3×2,5: 20.00 ft"),
+            "{:?}",
+            named.texts
+        );
+        job.rename_item(emt, "EMT").unwrap();
+        let clash = job.add_sheet(&dir.join("e101-takeoff.pdf"), 0, "copy");
+        assert!(crate::markup::export(&job, &dir).is_err());
+        job.remove_sheet(clash);
+        assert!(texts.contains(&"EMT: 20.00 ft"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Slab: ")), "{texts:?}");
+        // The legend reads the right way up at the top left of the sheet as shown.
+        let title = marked
+            .texts
+            .iter()
+            .find(|t| t.text == "Takeoff: E-101")
+            .unwrap();
+        assert!(
+            title.rect[0] < 30.0 && title.rect[1] < 30.0,
+            "{:?}",
+            title.rect
+        );
+        assert!(title.rect[2] - title.rect[0] > title.rect[3] - title.rect[1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn hit(x: f64, y: f64) -> crate::symbol::Hit {
+        crate::symbol::Hit {
+            center: [x, y],
+            rect: [x - 4.0, y - 4.0, x + 4.0, y + 4.0],
+            angle: 0.0,
+            mirrored: false,
+            score: 1.0,
+            clutter: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_correction_applies_to_the_nearest_mark_only() {
+        let mut job = Job::new();
+        let sheet = job.add_sheet(Path::new("e.pdf"), 0, "E-1");
+        let item = job.add_count("Tag");
+        // Two hits 5 points apart: closer than the reach of a click.
+        let hits = [hit(100.0, 100.0), hit(105.0, 100.0), hit(300.0, 100.0)];
+        job.merge_hits(item, sheet, &hits).unwrap();
+        assert_eq!(
+            job.toggle_mark(item, sheet, [99.0, 100.0]).unwrap(),
+            MarkEdit::Excluded
+        );
+        assert_eq!(job.summary().count_total(item), 2);
+        // Counting again leaves the neighbour counted.
+        job.merge_hits(item, sheet, &hits).unwrap();
+        assert_eq!(job.summary().count_total(item), 2);
+
+        // A found hit that was nudged: its unseen original must not catch the next click.
+        let far = job
+            .item(item)
+            .unwrap()
+            .count()
+            .unwrap()
+            .marks
+            .iter()
+            .find(|m| m.at == [300.0, 100.0])
+            .unwrap()
+            .id;
+        job.move_mark(item, far, [303.0, 100.0]).unwrap();
+        assert_eq!(job.summary().count_total(item), 2);
+        assert_eq!(
+            job.toggle_mark(item, sheet, [301.0, 100.0]).unwrap(),
+            MarkEdit::Removed
+        );
+        assert_eq!(job.summary().count_total(item), 1);
+        // Hits for a sheet that is gone are refused, not kept as marks nobody can see.
+        job.remove_sheet(sheet);
+        assert!(job.merge_hits(item, sheet, &hits).is_err());
+    }
+
+    #[test]
+    fn shapes_that_would_give_a_wrong_area_are_refused() {
+        let mut job = Job::new();
+        let sheet = job.add_sheet(Path::new("s.pdf"), 0, "A-1");
+        let floor = job.add_area("Floor");
+        // A bow-tie: its sides cross, and the shoelace area would be nothing.
+        let bow = Outline::Polygon {
+            points: vec![[0.0, 0.0], [100.0, 100.0], [100.0, 0.0], [0.0, 100.0]],
+        };
+        assert!(bow.crosses_itself());
+        assert!(job.add_shape(floor, sheet, bow, None).is_err());
+        let room = Outline::Rect {
+            rect: [0.0, 0.0, 200.0, 100.0],
+        };
+        let id = job.add_shape(floor, sheet, room, None).unwrap();
+        // A cut-out that sticks out of the area, and one that overlaps another.
+        let half_out = Outline::Rect {
+            rect: [150.0, 20.0, 250.0, 60.0],
+        };
+        assert!(job.add_hole(floor, id, half_out).is_err());
+        let first = Outline::Rect {
+            rect: [20.0, 20.0, 60.0, 60.0],
+        };
+        job.add_hole(floor, id, first).unwrap();
+        let over = Outline::Circle {
+            center: [60.0, 60.0],
+            radius: 15.0,
+        };
+        assert!(job.add_hole(floor, id, over).is_err());
+        let clear = Outline::Circle {
+            center: [150.0, 50.0],
+            radius: 15.0,
+        };
+        job.add_hole(floor, id, clear).unwrap();
+        let s = &job.item(floor).unwrap().shapes().unwrap()[0];
+        assert!(close(
+            s.area(),
+            20_000.0 - 1600.0 - std::f64::consts::PI * 225.0
+        ));
+    }
+
+    #[test]
+    fn what_the_sheet_does_not_show_is_not_taken_off() {
+        use crate::synth::pdf_with_catalog;
+        // A layer switched off, a line cropped away, and a line that crosses the crop edge.
+        let content = "/OC /L1 BDC 10 10 m 50 10 l S EMC\n\
+                       /OC /L2 BDC 10 30 m 50 30 l S EMC\n\
+                       300 50 m 380 50 l S\n150 70 m 250 70 l S\n";
+        let doc = pdf_with_catalog(
+            "/OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [5 0 R] >> >>",
+            400.0,
+            300.0,
+            "/CropBox [0 0 200 300]",
+            "/Properties << /L1 5 0 R /L2 6 0 R >>",
+            content,
+            &[
+                "<< /Type /OCG /Name (Demolition) >>".to_string(),
+                "<< /Type /OCG /Name (Power) >>".to_string(),
+            ],
+        );
+        let page = extract_page(&doc, 0).unwrap();
+        assert_eq!(page.width, 200.0);
+        let ys: Vec<f64> = page.segments.iter().map(|s| s.a[1]).collect();
+        assert_eq!(ys, vec![270.0, 230.0], "{:?}", page.segments);
+        assert!(close(
+            style_totals(&page).iter().map(|t| t.length).sum::<f64>(),
+            140.0
+        ));
+
+        // A line outside the clipping path, one that crosses it, one drawn after the clip is
+        // lifted, and a line "erased" in white.
+        let content = "q 0 0 100 100 re W n 150 50 m 190 50 l S 50 60 m 150 60 l S Q\n\
+                       150 70 m 190 70 l S\n1 1 1 RG 10 80 m 90 80 l S\n";
+        let page = extract_page(&pdf(400.0, 300.0, "", "", content, &[]), 0).unwrap();
+        let ys: Vec<f64> = page.segments.iter().map(|s| s.a[1]).collect();
+        assert_eq!(ys, vec![240.0, 230.0], "{:?}", page.segments);
+        // On a sheet drawn on black, white lines are the drawing.
+        let dark = format!("0 0 0 rg 0 0 400 300 re f\n{content}");
+        let page = extract_page(&pdf(400.0, 300.0, "", "", &dark, &[]), 0).unwrap();
+        assert_eq!(page.segments.len(), 4 + 3);
+        // A form shows nothing outside its bounding box.
+        let form = crate::synth::stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 20 20]",
+            "5 5 m 15 5 l S 50 5 m 80 5 l S",
+        );
+        let page = extract_page(
+            &pdf(
+                400.0,
+                300.0,
+                "",
+                "/XObject << /F 5 0 R >>",
+                "/F Do",
+                &[form],
+            ),
+            0,
+        )
+        .unwrap();
+        assert_eq!(page.segments.len(), 1);
+    }
+
+    #[test]
+    fn lines_drawn_over_one_another_are_measured_once() {
+        // 0..100 and 50..150 on one line, the first drawn twice, and a separate line that only
+        // meets the end.
+        let content =
+            "10 50 m 110 50 l S 10 50 m 110 50 l S 60 50 m 160 50 l S 160 50 m 160 90 l S";
+        let page = extract_page(&pdf(400.0, 300.0, "", "", content, &[]), 0).unwrap();
+        assert_eq!(page.segments.len(), 4);
+        assert!(close(length(&page, 0..4), 150.0 + 40.0));
+        let run = lines(&page, 0..4);
+        assert_eq!(run.len(), 2, "{run:?}");
+        assert_eq!(run[0], [[10.0, 250.0], [160.0, 250.0]]);
+        assert!(close(style_totals(&page)[0].length, 190.0));
     }
 
     #[test]

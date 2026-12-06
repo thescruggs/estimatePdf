@@ -4,25 +4,17 @@
 use std::path::PathBuf;
 
 use egui_kittest::{Harness, kittest::Queryable};
-use estimate_app::{App, Dialog, Mode, Named, Scope, ShapeKind, Tool};
+use estimate_app::{App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool};
 use takeoff::job::Kind;
 
-/// One 400×300 page: three copies of a symbol (a box with a diagonal and a tail), an L-shaped
-/// run, and a 72-point dimension line.
-fn drawing() -> Vec<u8> {
-    let symbol = "0 0 10 10 re S 0 0 m 10 10 l S 5 0 m 5 -8 l S";
-    let at = |x: f64, y: f64| format!("q 1 0 0 1 {x} {y} cm {symbol} Q\n");
-    let content = format!(
-        "{}{}{}0.5 w 40 60 m 240 60 l 240 150 l S 300 40 m 372 40 l S",
-        at(50.0, 200.0),
-        at(150.0, 200.0),
-        at(250.0, 220.0)
-    );
+/// A one-page 400×300 PDF with the given resources and content.
+fn pdf_bytes(resources: &str, content: &str) -> Vec<u8> {
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Contents 4 0 R >>"
-            .to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << {resources} >> /Contents 4 0 R >>"
+        ),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
             content.len()
@@ -49,6 +41,46 @@ fn drawing() -> Vec<u8> {
     out
 }
 
+const SYMBOL: &str = "0 0 10 10 re S 0 0 m 10 10 l S 5 0 m 5 -8 l S";
+
+fn symbol_at(x: f64, y: f64) -> String {
+    format!("q 1 0 0 1 {x} {y} cm {SYMBOL} Q\n")
+}
+
+/// One 400×300 page: three copies of a symbol (a box with a diagonal and a tail), an L-shaped
+/// run, and a 72-point dimension line.
+fn drawing() -> Vec<u8> {
+    let content = format!(
+        "{}{}{}0.5 w 40 60 m 240 60 l 240 150 l S 300 40 m 372 40 l S",
+        symbol_at(50.0, 200.0),
+        symbol_at(150.0, 200.0),
+        symbol_at(250.0, 220.0)
+    );
+    pdf_bytes("", &content)
+}
+
+/// The same sheet with lettering: two `LP-1` tags, a scale note and a sheet number in the
+/// corner. As a revision, the third symbol is gone and a line is new.
+fn lettered(revision: bool) -> Vec<u8> {
+    let font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let third = if revision {
+        "300 150 m 380 150 l S\n".to_string()
+    } else {
+        symbol_at(250.0, 220.0)
+    };
+    let content = format!(
+        "{}{}{third}0.5 w 40 60 m 240 60 l 240 150 l S\n\
+         BT /F1 8 Tf 1 0 0 1 300 270 Tm (LP-1) Tj ET\n\
+         BT /F1 8 Tf 1 0 0 1 340 270 Tm (LP-1) Tj ET\n\
+         BT /F1 8 Tf 1 0 0 1 300 255 Tm (LP-12) Tj ET\n\
+         BT /F1 6 Tf 1 0 0 1 230 8 Tm (SCALE: 1\" = 10') Tj ET\n\
+         BT /F1 14 Tf 1 0 0 1 340 8 Tm (E-101) Tj ET\n",
+        symbol_at(50.0, 200.0),
+        symbol_at(150.0, 200.0),
+    );
+    pdf_bytes(font, &content)
+}
+
 fn settle(h: &mut Harness<'static, App>, what: &str, done: impl Fn(&App) -> bool) {
     for _ in 0..400 {
         h.run_steps(2);
@@ -72,6 +104,18 @@ fn click(h: &mut Harness<'static, App>, p: [f64; 2]) {
     h.drag_at(pos);
     h.run_steps(1);
     h.drop_at(pos);
+    h.run_steps(2);
+}
+
+fn drag(h: &mut Harness<'static, App>, a: [f64; 2], b: [f64; 2]) {
+    let (a, b) = (screen(h, a), screen(h, b));
+    h.hover_at(a);
+    h.run_steps(1);
+    h.drag_at(a);
+    h.run_steps(1);
+    h.hover_at(b);
+    h.run_steps(2);
+    h.drop_at(b);
     h.run_steps(2);
 }
 
@@ -312,7 +356,7 @@ fn count_correct_calibrate_and_measure() {
     click(&mut h, [100.0, 150.0]);
     click(&mut h, [100.0, 170.0]);
     let outline = match &h.state().dialog {
-        Some(Dialog::Depth { outline, .. }) => *outline,
+        Some(Dialog::Depth { outline, .. }) => outline.clone(),
         _ => panic!("the height or depth should be asked for"),
     };
     h.run_steps(2);
@@ -397,6 +441,414 @@ fn count_correct_calibrate_and_measure() {
     h.state_mut().open_job(&job);
     assert_eq!(h.state().job, saved);
     assert_eq!(h.state().current, Some(sheet));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn polygons_regions_text_and_revisions() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ui2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("set.pdf");
+    std::fs::write(&pdf, lettered(false)).unwrap();
+    let revised = dir.join("set-rev1.pdf");
+    std::fs::write(&revised, lettered(true)).unwrap();
+
+    let file = pdf.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&[file]);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    let sheet = h.state().current.unwrap();
+
+    // The scale written on the sheet is offered, one click away. 72 points are then 10 ft.
+    assert_eq!(h.state().page().unwrap().scales, vec!["1\" = 10'"]);
+    h.get_by_label("Use 1\" = 10'").click();
+    h.run_steps(3);
+    let real = h.state().job.real(sheet, 72.0).unwrap();
+    assert!((real - 10.0).abs() < 1e-9, "{real}");
+
+    // The sheet number in the title block is offered as the sheet's name.
+    assert_eq!(h.state().job.sheet(sheet).unwrap().name, "set");
+    h.get_by_label("Name from title blocks").click();
+    settle(&mut h, "the title blocks", |a| !a.naming());
+    match &h.state().dialog {
+        Some(Dialog::Names { list }) => assert_eq!(list[0].new, "E-101"),
+        _ => panic!("sheet names should be offered: {}", h.state().status),
+    }
+    h.run_steps(2);
+    shot(&mut h, "20-names");
+    h.get_by_label("Rename 1").click();
+    h.run_steps(3);
+    assert_eq!(h.state().job.sheet(sheet).unwrap().name, "E-101");
+
+    // A polygon: four corners, closed by clicking the first again. 80 by 80 points is
+    // 11.11 ft square.
+    h.get_by_label("Measure: line ⏷").click();
+    h.run_steps(3);
+    h.get_by_label("Area ⏵").click();
+    h.run_steps(3);
+    h.get_by_label("Polygon").click();
+    h.run_steps(3);
+    assert_eq!(h.state().mode, Mode::Area(ShapeKind::Polygon));
+    for p in [
+        [280.0, 120.0],
+        [360.0, 120.0],
+        [360.0, 200.0],
+        [280.0, 200.0],
+    ] {
+        click(&mut h, p);
+    }
+    assert_eq!(h.state().measure.len(), 4);
+    shot(&mut h, "21-polygon");
+    click(&mut h, [280.0, 120.0]);
+    assert!(h.state().measure.is_empty(), "{}", h.state().status);
+    let area = h.state().active.unwrap();
+    assert_eq!(h.state().job.item(area).unwrap().what(), Kind::Area);
+    let total = h.state().job.summary().area_total(area).0;
+    assert!((total - 123.46).abs() < 0.3, "{total} {}", h.state().status);
+    let around = h.state().job.summary().perimeter_total(area);
+    assert!((around - 44.44).abs() < 0.2, "{around}");
+    // Enter finishes a polygon too; two corners are not enough.
+    click(&mut h, [20.0, 20.0]);
+    click(&mut h, [40.0, 20.0]);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().measure.len(), 2, "{}", h.state().status);
+    click(&mut h, [40.0, 40.0]);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().job.item(area).unwrap().shapes().unwrap().len(), 2);
+    h.state_mut().undo();
+
+    // A cut-out drawn inside it comes off: 40 by 40 points is 30.86 sq ft.
+    h.state_mut().set_mode(Mode::Cutout(ShapeKind::Rectangle));
+    click(&mut h, [300.0, 140.0]);
+    click(&mut h, [340.0, 180.0]);
+    let total = h.state().job.summary().area_total(area).0;
+    assert!((total - 92.6).abs() < 0.3, "{total} {}", h.state().status);
+    // Outside any area there is nothing to cut out of.
+    click(&mut h, [20.0, 20.0]);
+    click(&mut h, [40.0, 40.0]);
+    assert!(
+        h.state().status.contains("inside an area"),
+        "{}",
+        h.state().status
+    );
+    shot(&mut h, "22-cutout");
+
+    // Text is counted like a symbol: the two LP-1 tags, not LP-12.
+    h.get_by_label("Count text…").click();
+    h.run_steps(3);
+    h.event(egui::Event::Text("LP-1".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "{}", h.state().status);
+    settle(&mut h, "the text count", |a| !a.busy());
+    let tags = h.state().active.unwrap();
+    assert_eq!(h.state().job.item(tags).unwrap().name, "LP-1");
+    assert_eq!(h.state().job.summary().count_total(tags), 2);
+
+    // A change made in the details panel is one undo step.
+    assert!(
+        h.state()
+            .job
+            .item(tags)
+            .unwrap()
+            .count()
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .whole_word
+    );
+    h.get_by_label("Whole tags only").click();
+    h.run_steps(3);
+    let whole = |a: &App| {
+        a.job
+            .item(tags)
+            .unwrap()
+            .count()
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .whole_word
+    };
+    assert!(!whole(h.state()));
+    h.state_mut().undo();
+    assert!(whole(h.state()), "the tick is undone");
+    assert_eq!(h.state().job.summary().count_total(tags), 2);
+
+    // Keys choose tools, but not while something is half drawn.
+    for (key, tool) in [
+        (egui::Key::P, Tool::Symbol),
+        (egui::Key::C, Tool::Count),
+        (egui::Key::T, Tool::Trace),
+        (egui::Key::K, Tool::Calibrate),
+        (egui::Key::R, Tool::Region),
+        (egui::Key::V, Tool::Select),
+    ] {
+        h.key_press(key);
+        h.run_steps(2);
+        assert_eq!(h.state().tool, tool);
+    }
+    h.key_press(egui::Key::A);
+    h.run_steps(2);
+    assert_eq!(h.state().mode, Mode::Area(ShapeKind::Rectangle));
+    h.key_press(egui::Key::L);
+    h.run_steps(2);
+    assert_eq!(
+        (h.state().tool, h.state().mode),
+        (Tool::Measure, Mode::Line)
+    );
+    click(&mut h, [20.0, 20.0]);
+    h.key_press(egui::Key::V);
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Measure, "a half-drawn run is kept");
+    assert_eq!(h.state().measure.len(), 1);
+    // The toolbar doesn't throw it away either.
+    h.get_by_label("Select").click();
+    h.run_steps(2);
+    h.get_by_label("Trace run").click();
+    h.run_steps(2);
+    assert_eq!(
+        (h.state().tool, h.state().measure.len()),
+        (Tool::Measure, 1)
+    );
+    assert!(h.state().status.contains("Esc"), "{}", h.state().status);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.key_press(egui::Key::V);
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Select);
+    let zoom = h.state().view.zoom;
+    h.key_press(egui::Key::Plus);
+    h.run_steps(2);
+    assert!(h.state().view.zoom > zoom);
+    h.key_press(egui::Key::F);
+    h.run_steps(2);
+    assert!((h.state().view.zoom - zoom).abs() < 1e-3);
+    h.key_press(egui::Key::D);
+    h.run_steps(2);
+    assert!(h.state().dark);
+    h.key_press(egui::Key::D);
+    h.run_steps(2);
+    settle(&mut h, "the light sheet", |a| a.view.rendered());
+    h.state_mut().active = Some(tags);
+
+    // A symbol, counted three times.
+    h.state_mut().pick_symbol([47.0, 87.0, 63.0, 111.0]);
+    settle(&mut h, "the count", |a| !a.busy());
+    h.state_mut().rename = None;
+    let boxes = h.state().active.unwrap();
+    assert_eq!(h.state().job.summary().count_total(boxes), 3);
+
+    // A "don't count here" box around the first one takes it out of the count.
+    h.get_by_label("Regions ⏷").click();
+    h.run_steps(3);
+    h.get_by_label("Don't count here").click();
+    h.run_steps(3);
+    assert_eq!(h.state().tool, Tool::Region);
+    drag(&mut h, [40.0, 80.0], [72.0, 116.0]);
+    assert_eq!(h.state().job.regions.len(), 1, "{}", h.state().status);
+    assert_eq!(h.state().job.summary().count_total(boxes), 2);
+    shot(&mut h, "23-region");
+    // Select the region and delete it: the symbol is counted again.
+    h.state_mut().set_tool(Tool::Select);
+    click(&mut h, [42.0, 82.0]);
+    assert!(h.state().selected_region.is_some(), "{}", h.state().status);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!(h.state().job.summary().count_total(boxes), 3);
+
+    // A zone around the third symbol: its name is asked for, and the count is broken down.
+    h.state_mut().set_region(RegionDraw::Zone);
+    drag(&mut h, [240.0, 60.0], [272.0, 96.0]);
+    assert!(matches!(h.state().dialog, Some(Dialog::Zone { .. })));
+    h.run_steps(2);
+    h.event(egui::Event::Text("Plant room".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "{}", h.state().status);
+    let zones: Vec<(String, f64)> = h
+        .state()
+        .job
+        .summary()
+        .zones
+        .iter()
+        .filter(|z| z.item == boxes)
+        .map(|z| (z.zone.clone(), z.quantity))
+        .collect();
+    assert_eq!(
+        zones,
+        vec![("Plant room".to_string(), 1.0), (String::new(), 2.0)]
+    );
+    h.state_mut().active = Some(boxes);
+    h.run_steps(3);
+    h.get_by_label("By zone");
+    shot(&mut h, "24-zones");
+
+    // A run with extras shows its length to order.
+    h.state_mut().set_mode(Mode::Line);
+    click(&mut h, [20.0, 280.0]);
+    click(&mut h, [92.0, 280.0]);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    let wire = h.state().active.unwrap();
+    assert_eq!(h.state().job.item(wire).unwrap().what(), Kind::Length);
+    if let takeoff::job::ItemKind::Length(l) = &mut h.state_mut().job.item_mut(wire).unwrap().kind {
+        l.multiplier = 3.0;
+    }
+    h.run_steps(3);
+    h.get_by_label("Length to order");
+    let order = h.state().job.summary().order_total(wire);
+    assert!((order - 30.0).abs() < 0.2, "{order}");
+
+    // Tracing the same run twice (a double-click does) measures it once.
+    let runs = |a: &App| a.job.item(wire).unwrap().length().unwrap().runs.len();
+    let before = runs(h.state());
+    h.state_mut().trace_at([100.0, 240.0], 3.0);
+    h.state_mut().trace_at([100.0, 240.0], 3.0);
+    assert_eq!(runs(h.state()), before + 1);
+    assert!(
+        h.state().status.contains("already measured"),
+        "{}",
+        h.state().status
+    );
+    h.state_mut().undo();
+    assert_eq!(runs(h.state()), before);
+
+    // The marked-up PDFs are written beside nothing they could overwrite.
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    h.state_mut().export_marked(&out);
+    assert!(
+        out.join("set-takeoff.pdf").is_file(),
+        "{}",
+        h.state().status
+    );
+    if let Some(shots) = std::env::var_os("TAKEOFF_SHOTS") {
+        std::fs::copy(
+            out.join("set-takeoff.pdf"),
+            PathBuf::from(shots).join("marked.pdf"),
+        )
+        .unwrap();
+    }
+    assert_eq!(std::fs::read(&pdf).unwrap(), lettered(false));
+
+    // The revision replaces the sheet: the takeoff stays, symbols are counted again (the
+    // third is gone), and what changed is shown.
+    h.state_mut().set_tool(Tool::Select);
+    h.state_mut().ask_revision(sheet, revised.clone());
+    assert!(matches!(
+        h.state().dialog,
+        Some(Dialog::Revise { pages: 1, .. })
+    ));
+    h.run_steps(3);
+    shot(&mut h, "25-revise");
+    h.get_by_label("Replace").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "{}", h.state().status);
+    settle(&mut h, "the revision", |a| {
+        !a.busy() && a.page().is_some() && a.changes().is_some() && a.view.rendered()
+    });
+    assert!(h.state().revised());
+    assert_eq!(h.state().job.summary().count_total(boxes), 2);
+    assert_eq!(h.state().job.summary().count_total(tags), 2);
+    let total = h.state().job.summary().area_total(area).0;
+    assert!((total - 92.6).abs() < 0.3, "the area is kept: {total}");
+    let diff = h.state().changes().unwrap();
+    assert_eq!((diff.added.len(), diff.removed.len()), (1, 6));
+    assert_eq!(diff.boxes.len(), 2);
+    h.run_steps(3);
+    shot(&mut h, "26-changes");
+    h.get_by_label("Show changes");
+
+    // Undo shows the earlier drawing again, with its count; redo the revision.
+    h.state_mut().undo();
+    settle(&mut h, "the earlier drawing", |a| {
+        !a.busy() && a.page().is_some()
+    });
+    assert!(!h.state().revised() && h.state().changes().is_none());
+    assert_eq!(h.state().job.sheet(sheet).unwrap().file, pdf);
+    assert_eq!(h.state().page().unwrap().page.segments.len(), 20);
+    h.state_mut().redo();
+    settle(&mut h, "the revision again", |a| {
+        !a.busy() && a.page().is_some() && a.changes().is_some()
+    });
+    assert_eq!(h.state().page().unwrap().page.segments.len(), 15);
+
+    // Save and reopen: zones, regions, the cut-out and the revision come back.
+    let job = dir.join("takeoff.json");
+    assert!(h.state_mut().save_job(&job));
+    let saved = h.state().job.clone();
+    h.state_mut().open_job(&job);
+    assert_eq!(h.state().job, saved);
+
+    // A sheet can be put back to the earlier drawing the same way.
+    h.state_mut().revise(sheet, &pdf, 0, false);
+    settle(&mut h, "the earlier drawing", |a| {
+        !a.busy() && a.page().is_some()
+    });
+    assert_eq!(h.state().job.sheet(sheet).unwrap().file, pdf);
+    assert_eq!(h.state().job.summary().count_total(boxes), 3);
+
+    // Drawings added later are searched for what is already being counted.
+    let more = dir.join("more.pdf");
+    std::fs::write(&more, lettered(false)).unwrap();
+    h.state_mut().add_files(std::slice::from_ref(&more));
+    settle(&mut h, "the counts on the new sheet", |a| !a.busy());
+    assert_eq!(h.state().job.sheets.len(), 2);
+    assert_eq!(h.state().job.summary().count_total(boxes), 6);
+    assert_eq!(h.state().job.summary().count_total(tags), 4);
+
+    // A sheet that can't be searched is said to be missing from the count, not passed over.
+    std::fs::remove_file(&more).unwrap();
+    h.state_mut().start_count(boxes);
+    settle(&mut h, "the recount", |a| !a.busy());
+    assert!(
+        h.state()
+            .status
+            .contains("1 sheet(s) could not be searched"),
+        "{}",
+        h.state().status
+    );
+
+    // Find symbols says so too, and still offers what it found on the sheets it could read.
+    h.state_mut().find_symbols();
+    settle(&mut h, "the symbol search", |a| !a.finding());
+    assert!(
+        h.state().status.contains("NOT searched"),
+        "{}",
+        h.state().status
+    );
+    assert!(matches!(h.state().dialog, Some(Dialog::Found { .. })));
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+
+    // Opening another takeoff over unsaved work asks first; once opened, it is not marked as
+    // changed and there is nothing to undo back to.
+    assert!(h.state().dirty);
+    h.state_mut().request_open(&job);
+    assert!(matches!(h.state().dialog, Some(Dialog::ConfirmOpen { .. })));
+    h.run_steps(3);
+    h.get_by_label("Open without saving").click();
+    h.run_steps(4);
+    assert_eq!(h.state().job, saved);
+    assert!(
+        !h.state().dirty && !h.state().can_undo(),
+        "{}",
+        h.state().status
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

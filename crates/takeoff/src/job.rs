@@ -66,6 +66,67 @@ pub struct Sheet {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<SheetScale>,
+    /// The zone everything on this sheet belongs to unless a zone region says otherwise:
+    /// a floor, a building, a phase.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub zone: String,
+    /// The drawing this sheet showed before it was replaced with a revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Source>,
+}
+
+/// A page of a PDF.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub file: PathBuf,
+    pub page: usize,
+}
+
+/// What a region drawn on a sheet is for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum RegionKind {
+    /// What is inside belongs to this zone in the breakdown.
+    Zone { name: String },
+    /// Symbols found inside are not counted: the legend, a detail drawn twice.
+    Exclude,
+    /// Symbols found outside every such region of the sheet are not counted.
+    Only,
+}
+
+/// A rectangle drawn on a sheet that says how what is inside is counted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Region {
+    pub id: u64,
+    pub sheet: u64,
+    pub rect: Rect,
+    #[serde(flatten)]
+    pub kind: RegionKind,
+}
+
+/// Text a count item looks for instead of a symbol: a tag such as `LP-1`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextQuery {
+    pub text: String,
+    /// Don't count it inside a longer word or number: `52` is not found in `152`.
+    #[serde(default = "yes")]
+    pub whole_word: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// The symbol a count item looks for, and how it was picked.
@@ -80,6 +141,10 @@ pub struct Symbol {
     pub rotation: Rotation,
     pub mirror: bool,
     pub strokes_only: bool,
+    /// Leave out copies with this much other linework inside them (as a fraction of the
+    /// symbol's own): tells a plain symbol from a busier one that contains it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clutter: Option<f64>,
 }
 
 impl Symbol {
@@ -89,7 +154,7 @@ impl Symbol {
             min_score: self.min_score,
             rotation: self.rotation,
             mirror: self.mirror,
-            max_clutter: None,
+            max_clutter: self.max_clutter,
         }
     }
 }
@@ -121,6 +186,9 @@ impl Mark {
 pub struct CountItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<Symbol>,
+    /// Text to count instead of a symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextQuery>,
     #[serde(default)]
     pub marks: Vec<Mark>,
 }
@@ -163,14 +231,53 @@ impl Run {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Runs of one size or type, and what turns their measured length into a length to order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LengthItem {
     #[serde(default)]
     pub runs: Vec<Run>,
+    /// How many times the run is pulled or laid: conductors in a conduit, passes of a cable.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub multiplier: f64,
+    /// Extra to order for cuts and scrap, in percent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waste: f64,
+    /// A drop or riser: length that is not on the plan, added per run and per counted symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop: Option<Depth>,
+    /// Drops added for each run: 2 is one at each end.
+    #[serde(default)]
+    pub drops_per_run: u32,
+    /// A count item each of whose counted symbols adds one more drop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_for: Option<u64>,
+}
+
+impl Default for LengthItem {
+    fn default() -> Self {
+        LengthItem {
+            runs: Vec::new(),
+            multiplier: 1.0,
+            waste: 0.0,
+            drop: None,
+            drops_per_run: 0,
+            drop_for: None,
+        }
+    }
+}
+
+impl LengthItem {
+    /// Whether the length to order differs from the length measured.
+    pub fn has_extras(&self) -> bool {
+        self.multiplier != 1.0
+            || self.waste != 0.0
+            || (self.drop.as_ref().is_some_and(|d| d.meters > 0.0)
+                && (self.drops_per_run > 0 || self.drop_for.is_some()))
+    }
 }
 
 /// The outline of a measured area, in points on the sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outline {
     Circle {
@@ -181,6 +288,18 @@ pub enum Outline {
     Rect {
         rect: Rect,
     },
+    /// Any shape, clicked corner by corner. The last corner joins the first.
+    Polygon {
+        points: Vec<Point>,
+    },
+}
+
+/// A closed polygon's corners paired with the next one round.
+fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| (*a, *b))
 }
 
 impl Outline {
@@ -189,13 +308,60 @@ impl Outline {
         match self {
             Outline::Circle { radius, .. } => std::f64::consts::PI * radius * radius,
             Outline::Rect { rect } => (rect[2] - rect[0]) * (rect[3] - rect[1]),
+            Outline::Polygon { points } => {
+                let twice: f64 = edges(points).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+                twice.abs() / 2.0
+            }
         }
     }
 
+    /// The length of the outline, in points.
+    pub fn perimeter(&self) -> f64 {
+        match self {
+            Outline::Circle { radius, .. } => 2.0 * std::f64::consts::PI * radius,
+            Outline::Rect { rect } => 2.0 * ((rect[2] - rect[0]) + (rect[3] - rect[1])),
+            Outline::Polygon { points } => edges(points).map(|(a, b)| dist(a, b)).sum(),
+        }
+    }
+
+    /// The box around the outline.
+    pub fn bounds(&self) -> Rect {
+        match self {
+            Outline::Circle { center, radius } => [
+                center[0] - radius,
+                center[1] - radius,
+                center[0] + radius,
+                center[1] + radius,
+            ],
+            Outline::Rect { rect } => *rect,
+            Outline::Polygon { points } => {
+                crate::rect_of(points.iter().copied()).unwrap_or([0.0; 4])
+            }
+        }
+    }
+
+    /// A point to label the outline at: its middle.
     pub fn center(&self) -> Point {
         match self {
             Outline::Circle { center, .. } => *center,
             Outline::Rect { rect } => [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
+            Outline::Polygon { points } => {
+                // The centroid, which for an L-shaped room can fall outside it; the middle of
+                // the box then does no better, so it is used as it is.
+                let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+                for (p, q) in edges(points) {
+                    let w = p[0] * q[1] - q[0] * p[1];
+                    a += w;
+                    cx += (p[0] + q[0]) * w;
+                    cy += (p[1] + q[1]) * w;
+                }
+                if a.abs() > 1e-9 {
+                    [cx / (3.0 * a), cy / (3.0 * a)]
+                } else {
+                    let b = self.bounds();
+                    [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]
+                }
+            }
         }
     }
 
@@ -204,6 +370,70 @@ impl Outline {
         match self {
             Outline::Circle { center, radius } => dist(*center, at) <= radius + eps,
             Outline::Rect { rect } => crate::in_rect(at, *rect, eps),
+            Outline::Polygon { points } => {
+                let mut inside = false;
+                for (a, b) in edges(points) {
+                    if point_segment_distance(at, a, b) <= eps {
+                        return true;
+                    }
+                    if (a[1] > at[1]) != (b[1] > at[1])
+                        && at[0] < a[0] + (at[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+                    {
+                        inside = !inside;
+                    }
+                }
+                inside
+            }
+        }
+    }
+
+    /// Whether a polygon's sides cross one another: its area would then be meaningless. Only
+    /// checked for polygons a person could have clicked.
+    pub fn crosses_itself(&self) -> bool {
+        let Outline::Polygon { points } = self else {
+            return false;
+        };
+        let n = points.len();
+        if !(4..=2000).contains(&n) {
+            return false;
+        }
+        let side = |a: Point, b: Point, c: Point| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        for i in 0..n {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            // Sides that share a corner touch there and are not checked.
+            for j in i + 2..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                let (c, d) = (points[j], points[(j + 1) % n]);
+                if side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Points round the outline, for checking that it lies inside another.
+    fn rim(&self) -> Vec<Point> {
+        match self {
+            Outline::Circle { center, radius } => (0..24)
+                .map(|i| {
+                    let a = f64::from(i) * std::f64::consts::TAU / 24.0;
+                    [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+                })
+                .collect(),
+            Outline::Rect { rect } => vec![
+                [rect[0], rect[1]],
+                [rect[2], rect[1]],
+                [rect[2], rect[3]],
+                [rect[0], rect[3]],
+            ],
+            Outline::Polygon { points } => edges(points)
+                .flat_map(|(a, b)| [a, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]])
+                .collect(),
         }
     }
 
@@ -211,6 +441,12 @@ impl Outline {
         let finite = match self {
             Outline::Circle { center, radius } => valid_point(*center) && radius.is_finite(),
             Outline::Rect { rect } => rect.iter().all(|v| v.is_finite()),
+            Outline::Polygon { points } => {
+                points.len() >= 3
+                    && points.len() <= 10_000
+                    && points.iter().all(|p| valid_point(*p))
+                    && !self.crosses_itself()
+            }
         };
         finite && self.area() > 0.0 && self.area().is_finite()
     }
@@ -231,8 +467,24 @@ pub struct Shape {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub outline: Outline,
+    /// Cut-outs: openings, columns, islands. Their area is taken off the outline's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Outline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<Depth>,
+}
+
+impl Shape {
+    /// The outline's area less its cut-outs, in square points.
+    pub fn area(&self) -> f64 {
+        let holes: f64 = self.holes.iter().map(Outline::area).sum();
+        (self.outline.area() - holes).max(0.0)
+    }
+
+    /// Whether `at` is in the shape: inside the outline and not in a cut-out.
+    pub fn contains(&self, at: Point, eps: f64) -> bool {
+        self.outline.contains(at, eps) && !self.holes.iter().any(|h| h.contains(at, -eps))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -253,7 +505,8 @@ pub enum ItemKind {
 }
 
 /// What an item measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Count,
     Length,
@@ -333,6 +586,9 @@ pub struct CountRow {
     pub added: usize,
     /// Found hits the user excluded.
     pub excluded: usize,
+    /// Found hits not counted because of where they are: in a "don't count here" region, or
+    /// outside the sheet's "count only here" regions.
+    pub outside: usize,
     pub total: usize,
 }
 
@@ -345,6 +601,9 @@ pub struct LengthRow {
     pub points: f64,
     /// Real length in the job's unit; `None` while the sheet has no scale.
     pub length: Option<f64>,
+    /// The length to order: with drops, the multiplier and waste. The same as `length` for an
+    /// item that has none of them.
+    pub order: Option<f64>,
 }
 
 /// An area or volume item's shapes on one sheet.
@@ -355,6 +614,10 @@ pub struct AreaRow {
     pub shapes: usize,
     /// Area on the sheet, in square points.
     pub points2: f64,
+    /// The length of the shapes' outlines (cut-outs not included), in points.
+    pub around: f64,
+    /// That length for real, in the job's unit; `None` while the sheet has no scale.
+    pub perimeter: Option<f64>,
     /// `true` for a volume item: `quantity` is then cubic, not square.
     pub volume: bool,
     /// Real area or volume in the job's unit squared or cubed; `None` while the sheet has no
@@ -368,6 +631,22 @@ pub struct Summary {
     pub counts: Vec<CountRow>,
     pub lengths: Vec<LengthRow>,
     pub areas: Vec<AreaRow>,
+    /// The same quantities by zone, when the job has zones. An item's rows add up to its total.
+    pub zones: Vec<ZoneRow>,
+}
+
+/// An item's quantity in one zone.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ZoneRow {
+    pub item: u64,
+    /// The zone's name; empty for what is in no zone.
+    pub zone: String,
+    pub kind: Kind,
+    /// A count, a length to order, an area or a volume, in the job's unit. What is on sheets
+    /// without a scale is not in it.
+    pub quantity: f64,
+    /// Measurements on sheets without a scale, left out of `quantity`.
+    pub unscaled: usize,
 }
 
 impl Summary {
@@ -388,6 +667,18 @@ impl Summary {
             Some(v) => (sum + v, missing),
             None => (sum, missing + 1),
         })
+    }
+
+    /// An item's length to order over the sheets that have a scale.
+    pub fn order_total(&self, item: u64) -> f64 {
+        let rows = self.lengths.iter().filter(|r| r.item == item);
+        rows.filter_map(|r| r.order).sum()
+    }
+
+    /// The real length of an area item's outlines over the sheets that have a scale.
+    pub fn perimeter_total(&self, item: u64) -> f64 {
+        let rows = self.areas.iter().filter(|r| r.item == item);
+        rows.filter_map(|r| r.perimeter).sum()
     }
 
     /// An item's real length over the sheets that have a scale, and how many of its sheets
@@ -428,6 +719,9 @@ pub struct Job {
     pub sheets: Vec<Sheet>,
     #[serde(default)]
     pub items: Vec<Item>,
+    /// Zones and count limits drawn on the sheets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Region>,
     #[serde(default)]
     next_id: u64,
 }
@@ -439,6 +733,7 @@ impl Default for Job {
             unit: Unit::Ft,
             sheets: Vec::new(),
             items: Vec::new(),
+            regions: Vec::new(),
             next_id: 1,
         }
     }
@@ -473,6 +768,8 @@ impl Job {
             page,
             name: name.to_string(),
             scale: None,
+            zone: String::new(),
+            previous: None,
         });
         id
     }
@@ -498,6 +795,7 @@ impl Job {
 
     pub fn remove_sheet(&mut self, id: u64) {
         self.sheets.retain(|s| s.id != id);
+        self.regions.retain(|r| r.sheet != id);
         for item in &mut self.items {
             match &mut item.kind {
                 ItemKind::Count(c) => c.marks.retain(|m| m.sheet != id),
@@ -505,6 +803,153 @@ impl Job {
                 ItemKind::Area(a) | ItemKind::Volume(a) => a.shapes.retain(|s| s.sheet != id),
             }
         }
+    }
+
+    /// Show a revised drawing in place of a sheet's. Everything taken off the sheet stays where
+    /// it is; the drawing it replaces is remembered so the two can be compared.
+    pub fn revise_sheet(&mut self, id: u64, file: &Path, page: usize) -> Result<()> {
+        if self
+            .sheets
+            .iter()
+            .any(|s| s.id != id && s.file == file && s.page == page)
+        {
+            return Err(TakeoffError::Invalid(
+                "that page is already another sheet of this takeoff".into(),
+            ));
+        }
+        let s = self
+            .sheets
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| TakeoffError::Invalid("no such sheet".into()))?;
+        if s.file == file && s.page == page {
+            return Err(TakeoffError::Invalid(
+                "that is the drawing the sheet already shows".into(),
+            ));
+        }
+        s.previous = Some(Source {
+            file: std::mem::replace(&mut s.file, file.to_path_buf()),
+            page: std::mem::replace(&mut s.page, page),
+        });
+        Ok(())
+    }
+
+    // ---- zones and count regions ----
+
+    /// Put a whole sheet in a zone ("Level 2"), or in none with an empty name.
+    pub fn set_sheet_zone(&mut self, id: u64, zone: &str) -> Result<()> {
+        self.sheets
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| TakeoffError::Invalid("no such sheet".into()))?
+            .zone = zone.trim().to_string();
+        Ok(())
+    }
+
+    /// Draw a region on a sheet.
+    pub fn add_region(&mut self, sheet: u64, rect: Rect, kind: RegionKind) -> Result<u64> {
+        if self.sheet(sheet).is_none() {
+            return Err(TakeoffError::Invalid("no such sheet".into()));
+        }
+        let rect = [
+            rect[0].min(rect[2]),
+            rect[1].min(rect[3]),
+            rect[0].max(rect[2]),
+            rect[1].max(rect[3]),
+        ];
+        if !rect.iter().all(|v| v.is_finite()) || rect[2] - rect[0] < 1.0 || rect[3] - rect[1] < 1.0
+        {
+            return Err(TakeoffError::Invalid("the region is too small".into()));
+        }
+        let kind = match kind {
+            RegionKind::Zone { name } if name.trim().is_empty() => {
+                return Err(TakeoffError::Invalid("a zone needs a name".into()));
+            }
+            RegionKind::Zone { name } => RegionKind::Zone {
+                name: name.trim().to_string(),
+            },
+            other => other,
+        };
+        let id = self.id();
+        self.regions.push(Region {
+            id,
+            sheet,
+            rect,
+            kind,
+        });
+        Ok(id)
+    }
+
+    pub fn remove_region(&mut self, id: u64) -> bool {
+        let before = self.regions.len();
+        self.regions.retain(|r| r.id != id);
+        self.regions.len() != before
+    }
+
+    /// The smallest region on `sheet` that `at` is in.
+    pub fn region_at(&self, sheet: u64, at: Point) -> Option<&Region> {
+        let area = |r: &Region| (r.rect[2] - r.rect[0]) * (r.rect[3] - r.rect[1]);
+        self.regions
+            .iter()
+            .filter(|r| r.sheet == sheet && crate::in_rect(at, r.rect, 0.0))
+            .min_by(|a, b| area(a).total_cmp(&area(b)))
+    }
+
+    /// The zone a point on a sheet is in: the smallest zone region around it, else the
+    /// sheet's zone, else none (an empty name).
+    pub fn zone_at(&self, sheet: u64, at: Point) -> &str {
+        let area = |r: &Region| (r.rect[2] - r.rect[0]) * (r.rect[3] - r.rect[1]);
+        let region = self
+            .regions
+            .iter()
+            .filter(|r| r.sheet == sheet && crate::in_rect(at, r.rect, 0.0))
+            .filter_map(|r| match &r.kind {
+                RegionKind::Zone { name } => Some((area(r), name.as_str())),
+                _ => None,
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match region {
+            Some((_, name)) => name,
+            None => self.sheet(sheet).map_or("", |s| s.zone.as_str()),
+        }
+    }
+
+    /// Every zone name in use, in alphabetical order.
+    pub fn zone_names(&self) -> Vec<String> {
+        let regions = self.regions.iter().filter_map(|r| match &r.kind {
+            RegionKind::Zone { name } => Some(name.clone()),
+            _ => None,
+        });
+        let sheets = self.sheets.iter().map(|s| s.zone.clone());
+        let mut names: Vec<String> = regions.chain(sheets).filter(|n| !n.is_empty()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Whether a symbol found at `at` is counted: not in a "don't count here" region and, if
+    /// the sheet has "count only here" regions, inside one of them.
+    pub fn in_scope(&self, sheet: u64, at: Point) -> bool {
+        let mut only = false;
+        let mut inside = false;
+        for r in self.regions.iter().filter(|r| r.sheet == sheet) {
+            let hit = crate::in_rect(at, r.rect, 0.0);
+            match r.kind {
+                RegionKind::Exclude if hit => return false,
+                RegionKind::Only => {
+                    only = true;
+                    inside |= hit;
+                }
+                _ => {}
+            }
+        }
+        !only || inside
+    }
+
+    /// Whether a mark is in the count: not removed by hand, and for a found hit, in a place
+    /// that is counted. A mark added by hand always counts.
+    pub fn counts(&self, mark: &Mark) -> bool {
+        !mark.excluded && (!mark.auto || self.in_scope(mark.sheet, mark.at))
     }
 
     // ---- scale ----
@@ -656,6 +1101,22 @@ impl Job {
         let c = self.count_mut(item)?;
         c.marks.retain(|m| !m.auto);
         c.symbol = Some(symbol);
+        c.text = None;
+        Ok(())
+    }
+
+    /// Set the text a count item looks for. Like a new symbol, it drops the found hits.
+    pub fn set_text(&mut self, item: u64, query: TextQuery) -> Result<()> {
+        if query.text.trim().is_empty() {
+            return Err(TakeoffError::Invalid("type the text to count".into()));
+        }
+        let c = self.count_mut(item)?;
+        c.marks.retain(|m| !m.auto);
+        c.symbol = None;
+        c.text = Some(TextQuery {
+            text: query.text.trim().to_string(),
+            whole_word: query.whole_word,
+        });
         Ok(())
     }
 
@@ -672,6 +1133,9 @@ impl Job {
     /// Replace a sheet's found hits with a new matcher result. A new hit where the user had
     /// excluded one stays excluded, and a hit under a manual mark is not counted twice.
     pub fn merge_hits(&mut self, item: u64, sheet: u64, hits: &[Hit]) -> Result<()> {
+        if self.sheet(sheet).is_none() {
+            return Err(TakeoffError::Invalid("no such sheet".into()));
+        }
         let radius = self.mark_radius(item);
         let mut next = self.next_id.max(1);
         let c = self.count_mut(item)?;
@@ -688,8 +1152,25 @@ impl Job {
             .filter(|m| m.sheet == sheet)
             .map(|m| m.at)
             .collect();
-        for hit in hits {
-            if !valid_point(hit.center) || manual.iter().any(|p| dist(*p, hit.center) <= radius) {
+        // Each correction applies to the one hit nearest to it, not to every hit within reach:
+        // two symbols drawn close together stay two.
+        let nearest = |points: &[Point]| {
+            let mut claimed = vec![false; hits.len()];
+            for p in points {
+                let best = hits
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| valid_point(h.center) && dist(*p, h.center) <= radius)
+                    .min_by(|a, b| dist(*p, a.1.center).total_cmp(&dist(*p, b.1.center)));
+                if let Some((i, _)) = best {
+                    claimed[i] = true;
+                }
+            }
+            claimed
+        };
+        let (under_manual, excluded) = (nearest(&manual), nearest(&was_excluded));
+        for (i, hit) in hits.iter().enumerate() {
+            if !valid_point(hit.center) || under_manual[i] {
                 continue;
             }
             c.marks.push(Mark {
@@ -698,7 +1179,7 @@ impl Job {
                 at: hit.center,
                 rect: Some(hit.rect),
                 auto: true,
-                excluded: was_excluded.iter().any(|p| dist(*p, hit.center) <= radius),
+                excluded: excluded[i],
             });
             next += 1;
         }
@@ -706,18 +1187,63 @@ impl Job {
         Ok(())
     }
 
-    /// The mark of `item` under `at` on `sheet`: inside its box, or within `radius` of it.
+    /// Take a found hit out of the count, as a click on it would. `at` is the hit's centre.
+    /// Returns whether there was such a hit.
+    pub fn exclude_found(&mut self, item: u64, sheet: u64, at: Point) -> bool {
+        let Ok(c) = self.count_mut(item) else {
+            return false;
+        };
+        let mark = c
+            .marks
+            .iter_mut()
+            .filter(|m| m.sheet == sheet && m.auto && dist(m.at, at) < 0.05)
+            .min_by(|a, b| dist(a.at, at).total_cmp(&dist(b.at, at)));
+        match mark {
+            Some(m) => {
+                m.excluded = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Add a copy of the symbol the matcher would not find for itself, as a mark added by hand
+    /// with its own box: it stays through a re-count.
+    pub fn add_found_mark(&mut self, item: u64, sheet: u64, hit: &Hit) -> Result<u64> {
+        if self.sheet(sheet).is_none() || !valid_point(hit.center) {
+            return Err(TakeoffError::Invalid("not a place on a sheet".into()));
+        }
+        let id = self.id();
+        self.count_mut(item)?.marks.push(Mark {
+            id,
+            sheet,
+            at: hit.center,
+            rect: Some(hit.rect),
+            auto: false,
+            excluded: false,
+        });
+        Ok(id)
+    }
+
+    /// The mark of `item` under `at` on `sheet`: inside its box, or within `radius` of it. A
+    /// found hit that isn't counted where it is (see [`Job::in_scope`]) is not shown, so it
+    /// can't be picked.
     pub fn mark_at(&self, item: u64, sheet: u64, at: Point, radius: f64) -> Option<&Mark> {
         let c = self.item(item)?.count()?;
         c.marks
             .iter()
-            .filter(|m| m.sheet == sheet)
+            .filter(|m| m.sheet == sheet && (!m.auto || self.in_scope(m.sheet, m.at)))
             .filter(|m| {
                 dist(m.at, at) <= radius
                     || m.rect
                         .is_some_and(|r| crate::in_rect(at, r, radius.min(2.0)))
             })
-            .min_by(|a, b| dist(a.at, at).total_cmp(&dist(b.at, at)))
+            // A mark that is shown wins over a removed one lying unseen beside it.
+            .min_by(|a, b| {
+                a.excluded
+                    .cmp(&b.excluded)
+                    .then(dist(a.at, at).total_cmp(&dist(b.at, at)))
+            })
     }
 
     /// The size of an item's symbol as picked, if it has one.
@@ -947,9 +1473,59 @@ impl Job {
             sheet,
             name: String::new(),
             outline,
+            holes: Vec::new(),
             depth,
         });
         Ok(id)
+    }
+
+    /// Cut an opening out of a shape. Its middle must be inside the shape.
+    pub fn add_hole(&mut self, item: u64, shape: u64, hole: Outline) -> Result<()> {
+        if !hole.valid() {
+            return Err(TakeoffError::Invalid("the cut-out has no area".into()));
+        }
+        let a = self.shapes_mut(item)?;
+        let s = a
+            .shapes
+            .iter_mut()
+            .find(|s| s.id == shape)
+            .ok_or_else(|| TakeoffError::Invalid("no such shape".into()))?;
+        // The whole cut-out must be inside the outline and clear of the other cut-outs:
+        // otherwise more would be taken off than is there.
+        let rim = hole.rim();
+        if !rim.iter().all(|p| s.outline.contains(*p, 0.05)) {
+            return Err(TakeoffError::Invalid(
+                "the cut-out must be wholly inside the area it is taken out of".into(),
+            ));
+        }
+        let overlaps = s.holes.iter().any(|h| {
+            rim.iter().any(|p| h.contains(*p, -0.05))
+                || h.rim().iter().any(|p| hole.contains(*p, -0.05))
+        });
+        if overlaps {
+            return Err(TakeoffError::Invalid(
+                "the cut-out overlaps another one".into(),
+            ));
+        }
+        if hole.area() >= s.area() {
+            return Err(TakeoffError::Invalid(
+                "the cut-out is as large as what is left of the area".into(),
+            ));
+        }
+        s.holes.push(hole);
+        Ok(())
+    }
+
+    /// Put back everything cut out of a shape.
+    pub fn clear_holes(&mut self, item: u64, shape: u64) -> Result<()> {
+        let a = self.shapes_mut(item)?;
+        let s = a
+            .shapes
+            .iter_mut()
+            .find(|s| s.id == shape)
+            .ok_or_else(|| TakeoffError::Invalid("no such shape".into()))?;
+        s.holes.clear();
+        Ok(())
     }
 
     pub fn remove_shape(&mut self, item: u64, shape: u64) -> bool {
@@ -967,9 +1543,7 @@ impl Job {
         for item in self.items.iter().filter(|i| !i.hidden) {
             for s in item.shapes().unwrap_or_default() {
                 let area = s.outline.area();
-                if s.sheet == sheet
-                    && s.outline.contains(at, eps)
-                    && best.is_none_or(|(b, _, _)| area < b)
+                if s.sheet == sheet && s.contains(at, eps) && best.is_none_or(|(b, _, _)| area < b)
                 {
                     best = Some((area, item.id, s.id));
                 }
@@ -982,7 +1556,7 @@ impl Job {
     /// has a depth. `None` while its sheet has no scale.
     pub fn quantity(&self, shape: &Shape) -> Option<f64> {
         let k = self.real(shape.sheet, 1.0)?;
-        let area = shape.outline.area() * k * k;
+        let area = shape.area() * k * k;
         Some(match &shape.depth {
             Some(d) => area * d.meters / self.unit.meters(),
             None => area,
@@ -1013,33 +1587,177 @@ impl Job {
 
     // ---- results ----
 
+    /// A length item's length to order from what was measured (in the job's unit): drops for
+    /// its runs and for `marks` counted symbols, the multiplier, then waste.
+    pub fn order(&self, l: &LengthItem, measured: f64, runs: usize, marks: usize) -> f64 {
+        let drop = l
+            .drop
+            .as_ref()
+            .map_or(0.0, |d| d.meters / self.unit.meters());
+        let drops = runs as f64 * f64::from(l.drops_per_run) + marks as f64;
+        let multiplier = if l.multiplier.is_finite() && l.multiplier > 0.0 {
+            l.multiplier
+        } else {
+            1.0
+        };
+        let waste = if l.waste.is_finite() {
+            l.waste.max(0.0)
+        } else {
+            0.0
+        };
+        (measured + drop * drops) * multiplier * (1.0 + waste / 100.0)
+    }
+
+    /// The counted marks of the count item whose symbols add drops to a length item.
+    fn drop_marks(&self, l: &LengthItem) -> Vec<&Mark> {
+        let marks = l
+            .drop_for
+            .and_then(|id| self.item(id))
+            .and_then(Item::count)
+            .map(|c| c.marks.as_slice())
+            .unwrap_or_default();
+        marks.iter().filter(|m| self.counts(m)).collect()
+    }
+
+    /// Where a run is, for putting it in a zone: halfway along its first path.
+    fn run_anchor(run: &Run) -> Point {
+        let path = run.paths.first().map(Vec::as_slice).unwrap_or_default();
+        let mut left = path_length(std::slice::from_ref(&path.to_vec())) / 2.0;
+        for w in path.windows(2) {
+            let d = dist(w[0], w[1]);
+            if d >= left && d > 0.0 {
+                let t = left / d;
+                return [
+                    w[0][0] + (w[1][0] - w[0][0]) * t,
+                    w[0][1] + (w[1][1] - w[0][1]) * t,
+                ];
+            }
+            left -= d;
+        }
+        path.first().copied().unwrap_or([0.0, 0.0])
+    }
+
+    /// The quantities by zone: see [`Summary::zones`].
+    fn zone_rows(&self) -> Vec<ZoneRow> {
+        let names = self.zone_names();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        // Named zones in order, then what is in none.
+        let zones: Vec<&str> = names.iter().map(String::as_str).chain([""]).collect();
+        let index: std::collections::HashMap<&str, usize> =
+            zones.iter().enumerate().map(|(i, z)| (*z, i)).collect();
+        let slot = |sheet: u64, at: Point| {
+            index
+                .get(self.zone_at(sheet, at))
+                .copied()
+                .unwrap_or(zones.len() - 1)
+        };
+        #[derive(Clone, Default)]
+        struct Acc {
+            quantity: f64,
+            unscaled: usize,
+            any: bool,
+            runs: usize,
+            marks: usize,
+        }
+        let mut out = Vec::new();
+        for item in &self.items {
+            let mut acc = vec![Acc::default(); zones.len()];
+            match &item.kind {
+                ItemKind::Count(c) => {
+                    for m in c.marks.iter().filter(|m| self.counts(m)) {
+                        let a = &mut acc[slot(m.sheet, m.at)];
+                        a.quantity += 1.0;
+                        a.any = true;
+                    }
+                }
+                ItemKind::Length(l) => {
+                    for run in &l.runs {
+                        let a = &mut acc[slot(run.sheet, Self::run_anchor(run))];
+                        a.any = true;
+                        match self.real(run.sheet, run.length()) {
+                            Some(v) => {
+                                a.quantity += v;
+                                a.runs += 1;
+                            }
+                            None => a.unscaled += 1,
+                        }
+                    }
+                    if l.drop.as_ref().is_some_and(|d| d.meters > 0.0) {
+                        for m in self.drop_marks(l) {
+                            let a = &mut acc[slot(m.sheet, m.at)];
+                            a.marks += 1;
+                            a.any = true;
+                        }
+                    }
+                    for a in &mut acc {
+                        a.quantity = self.order(l, a.quantity, a.runs, a.marks);
+                    }
+                }
+                ItemKind::Area(area) | ItemKind::Volume(area) => {
+                    for s in &area.shapes {
+                        let a = &mut acc[slot(s.sheet, s.outline.center())];
+                        a.any = true;
+                        match self.quantity(s) {
+                            Some(v) => a.quantity += v,
+                            None => a.unscaled += 1,
+                        }
+                    }
+                }
+            }
+            for (zone, a) in zones.iter().zip(acc) {
+                if a.any {
+                    out.push(ZoneRow {
+                        item: item.id,
+                        zone: zone.to_string(),
+                        kind: item.what(),
+                        quantity: a.quantity,
+                        unscaled: a.unscaled,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// Counts and lengths by item and sheet, in item then sheet order. Sheets with nothing on
     /// them for an item are left out.
     pub fn summary(&self) -> Summary {
         let mut out = Summary {
             unit: Some(self.unit),
+            zones: self.zone_rows(),
             ..Summary::default()
         };
         for item in &self.items {
+            // The counted symbols that add a drop to this length item, if it is one.
+            let drops: Vec<&Mark> = match &item.kind {
+                ItemKind::Length(l) if l.drop.as_ref().is_some_and(|d| d.meters > 0.0) => {
+                    self.drop_marks(l)
+                }
+                _ => Vec::new(),
+            };
             for sheet in &self.sheets {
                 match &item.kind {
                     ItemKind::Count(c) => {
                         let marks = c.marks.iter().filter(|m| m.sheet == sheet.id);
-                        let (mut found, mut added, mut excluded) = (0, 0, 0);
+                        let (mut found, mut added, mut excluded, mut outside) = (0, 0, 0, 0);
                         for m in marks {
                             match (m.auto, m.excluded) {
                                 (_, true) => excluded += 1,
+                                (true, false) if !self.in_scope(m.sheet, m.at) => outside += 1,
                                 (true, false) => found += 1,
                                 (false, false) => added += 1,
                             }
                         }
-                        if found + added + excluded > 0 {
+                        if found + added + excluded + outside > 0 {
                             out.counts.push(CountRow {
                                 item: item.id,
                                 sheet: sheet.id,
                                 found,
                                 added,
                                 excluded,
+                                outside,
                                 total: found + added,
                             });
                         }
@@ -1054,7 +1772,10 @@ impl Job {
                             item: item.id,
                             sheet: sheet.id,
                             shapes: shapes.len(),
-                            points2: shapes.iter().map(|s| s.outline.area()).sum(),
+                            points2: shapes.iter().map(|s| s.area()).sum(),
+                            around: shapes.iter().map(|s| s.outline.perimeter()).sum(),
+                            perimeter: self
+                                .real(sheet.id, shapes.iter().map(|s| s.outline.perimeter()).sum()),
                             volume: item.what() == Kind::Volume,
                             quantity: shapes.iter().map(|s| self.quantity(s)).sum(),
                         });
@@ -1062,16 +1783,25 @@ impl Job {
                     ItemKind::Length(l) => {
                         let runs: Vec<&Run> =
                             l.runs.iter().filter(|r| r.sheet == sheet.id).collect();
-                        if runs.is_empty() {
+                        let marks = drops.iter().filter(|m| m.sheet == sheet.id).count();
+                        // A sheet with none of the item's runs still adds to what is ordered
+                        // if symbols counted on it each add a drop.
+                        if runs.is_empty() && marks == 0 {
                             continue;
                         }
                         let points: f64 = runs.iter().map(|r| r.length()).sum();
+                        let length = if runs.is_empty() {
+                            Some(0.0)
+                        } else {
+                            self.real(sheet.id, points)
+                        };
                         out.lengths.push(LengthRow {
                             item: item.id,
                             sheet: sheet.id,
                             runs: runs.len(),
                             points,
-                            length: self.real(sheet.id, points),
+                            length,
+                            order: length.map(|v| self.order(l, v, runs.len(), marks)),
                         });
                     }
                 }
@@ -1136,6 +1866,13 @@ impl Job {
                     "{name},{kind},TOTAL,{total:.2},{power} {unit},,,,{}\n",
                     csv_field(&note)
                 ));
+                if !volume {
+                    out.push_str(&format!(
+                        "{name},perimeter,TOTAL,{:.2},{unit},,,,{}\n",
+                        s.perimeter_total(item.id),
+                        csv_field(&note)
+                    ));
+                }
             } else {
                 for r in s.lengths.iter().filter(|r| r.item == item.id) {
                     let sheet = csv_field(&sheet_name(r.sheet));
@@ -1159,6 +1896,27 @@ impl Job {
                     "{name},length,TOTAL,{total:.2},{unit},,,,{}\n",
                     csv_field(&note)
                 ));
+                if let Some(l) = item.length().filter(|l| l.has_extras()) {
+                    let mut how = vec![format!("measured {total:.2} {unit}")];
+                    if let Some(d) = l.drop.as_ref().filter(|_| l.drops_per_run > 0) {
+                        how.push(format!("{} x {} per run", l.drops_per_run, d.text));
+                    }
+                    if let (Some(d), Some(other)) = (&l.drop, l.drop_for.and_then(|i| self.item(i)))
+                    {
+                        how.push(format!("{} per {}", d.text, other.name));
+                    }
+                    if l.multiplier != 1.0 {
+                        how.push(format!("x {}", l.multiplier));
+                    }
+                    if l.waste != 0.0 {
+                        how.push(format!("+ {}% waste", l.waste));
+                    }
+                    out.push_str(&format!(
+                        "{name},length to order,TOTAL,{:.2},{unit},,,,{}\n",
+                        s.order_total(item.id),
+                        csv_field(&how.join(", "))
+                    ));
+                }
             }
         }
         let mut named = String::new();
@@ -1205,6 +1963,43 @@ impl Job {
             out.push_str("\nmeasurement,item,drawing,quantity,unit,note\n");
             out.push_str(&named);
         }
+        if !s.zones.is_empty() {
+            out.push_str("\nzone,item,type,quantity,unit,note\n");
+            for z in &s.zones {
+                let name = self.item(z.item).map_or("", |i| i.name.as_str());
+                let zone = if z.zone.is_empty() {
+                    "(no zone)"
+                } else {
+                    &z.zone
+                };
+                let extras = self
+                    .item(z.item)
+                    .and_then(Item::length)
+                    .is_some_and(LengthItem::has_extras);
+                let (kind, quantity, unit) = match z.kind {
+                    Kind::Count => ("count", format!("{:.0}", z.quantity), "ea".to_string()),
+                    Kind::Length if extras => (
+                        "length to order",
+                        format!("{:.2}", z.quantity),
+                        unit.to_string(),
+                    ),
+                    Kind::Length => ("length", format!("{:.2}", z.quantity), unit.to_string()),
+                    Kind::Area => ("area", format!("{:.2}", z.quantity), format!("sq {unit}")),
+                    Kind::Volume => ("volume", format!("{:.2}", z.quantity), format!("cu {unit}")),
+                };
+                let note = if z.unscaled > 0 {
+                    format!("{} on sheets without a scale are not included", z.unscaled)
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "{},{},{kind},{quantity},{unit},{}\n",
+                    csv_field(zone),
+                    csv_field(name),
+                    csv_field(&note)
+                ));
+            }
+        }
         out
     }
 
@@ -1219,13 +2014,28 @@ impl Job {
                 if let Ok(rel) = s.file.strip_prefix(dir) {
                     s.file = rel.to_path_buf();
                 }
+                if let Some(p) = &mut s.previous
+                    && let Ok(rel) = p.file.strip_prefix(dir)
+                {
+                    p.file = rel.to_path_buf();
+                }
             }
         }
         let text =
             serde_json::to_string_pretty(&copy).map_err(|e| TakeoffError::Job(e.to_string()))?;
-        std::fs::write(path, text).map_err(|source| TakeoffError::Io {
+        // Written beside the file and moved over it, so a crash or a full disk part-way
+        // leaves the takeoff that was there.
+        let io = |source| TakeoffError::Io {
             path: path.display().to_string(),
             source,
+        };
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".saving");
+        let temp = PathBuf::from(temp);
+        std::fs::write(&temp, text).map_err(io)?;
+        std::fs::rename(&temp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            io(e)
         })
     }
 
@@ -1244,6 +2054,11 @@ impl Job {
                 if s.file.is_relative() {
                     s.file = dir.join(&s.file);
                 }
+                if let Some(p) = &mut s.previous
+                    && p.file.is_relative()
+                {
+                    p.file = dir.join(&p.file);
+                }
             }
         }
         // Ids are trusted nowhere: make sure new ones can't collide with loaded ones.
@@ -1252,6 +2067,7 @@ impl Job {
             .iter()
             .map(|s| s.id)
             .chain(job.items.iter().map(|i| i.id))
+            .chain(job.regions.iter().map(|r| r.id))
             .chain(job.items.iter().flat_map(|i| match &i.kind {
                 ItemKind::Count(c) => c.marks.iter().map(|m| m.id).collect::<Vec<_>>(),
                 ItemKind::Length(l) => l.runs.iter().map(|r| r.id).collect(),

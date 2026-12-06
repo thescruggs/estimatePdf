@@ -22,8 +22,21 @@ pub fn pdf(
     content: &str,
     extra: &[String],
 ) -> Document {
+    pdf_with_catalog("", w, h, page_attrs, resources, content, extra)
+}
+
+/// The same, with more entries in the document catalog (layers).
+pub fn pdf_with_catalog(
+    catalog: &str,
+    w: f64,
+    h: f64,
+    page_attrs: &str,
+    resources: &str,
+    content: &str,
+    extra: &[String],
+) -> Document {
     let mut objs = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>"),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] {page_attrs} /Resources << {resources} >> /Contents 4 0 R >>"

@@ -84,7 +84,8 @@ impl SegGrid {
 
     /// Visit segment ids that may pass within `radius` of the segment `a`–`b`.
     pub fn along(&self, a: Point, b: Point, radius: f64, mut f: impl FnMut(u32)) {
-        let pad = (radius.max(0.0) / self.cell).ceil() as i32 + 1;
+        // Bounded: an absurd radius must not overflow or walk the whole plane.
+        let pad = (radius.max(0.0) / self.cell).ceil().min(50.0) as i32 + 1;
         cells_along(self.cell, a, b, |k| {
             for x in k.0.saturating_sub(pad)..=k.0.saturating_add(pad) {
                 for y in k.1.saturating_sub(pad)..=k.1.saturating_add(pad) {

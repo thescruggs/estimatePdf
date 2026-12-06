@@ -3,7 +3,7 @@
 //! Lengths are in points on the sheet; convert with a [`crate::scale::Scale`]. They are plan
 //! lengths: vertical drops and risers are not on the drawing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -24,28 +24,113 @@ fn key(a: Point, b: Point) -> ((i64, i64), (i64, i64)) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-/// Total length of the given segments, counting a line drawn twice in the same place once.
-pub fn length(page: &Page, ids: impl IntoIterator<Item = usize>) -> f64 {
+/// Lines with what is drawn more than once counted once: exact repeats, and lines lying along
+/// one another (a line drawn over part of a longer one) joined into the stretch they cover.
+fn merged(input: impl IntoIterator<Item = [Point; 2]>) -> Vec<[Point; 2]> {
     let mut seen = HashSet::new();
-    let mut total = 0.0;
-    for i in ids {
-        if let Some(s) = page.segments.get(i)
-            && seen.insert(key(s.a, s.b))
-        {
-            total += s.length();
+    let lines: Vec<[Point; 2]> = input
+        .into_iter()
+        .filter(|l| seen.insert(key(l[0], l[1])))
+        .collect();
+    // Lines on the same infinite line share a direction and a distance from the origin.
+    let mut groups: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let (mut dx, mut dy) = (l[1][0] - l[0][0], l[1][1] - l[0][1]);
+        let len = dx.hypot(dy);
+        if len <= 1e-9 || !len.is_finite() {
+            continue;
+        }
+        if dx < 0.0 || (dx == 0.0 && dy < 0.0) {
+            (dx, dy) = (-dx, -dy);
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let offset = l[0][0] * uy - l[0][1] * ux;
+        let angle = uy.atan2(ux);
+        groups
+            .entry((
+                (angle * 5000.0).round() as i64,
+                (offset * 20.0).round() as i64,
+            ))
+            .or_default()
+            .push(i);
+    }
+    let mut gone = vec![false; lines.len()];
+    let mut joined: Vec<(usize, [Point; 2])> = Vec::new();
+    for ids in groups.into_values().filter(|g| g.len() > 1) {
+        let first = lines[ids[0]];
+        let len = crate::dist(first[0], first[1]);
+        let u = [
+            (first[1][0] - first[0][0]) / len,
+            (first[1][1] - first[0][1]) / len,
+        ];
+        let along = |p: Point| p[0] * u[0] + p[1] * u[1];
+        // Each line as (start, end) along the shared direction, with its own end points.
+        let mut spans: Vec<(f64, f64, Point, Point, usize)> = ids
+            .iter()
+            .map(|i| {
+                let l = lines[*i];
+                let (a, b) = (along(l[0]), along(l[1]));
+                if a <= b {
+                    (a, b, l[0], l[1], *i)
+                } else {
+                    (b, a, l[1], l[0], *i)
+                }
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut current = spans[0];
+        let mut grew = false;
+        for next in &spans[1..] {
+            // Overlapping by more than a hair; lines that only meet end to end stay two.
+            if next.0 < current.1 - 0.02 {
+                if next.1 > current.1 {
+                    (current.1, current.3) = (next.1, next.3);
+                }
+                gone[next.4] = true;
+                grew = true;
+            } else {
+                if grew {
+                    gone[current.4] = true;
+                    joined.push((current.4, [current.2, current.3]));
+                }
+                current = *next;
+                grew = false;
+            }
+        }
+        if grew {
+            gone[current.4] = true;
+            joined.push((current.4, [current.2, current.3]));
         }
     }
-    total
+    // In the order they were given, a joined stretch where its first line was.
+    joined.sort_by_key(|j| j.0);
+    let mut joined = joined.into_iter().peekable();
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if joined.peek().is_some_and(|j| j.0 == i) {
+            out.extend(joined.next().map(|j| j.1));
+        } else if !gone[i] {
+            out.push(*l);
+        }
+    }
+    out
 }
 
-/// The given segments as plain lines, with a line drawn twice in the same place kept once.
+/// Total length of the given segments, counting what is drawn twice in the same place once.
+pub fn length(page: &Page, ids: impl IntoIterator<Item = usize>) -> f64 {
+    lines(page, ids)
+        .iter()
+        .map(|l| crate::dist(l[0], l[1]))
+        .sum()
+}
+
+/// The given segments as plain lines, with what is drawn twice in the same place kept once.
 pub fn lines(page: &Page, ids: impl IntoIterator<Item = usize>) -> Vec<[Point; 2]> {
-    let mut seen = HashSet::new();
-    ids.into_iter()
-        .filter_map(|i| page.segments.get(i))
-        .filter(|s| seen.insert(key(s.a, s.b)))
-        .map(|s| [s.a, s.b])
-        .collect()
+    merged(
+        ids.into_iter()
+            .filter_map(|i| page.segments.get(i))
+            .map(|s| [s.a, s.b]),
+    )
 }
 
 /// Total stroked length per style, longest first. Fills (text outlines, solid shapes) have no
@@ -61,14 +146,18 @@ pub fn style_totals(page: &Page) -> Vec<StyleTotal> {
             length: 0.0,
         })
         .collect();
-    let mut seen = HashSet::new();
+    let mut by_style: HashMap<u32, Vec<[Point; 2]>> = HashMap::new();
     for s in &page.segments {
-        if !page.style(s).is_some_and(|st| st.stroked()) || !seen.insert((s.style, key(s.a, s.b))) {
-            continue;
+        if page.style(s).is_some_and(|st| st.stroked()) {
+            by_style.entry(s.style).or_default().push([s.a, s.b]);
         }
-        if let Some(t) = totals.get_mut(s.style as usize) {
-            t.segments += 1;
-            t.length += s.length();
+    }
+    for (style, lines) in by_style {
+        if let Some(t) = totals.get_mut(style as usize) {
+            for l in merged(lines) {
+                t.segments += 1;
+                t.length += crate::dist(l[0], l[1]);
+            }
         }
     }
     totals.retain(|t| t.segments > 0);
@@ -79,7 +168,7 @@ pub fn style_totals(page: &Page) -> Vec<StyleTotal> {
 /// An index over a page's stroked segments, for picking and tracing.
 pub struct RunIndex<'a> {
     pub page: &'a Page,
-    grid: SegGrid,
+    grid: std::sync::Arc<SegGrid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,10 +190,19 @@ impl Default for TraceOptions {
 
 impl<'a> RunIndex<'a> {
     pub fn new(page: &'a Page) -> Self {
+        Self::with_grid(page, std::sync::Arc::new(Self::grid(page)))
+    }
+
+    /// The index's search grid over a page: the costly part, which can be kept and shared.
+    pub fn grid(page: &Page) -> SegGrid {
         let limit = (page.width.hypot(page.height) * 4.0).max(1.0);
-        let grid = SegGrid::build(&page.segments, 4.0, |s| {
+        SegGrid::build(&page.segments, 4.0, |s| {
             s.length() <= limit && page.style(s).is_some_and(|st| st.stroked())
-        });
+        })
+    }
+
+    /// An index over `page` using a grid built for that same page with [`RunIndex::grid`].
+    pub fn with_grid(page: &'a Page, grid: std::sync::Arc<SegGrid>) -> Self {
         RunIndex { page, grid }
     }
 

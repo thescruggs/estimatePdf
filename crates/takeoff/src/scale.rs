@@ -80,6 +80,10 @@ fn number(s: &str) -> Option<f64> {
 /// A length such as `1/8in`, `1 1/2"`, `20ft`, `1'-0"` or `50mm`, in metres, with the unit it
 /// was mostly written in. A bare number takes `default`.
 pub fn parse_length(s: &str, default: Unit) -> Option<(f64, Unit)> {
+    // A dash joins feet and inches (1'-0"); a leading one is a minus sign, and no length is.
+    if s.trim_start().starts_with('-') {
+        return None;
+    }
     let s = s
         .replace('\'', " ft ")
         .replace('"', " in ")
@@ -121,7 +125,13 @@ pub fn parse_length(s: &str, default: Unit) -> Option<(f64, Unit)> {
         }
     }
     if let Some(v) = pending {
-        total += v * first_unit.map_or(default, |_| Unit::In).meters();
+        // A bare number after feet is inches (5' 6); after anything else it is a mistake.
+        let unit = match first_unit {
+            None => default,
+            Some(Unit::Ft | Unit::In) => Unit::In,
+            Some(_) => return None,
+        };
+        total += v * unit.meters();
         first_unit.get_or_insert(default);
     }
     (total.is_finite() && total > 0.0).then_some((total, first_unit?))

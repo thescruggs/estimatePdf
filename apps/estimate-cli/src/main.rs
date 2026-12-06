@@ -260,16 +260,20 @@ fn print_json<T: Serialize>(value: &T) -> Res<()> {
     Ok(())
 }
 
-/// Every page of every file, in order. Pages that can't be read are reported and skipped.
+/// Whether two paths name the same file, however each was written.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
+/// Every page of every file, in order. A file that can't be opened stops the command: totals
+/// that silently leave a drawing out are worse than none.
 fn each_page(files: &[PathBuf], mut f: impl FnMut(&Path, &Page) -> Res<()>) -> Res<()> {
     for file in files {
-        let doc = match takeoff::open(file) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("warning: skipping {}: {e}", file.display());
-                continue;
-            }
-        };
+        let doc = takeoff::open(file)?;
         for i in 0..takeoff::page_count(&doc) {
             let page = takeoff::extract_page(&doc, i)?;
             if page.truncated {
@@ -491,7 +495,7 @@ fn count(args: &Count) -> Res<()> {
                 template.name
             );
             let region =
-                (file == source.as_path() && page.index + 1 == args.page).then_some(args.region);
+                (same_file(file, &source) && page.index + 1 == args.page).then_some(args.region);
             write(
                 &svg_path(dir, file, page.index + 1),
                 &render(
@@ -579,8 +583,11 @@ fn length_cmd(args: &Length) -> Res<()> {
     let scale = match &args.scale {
         Some(s) => Scale::parse(s, unit)?,
         None => {
-            eprintln!("note: no --scale given; lengths are as measured on the sheet, in inches");
-            Scale::sheet(Unit::In)
+            eprintln!(
+                "note: no --scale given; lengths are as measured on the sheet, in {}",
+                unit.name()
+            );
+            Scale::sheet(unit)
         }
     };
     let source = args
@@ -623,7 +630,7 @@ fn length_cmd(args: &Length) -> Res<()> {
         };
         match (&picked_style, args.pick) {
             (Some(style), Some(at)) if args.mode == PickMode::Run => {
-                if file == source.as_path() && page.index + 1 == args.page {
+                if same_file(file, &source) && page.index + 1 == args.page {
                     let index = RunIndex::new(page);
                     if let Some(seed) = index.pick(at, args.pick_radius) {
                         selected = index.trace(

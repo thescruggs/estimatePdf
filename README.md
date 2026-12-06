@@ -7,7 +7,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.3. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.4. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Install
@@ -19,7 +19,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.3-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.4-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\Takeoff`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -28,15 +28,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\Takeoff\takeoff-0.1.0-alpha.3-windows-x64
+cd C:\Takeoff\takeoff-0.1.0-alpha.4-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.3-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.3-linux-x64
+tar -xzf takeoff-0.1.0-alpha.4-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.4-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -64,6 +64,9 @@ every PDF becomes a sheet in the list on the left; click a sheet to show it.
   choice is remembered the next time you start.
 - **Rename a sheet:** double-click it in the list (or right-click, **Rename**), for example to its
   drawing number. The name is used in the quantities and the CSV.
+- **Name from title blocks** reads the sheet number (`E-101`, `A3.01`) from each sheet's title
+  block and offers it as the sheet's name. It is a guess from the lettering at the edge of the
+  sheet: untick or correct any that are wrong before choosing **Rename**.
 
 ### 2. Count a symbol
 
@@ -72,8 +75,20 @@ every PDF becomes a sheet in the list on the left; click a sheet to show it.
 3. Its name is ready to type in the list on the right: type it ("Duplex receptacle") and press
    Enter. To rename any item later, double-click it in the list. Pick its colour beside the name.
 
-If copies are missed, raise **Tolerance** and press **Count again**; if look-alikes are counted,
-lower it. Copies can be limited to upright or 90° turns, and mirror images can be included.
+If copies are missed, raise **Tolerance**; if look-alikes are counted, lower it. Copies can be
+limited to upright or 90° turns, and mirror images can be included. The item is counted again by
+itself when you change any of these.
+
+**Skip copies with more drawn inside** leaves out a busier symbol that contains the one you
+picked, so a plain receptacle is not also counted where a GFCI one is drawn. A line running
+through a symbol counts as extra linework too: raise the allowance if plain copies go missing.
+
+Drawings added later are searched for every symbol and tag you are already counting. If a sheet
+can't be searched (its PDF was moved, say), the status bar says how many sheets are **not** in
+the count.
+
+Only what the sheet shows is counted: linework on a layer the drawing has switched off, cropped
+off the page, outside a clipping path, or drawn in white on white paper is left out.
 
 **Find symbols for you.** **Find symbols…** looks through every sheet for shapes that repeat and
 lists them with a small picture and a count. Tick the ones that are symbols and choose **Add as
@@ -81,6 +96,16 @@ counts**: each becomes a count item ("Symbol 1", "Symbol 2", …) with its count
 ready to rename. It is a suggestion list: lettering drawn as lines and other repeated linework
 can show up too, and a symbol that only appears once, or always with different lines attached, is
 not offered. Pick those yourself.
+
+A copy that is part of a bigger found symbol (one winding of a transformer) belongs to the bigger
+one, and the counts in the list change as you tick and untick to show that. Those copies are
+added as removed marks, and copies that are drawn slightly differently on some sheets as added
+marks, so **Count again** gives the same count later.
+
+**Count text.** **Count text…** counts a tag written on the sheets, such as `LP-1` or `52`, on
+every sheet, as a count item you can correct like any other. **Whole tags only** keeps `52` from
+being counted inside `152`. It finds text the PDF holds as text; lettering a CAD program exported
+as lines can't be found this way, nor text inside blocks.
 
 **Show and hide.** The tick box at the start of each item shows or hides it on the sheets; **Hide
 all** / **Show all** does every item. A hidden item is still counted and exported. Working on a
@@ -99,6 +124,16 @@ Choose **Add / remove** with the count item selected:
 Corrections are kept when you press **Count again**. The item's table shows how many were found,
 added and removed on each sheet.
 
+**Where to count.** The **Regions** menu draws boxes that apply to every count on the sheet:
+
+- **Don't count here:** drag a box around the symbol legend, or a detail drawn twice. Symbols
+  found inside are left out.
+- **Count only here:** drag a box around the part of the sheet to count. Symbols found outside
+  every such box are left out.
+
+Symbols you add by hand always count, wherever they are. To remove a region, click it with
+**Select** and press Delete; what it left out is counted again.
+
 ### 4. Set the scale
 
 Each sheet has its own scale. Either:
@@ -110,10 +145,14 @@ Each sheet has its own scale. Either:
 Calibrating is the safer choice when a PDF may have been printed at a different size. A sheet
 without a scale shows lengths as inches on the sheet and is left out of totals, with a warning.
 
+Where the sheet has a scale written on it as text (`SCALE: 1/8" = 1'-0"`), a **Use …** button
+beside the scale field sets it in one click. Check it is the scale of the drawing you are
+measuring: a sheet can carry several, and a note says nothing about a PDF printed at another size.
+
 ### 5. Measure runs, areas and volumes
 
-The **Measure** entry in the toolbar is a menu: **Line**, **Area** and **Volume**, with
-**Circle**, **Rectangle** and **Square** under the last two. Lines are covered first; areas and
+The **Measure** entry in the toolbar is a menu: **Line**, **Area**, **Volume** and **Cut-out**,
+with **Polygon**, **Rectangle**, **Square** and **Circle** under the last three. Lines are covered first; areas and
 volumes follow below.
 
 Press **+ Length** for each size or type, type its name ("3/4 in EMT") and press Enter, then:
@@ -129,14 +168,32 @@ Press **+ Length** for each size or type, type its name ("3/4 in EMT") and press
 - **Select:** click a measured run and press Delete to remove it. Pointing at a run or a counted
   symbol shows what it is.
 
+**Length to order.** A length item's details turn what was measured into what to order:
+
+- **Multiply by:** how many times the run is pulled, such as 3 for three conductors in a conduit.
+- **Drop / riser:** a length that is not on the plan (`8ft`), added a set number of times **per
+  run** (2 is one at each end) and, if you choose a count item under **and one per**, once for
+  each of its counted symbols.
+- **Waste:** a percentage added last.
+
+The measured length is still shown and exported as measured; **Length to order** is shown beside
+it and is a row of its own in the CSV, with how it was worked out.
+
 **Areas.** Press **+ Area** (or choose a shape under **Measure → Area**), then draw:
 
+- **Polygon:** click the corners one after another. To finish, click the first corner again,
+  double-click, press Enter or choose **Finish**. Backspace undoes a corner.
 - **Rectangle:** click one corner, then the opposite corner, or drag between them.
 - **Square:** click one corner, then click or drag to set its size.
 - **Circle:** click the centre, then the edge.
 
 The shape is shaded in the item's colour with its area; its size is shown as you draw. Clicks snap
-to the drawing as for lines.
+to the drawing as for lines. An area item also reports its **perimeter**: the length of its
+shapes' outlines.
+
+**Cut-outs.** Choose a shape under **Measure → Cut-out** and draw it inside an area or volume: a
+column, an opening, an island. Its area is taken off the shape it is drawn in. The perimeter stays
+the outline's. A cut-out can't be edited afterwards; undo it, or delete the shape and draw again.
 
 **Volumes.** Press **+ Volume** (or choose a shape under **Measure → Volume**) and draw the shape
 the same way. You are then asked for its **height or depth** (`8ft`, `6in`, `2.5m`; a bare number
@@ -151,13 +208,76 @@ Each measurement can also have a name of its own ("Feeder to MCC-1"): type it be
 measurement under **Measurements** in the right-hand panel. It is shown on the sheet with the
 length, and named measurements are listed in a second table in the CSV.
 
-### 6. Save and export
+### 6. Break quantities down by zone
+
+A zone is a floor, a building, an area or a phase. Two ways to set one:
+
+- **A whole sheet:** right-click the sheet, **Set zone…**, and type its name ("Level 2").
+- **Part of a sheet:** **Regions → Zone…**, drag a box, and type its name ("Plant room"). What is
+  inside the box is in that zone; the rest of the sheet keeps the sheet's zone.
+
+Each item's details then show its quantity **By zone**, and the CSV has a third table by zone and
+item. A counted symbol is in the zone its centre is in, an area where its middle is, and a run
+where the middle of its length is: a run that crosses zones is not split. Zones are worked out
+from where things are, so moving or deleting a zone box updates every quantity.
+
+### 7. Take in a revision
+
+When a revised drawing arrives, right-click the sheet and choose **Replace with revision…**, pick
+the revised PDF and the page. Tick the box to do every sheet from the same PDF, page for page.
+
+- Everything taken off the sheet stays where it is: your measurements, your added and removed
+  marks, the scale, zones and regions.
+- Symbols and text are counted again on the new drawing.
+- **Show changes** draws what changed: added linework in green, removed in red, and an orange
+  box around each change. The status bar says how many of your marks and measurements lie in a
+  changed place, which are the ones to check.
+
+Linework is compared by position, so a revision that was moved or rescaled on the sheet shows as
+changed everywhere. Undo puts the earlier drawing back.
+
+### 8. Save and export
 
 - **Save** (Ctrl+S) writes the takeoff as a `.json` file. Keep it beside the drawings: they are
   then stored by relative path, so the folder can be moved or shared.
 - **Open takeoff…** reopens it, or pass it on the command line: `estimate-app takeoff.json`.
 - **Export CSV…** writes quantities by item and sheet, with totals, for a spreadsheet.
-- **Undo / Redo** (Ctrl+Z, Ctrl+Shift+Z) cover every edit.
+- **Export marked PDF…** writes a copy of each drawing into a folder you choose, named
+  `<drawing>-takeoff.pdf`, with every counted symbol boxed, every run and area drawn in its
+  item's colour, and a legend of the quantities at the top left of each sheet. The original
+  drawings are never changed. Hidden items are listed in the legend but not drawn.
+- **Undo / Redo** (Ctrl+Z, Ctrl+Shift+Z) cover every edit, including values changed in the
+  right-hand panel (a dragged value or a spell of typing is one step).
+
+### Keyboard shortcuts
+
+Single keys work when no text field has the cursor. Hover **Keys** in the toolbar for this list.
+
+| Key | Does |
+|---|---|
+| `V` | Select |
+| `P` | Pick symbol |
+| `C` | Add / remove counted symbols |
+| `L` | Measure a line |
+| `A` / `O` / `X` | Measure an area / a volume / a cut-out, with the shape used last |
+| `T` | Trace run |
+| `K` | Calibrate the scale |
+| `R` | Regions, the kind used last |
+| `F` or `0` | Fit the sheet |
+| `+` / `-` | Zoom in and out |
+| `Page Down` / `Page Up` | Next and previous sheet |
+| `D` | Dark sheet |
+| `H` | Hide or show the selected item |
+| `Space` + drag | Pan |
+| `Enter` | Finish a run or polygon |
+| `Backspace` | Undo the last point |
+| `Esc` | Cancel what is being drawn, then deselect, then back to Select |
+| `Shift` / `Alt` | Keep lines square / turn snapping off while measuring |
+| `Delete` | Remove the selected measurement or region |
+| `Ctrl+S`, `Ctrl+Z`, `Ctrl+Shift+Z` | Save, undo, redo |
+
+A tool key does nothing while a run, polygon or calibration is half drawn, so a stray key can't
+throw the points away: finish with Enter or cancel with Esc first.
 
 ## Command line
 
@@ -221,7 +341,7 @@ docker run --rm -v "$PWD":/w -w /w/estimatePdf rust:bookworm cargo build --relea
 
 | Path | What |
 |---|---|
-| `crates/takeoff` | The engine. No UI. Page → styled segments, symbol matching, run lengths, scales, SVG overlay. |
+| `crates/takeoff` | The engine. No UI. Page → styled segments and text, symbol matching, run lengths, scales, zones, revision compare, PDF markup, SVG overlay. |
 | `apps/estimate-app` | `estimate-app`, the takeoff viewer: count, correct by hand, set scales, measure. |
 | `apps/estimate-cli` | `estimate`, a command line over the engine, for testing on real drawings. |
 | `samples/` | Drawings to test with. Git-ignored: work sets are confidential and web samples aren't ours to redistribute. |
@@ -246,14 +366,27 @@ scale. A picked run follows touching ends and tees but not crossings.
 
 ## Known limits
 
+- **Clipping is by box.** Linework hidden by a clipping path is left out when it lies wholly
+  outside the box around that path; a line that crosses the edge is taken whole, and a clip
+  that is not a rectangle hides a little less here than on the sheet. White linework is treated
+  as invisible unless the sheet has a dark background. Linework hidden *behind* a filled shape
+  is still seen.
 - **Symbol size must match.** A copy drawn 5% smaller is not found. CAD blocks are normally
   identical; hand-sized shapes (Word/Visio diagrams) are not. Scale-tolerant matching is next.
 - **Lines converted to filled outlines** (e.g. "Microsoft: Print To PDF") still count as symbols,
   but have no stroke to measure: lengths need a centreline step that doesn't exist yet.
 - **Dashed lines exploded into separate dashes** measure as ink, not as the run. Needs collinear
-  gap bridging.
-- **Areas are circles and upright rectangles only.** No rotated rectangles or free polygons yet,
-  and no cut-outs.
+  gap bridging. (Lines drawn over one another along the same line are measured once.)
+- **Shapes can't be edited after they are drawn**: no moving a corner, no rotated rectangles
+  (use a polygon), and a cut-out is only checked to start inside its area, not to stay inside it.
+- **Text is read from the page's own text only.** Lettering exported as linework, and text inside
+  blocks, is not seen by Count text, sheet naming or the scale note. Reading text also re-reads
+  each page, which has not been timed on very large sheets.
+- **Sheet numbers and scale notes are guesses** from the lettering, offered for you to confirm.
+- **Revision compare is by position.** It has only been tried on small test drawings; a re-export
+  that shifts or redraws everything slightly will show as all changed.
+- **A run is in one zone**, the one the middle of its length is in.
+- **The marked-up PDF's legend sits at the top left** and can cover part of the drawing there.
 - **One scale per sheet** in the viewer (one per command in the CLI). A detail drawn at another
   scale on the same sheet needs per-area scales.
 - **Find symbols is a heuristic.** It looks for small connected shapes (up to about 1.3 in on the
@@ -262,7 +395,8 @@ scale. A picked run follows touching ends and tees but not crossings.
 - **Marks added by hand are not matched to linework.** They are counted where you put them.
 - **Whole PDFs are held in memory** while open, and each page is shown from one render of the
   visible area; very large sets and extreme zoom on E-size sheets are untested.
-- **Plan lengths only.** Drops, risers and stub-ups are not on the sheet.
+- **Drops and risers are allowances you type**, per run or per counted symbol, not read from
+  the drawing.
 - **Conduit size from text tags** (`3/4"C`) is not read; sizes are told apart by style or layer.
 - **Scans**: symbols are not found automatically; calibrate and measure by hand.
 - **Windows build** is cross-compiled and has had little testing on real Windows machines.
@@ -271,7 +405,7 @@ scale. A picked run follows touching ends and tees but not crossings.
 
 1. Run the viewer and `inspect` on a real work set: do layers survive, are symbols kept as blocks, how are sizes shown?
 2. Scale-tolerant matching, dash bridging, centrelines for outlined lines.
-3. Per-area scales, drop/riser allowances per run, fittings counted from a run's corners.
+3. Per-area scales, fittings counted from a run's corners, pricing and labour per item.
 4. Move the takeoff panel into the PdfCraft fork if its other tools (markup, compare) are wanted alongside.
 
 ## Credits

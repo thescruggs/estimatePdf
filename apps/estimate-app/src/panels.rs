@@ -7,7 +7,10 @@ use takeoff::{scale::Unit, symbol::Rotation};
 
 use takeoff::job::Kind;
 
-use crate::{App, Dialog, Mode, Named, Scope, ShapeKind, Tool, fmt_length, fmt_quantity};
+use crate::{
+    App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, ZoneTarget, fmt_length,
+    fmt_quantity,
+};
 
 fn pick_pdfs() -> Option<Vec<PathBuf>> {
     rfd::FileDialog::new()
@@ -22,7 +25,7 @@ fn open_job(app: &mut App) {
         .add_filter("Takeoff", &["json"])
         .pick_file()
     {
-        app.open_job(&path);
+        app.request_open(&path);
     }
 }
 
@@ -51,6 +54,27 @@ fn export(app: &mut App) {
     {
         app.export_csv(&path);
     }
+}
+
+fn export_marked(app: &mut App) {
+    if let Some(dir) = rfd::FileDialog::new()
+        .set_title("Folder for the marked-up PDFs")
+        .pick_folder()
+    {
+        app.export_marked(&dir);
+    }
+}
+
+/// Pick a revised PDF for a sheet and ask which page of it the sheet becomes.
+fn pick_revision(app: &mut App, sheet: u64) {
+    let Some(file) = rfd::FileDialog::new()
+        .set_title("Revised drawing")
+        .add_filter("PDF drawings", &["pdf"])
+        .pick_file()
+    else {
+        return;
+    };
+    app.ask_revision(sheet, file);
 }
 
 /// The name being typed, in place of its row's label. Enter or a click elsewhere applies it;
@@ -96,7 +120,7 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         });
         if let Some(job) = jobs.first() {
-            app.open_job(job);
+            app.request_open(job);
         }
         if !pdfs.is_empty() {
             app.add_files(&pdfs);
@@ -121,8 +145,9 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             app.measure.clear();
         } else if !app.calibrate.is_empty() {
             app.calibrate.clear();
-        } else if app.selected.is_some() {
+        } else if app.selected.is_some() || app.selected_region.is_some() {
             app.selected = None;
+            app.selected_region = None;
         } else {
             app.set_tool(Tool::Select);
         }
@@ -140,9 +165,99 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     if pressed(ui, Modifiers::NONE, Key::Delete) {
         app.delete_selected();
     }
+    // Single keys, only without Ctrl, Alt or Cmd so they never shadow a command.
+    if ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt) {
+        return;
+    }
+    // ---- view ----
+    if pressed(ui, Modifiers::NONE, Key::F) || pressed(ui, Modifiers::NONE, Key::Num0) {
+        app.view.fit();
+    }
+    let centre = app.view.rect.center();
+    if pressed(ui, Modifiers::NONE, Key::Plus) || pressed(ui, Modifiers::NONE, Key::Equals) {
+        app.view.zoom_about(centre, 1.25);
+    }
+    if pressed(ui, Modifiers::NONE, Key::Minus) {
+        app.view.zoom_about(centre, 0.8);
+    }
+    if pressed(ui, Modifiers::NONE, Key::PageDown) {
+        app.step_sheet(1);
+    }
+    if pressed(ui, Modifiers::NONE, Key::PageUp) {
+        app.step_sheet(-1);
+    }
+    if pressed(ui, Modifiers::NONE, Key::D) {
+        app.set_dark(!app.dark);
+    }
+    if pressed(ui, Modifiers::NONE, Key::H)
+        && let Some(item) = app.active
+        && let Some(hidden) = app.job.item(item).map(|i| i.hidden)
+    {
+        app.set_hidden(item, !hidden);
+    }
+    // ---- tools ----
+    enum Pick {
+        Tool(Tool),
+        Mode(Mode),
+        Region,
+    }
+    let shape = app.mode.shape().unwrap_or(ShapeKind::Polygon);
+    let keys = [
+        (Key::V, Pick::Tool(Tool::Select)),
+        (Key::P, Pick::Tool(Tool::Symbol)),
+        (Key::C, Pick::Tool(Tool::Count)),
+        (Key::L, Pick::Mode(Mode::Line)),
+        (Key::A, Pick::Mode(Mode::Area(shape))),
+        (Key::O, Pick::Mode(Mode::Volume(shape))),
+        (Key::X, Pick::Mode(Mode::Cutout(shape))),
+        (Key::T, Pick::Tool(Tool::Trace)),
+        (Key::K, Pick::Tool(Tool::Calibrate)),
+        (Key::R, Pick::Region),
+    ];
+    for (key, pick) in keys {
+        if !pressed(ui, Modifiers::NONE, key) {
+            continue;
+        }
+        // A stray key must not throw away a half-drawn run or polygon.
+        if !app.may_switch() {
+            break;
+        }
+        match pick {
+            Pick::Tool(tool) => app.set_tool(tool),
+            Pick::Mode(mode) => app.set_mode(mode),
+            Pick::Region => app.set_region(app.region),
+        }
+    }
+}
+
+/// Run a panel that changes the job directly (dragged values, typed names, colours, the
+/// reporting unit) so that what it changed can be undone.
+fn tracked(app: &mut App, ui: &mut egui::Ui, panel: impl FnOnce(&mut App, &mut egui::Ui)) {
+    // The job is only copied on frames where something was pressed, released or typed, and
+    // not while the sheet is being panned or drawn on (that changes nothing here).
+    let touched = !app.view.pressed
+        && ui.input(|i| {
+            i.pointer.any_down()
+                || i.pointer.any_released()
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+                    )
+                })
+        });
+    let before = touched.then(|| app.job.clone());
+    let epoch = app.epoch();
+    panel(app, ui);
+    let held = ui.input(|i| i.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
+    app.tweaked(before, epoch, held);
 }
 
 pub fn top(app: &mut App, ui: &mut egui::Ui) {
+    tracked(app, ui, top_panel);
+}
+
+fn top_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::top("toolbar").show(ui, |ui| {
         ui.add_space(3.0);
         ui.horizontal(|ui| {
@@ -163,6 +278,13 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Export CSV…").clicked() {
                 export(app);
             }
+            if ui
+                .button("Export marked PDF…")
+                .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
+                .clicked()
+            {
+                export_marked(app);
+            }
             ui.separator();
             if ui
                 .add_enabled(app.can_undo(), egui::Button::new("Undo"))
@@ -177,16 +299,32 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
                 app.redo();
             }
             ui.separator();
-            if ui.button("Fit").clicked() {
+            if ui
+                .button("Fit")
+                .on_hover_text("Show the whole sheet (F)")
+                .clicked()
+            {
                 app.view.fit();
             }
             let mut dark = app.dark;
             if ui
                 .checkbox(&mut dark, "Dark sheet")
-                .on_hover_text("Show the drawing as light lines on a dark background. Colours keep their hue. Only the view changes, not the PDF.")
+                .on_hover_text("Show the drawing as light lines on a dark background (D). Colours keep their hue. Only the view changes, not the PDF.")
                 .changed()
             {
                 app.set_dark(dark);
+            }
+            ui.label(RichText::new("Keys").weak().underline())
+                .on_hover_text(crate::SHORTCUTS);
+            if app.revised() {
+                ui.separator();
+                ui.checkbox(&mut app.show_changes, "Show changes")
+                    .on_hover_text("Draw what this revision changed: green added, red removed, orange boxes around each change.");
+                if app.show_changes
+                    && let Some(n) = app.changes().map(|d| d.boxes.len())
+                {
+                    ui.label(RichText::new(format!("{n} changed")).weak());
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -195,18 +333,27 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
                     measure_menu(app, ui);
                     continue;
                 }
+                if tool == Tool::Region {
+                    region_menu(app, ui);
+                    continue;
+                }
                 if ui
                     .selectable_label(app.tool == tool, tool.label())
-                    .on_hover_text(tool.hint())
+                    .on_hover_text(format!("{} ({})", tool.hint(), tool.key()))
                     .clicked()
+                    && app.may_switch()
                 {
                     app.set_tool(tool);
                 }
             }
-            if app.tool == Tool::Measure && app.mode == Mode::Line && !app.measure.is_empty() {
+            if app.tool == Tool::Measure
+                && (app.mode == Mode::Line || app.mode.polygon())
+                && !app.measure.is_empty()
+            {
+                let needed = if app.mode.polygon() { 3 } else { 2 };
                 if ui
-                    .add_enabled(app.measure.len() >= 2, egui::Button::new("Finish"))
-                    .on_hover_text("Add this run to the selected length (Enter)")
+                    .add_enabled(app.measure.len() >= needed, egui::Button::new("Finish"))
+                    .on_hover_text("Add what is drawn so far (Enter)")
                     .clicked()
                 {
                     app.finish_measure();
@@ -233,11 +380,12 @@ fn measure_menu(app: &mut App, ui: &mut egui::Ui) {
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         if ui
             .button("Line")
-            .on_hover_text("A run, clicked along: a length")
+            .on_hover_text("A run, clicked along: a length (L)")
             .clicked()
         {
             pick = Some(Mode::Line);
         }
+        // Keys: A area, O volume, X cut-out, each with the shape used last.
         ui.menu_button("Area", |ui| {
             for shape in ShapeKind::ALL {
                 if ui.button(shape.label()).clicked() {
@@ -256,9 +404,44 @@ fn measure_menu(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         });
+        ui.menu_button("Cut-out", |ui| {
+            for shape in ShapeKind::ALL {
+                if ui
+                    .button(shape.label())
+                    .on_hover_text("Draw an opening inside an area or volume: it is taken off")
+                    .clicked()
+                {
+                    pick = Some(Mode::Cutout(shape));
+                }
+            }
+        });
     });
-    if let Some(mode) = pick {
+    if let Some(mode) = pick
+        && app.may_switch()
+    {
         app.set_mode(mode);
+    }
+}
+
+/// The Regions tool's entry in the toolbar: a menu of what a dragged box becomes.
+fn region_menu(app: &mut App, ui: &mut egui::Ui) {
+    let mut pick = None;
+    let button = egui::Button::selectable(app.tool == Tool::Region, "Regions ⏷");
+    egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        for region in RegionDraw::ALL {
+            if ui
+                .button(region.label())
+                .on_hover_text(region.hint())
+                .clicked()
+            {
+                pick = Some(region);
+            }
+        }
+    });
+    if let Some(region) = pick
+        && app.may_switch()
+    {
+        app.set_region(region);
     }
 }
 
@@ -304,11 +487,30 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
         app.set_scale(&text, Scope::All);
     }
     match label {
-        Some(l) => ui.label(RichText::new(l).weak()),
-        None => ui.label(
-            RichText::new("no scale: lengths show as inches on the sheet")
+        Some(l) => {
+            ui.label(RichText::new(l).weak());
+        }
+        None => {
+            // What the sheet itself says its scale is, one click away.
+            let notes = app.page().map(|l| l.scales.clone()).unwrap_or_default();
+            for note in notes.iter().take(2) {
+                if ui
+                    .button(format!("Use {note}"))
+                    .on_hover_text("This scale is written on the sheet. Check it is the one for the drawing you are measuring.")
+                    .clicked()
+                {
+                    app.set_scale(note, Scope::Sheet);
+                }
+            }
+            ui.label(
+                RichText::new(if notes.is_empty() {
+                    "no scale: lengths show as inches on the sheet"
+                } else {
+                    "no scale set"
+                })
                 .color(Color32::from_rgb(200, 120, 0)),
-        ),
+            );
+        }
     };
     ui.separator();
     ui.label("Report in");
@@ -353,20 +555,42 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.add_space(4.0);
             ui.strong(format!("Sheets ({})", app.job.sheets.len()));
+            if !app.job.sheets.is_empty() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!app.naming(), egui::Button::new("Name from title blocks"))
+                        .on_hover_text("Read the sheet number from each sheet's title block and offer it as the sheet's name")
+                        .clicked()
+                    {
+                        app.name_sheets();
+                    }
+                    if app.naming() {
+                        ui.spinner();
+                    }
+                });
+            }
             ui.separator();
             let mut show = None;
             let mut remove = None;
             let mut rename = None;
+            let mut zone = None;
+            let mut revise = None;
             let rows: Vec<(u64, String, String)> = app
                 .job
                 .sheets
                 .iter()
                 .map(|s| {
-                    let scale = s
+                    let mut note = s
                         .scale
                         .as_ref()
                         .map_or_else(|| "no scale".to_string(), |x| x.label());
-                    (s.id, s.name.clone(), scale)
+                    if !s.zone.is_empty() {
+                        note = format!("{note} · {}", s.zone);
+                    }
+                    if s.previous.is_some() {
+                        note = format!("{note} · revised");
+                    }
+                    (s.id, s.name.clone(), note)
                 })
                 .collect();
             egui::ScrollArea::vertical()
@@ -392,6 +616,12 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                                 if ui.button("Rename").clicked() {
                                     rename = Some(id);
                                 }
+                                if ui.button("Set zone…").clicked() {
+                                    zone = Some(id);
+                                }
+                                if ui.button("Replace with revision…").clicked() {
+                                    revise = Some(id);
+                                }
                                 if ui.button("Remove sheet").clicked() {
                                     remove = Some(id);
                                 }
@@ -400,11 +630,23 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                         ui.label(RichText::new(format!("   {scale}")).small().weak());
                     }
                 });
-            if let Some(id) = show {
+            if let Some(id) = show
+                && app.may_switch()
+            {
                 app.show_sheet(id);
             }
             if let Some(id) = rename {
                 app.start_rename(Named::Sheet(id));
+            }
+            if let Some(id) = zone {
+                let text = app.job.sheet(id).map_or(String::new(), |s| s.zone.clone());
+                app.dialog = Some(Dialog::Zone {
+                    target: ZoneTarget::Sheet(id),
+                    text,
+                });
+            }
+            if let Some(id) = revise {
+                pick_revision(app, id);
             }
             if let Some(id) = remove {
                 app.edit(|job| {
@@ -434,6 +676,10 @@ enum Act {
 }
 
 pub fn items(app: &mut App, ui: &mut egui::Ui) {
+    tracked(app, ui, items_panel);
+}
+
+fn items_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::right("items").default_size(300.0).show(ui, |ui| {
         ui.add_space(4.0);
         ui.strong("Takeoff");
@@ -446,7 +692,7 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
                 (Kind::Volume, "+ Volume", "A new volume to measure: areas with a height or depth"),
             ];
             for (kind, label, hint) in kinds {
-                if ui.button(label).on_hover_text(hint).clicked() {
+                if ui.button(label).on_hover_text(hint).clicked() && app.may_switch() {
                     let id = app.new_item(kind);
                     match app.mode_for(kind) {
                         Some(mode) => app.set_mode(mode),
@@ -469,6 +715,16 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
             }
             if app.finding() {
                 ui.spinner();
+            }
+            if ui
+                .button("Count text…")
+                .on_hover_text("Count a tag written on the sheets, such as LP-1, on every sheet")
+                .clicked()
+            {
+                app.dialog = Some(Dialog::Text {
+                    text: String::new(),
+                    whole_word: true,
+                });
             }
             if !app.job.items.is_empty() {
                 let all_shown = app.job.items.iter().all(|i| !i.hidden);
@@ -574,9 +830,23 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
                 details(app, ui, index, &summary, &mut acts);
             }
         });
+        // Count items whose settings were changed are counted again once the mouse is let go
+        // and typing has stopped.
+        let settled = !ui.input(|i| i.pointer.any_down()) && !ui.ctx().egui_wants_keyboard_input();
+        if settled && !app.stale.is_empty() {
+            let stale: Vec<u64> = app.stale.drain().collect();
+            for id in stale {
+                if app.job.item(id).is_some() {
+                    app.start_count(id);
+                }
+            }
+        }
         for act in acts {
             match act {
                 Act::Activate(id) => {
+                    if !app.may_switch() {
+                        continue;
+                    }
                     app.active = Some(id);
                     // Keep the tool usable with the newly active item.
                     let Some(kind) = app.job.item(id).map(|i| i.what()) else {
@@ -642,49 +912,120 @@ fn details(
             .map_or(String::new(), |s| s.1.clone())
     };
     let mut changed = false;
+    let outside: usize = summary
+        .counts
+        .iter()
+        .filter(|r| r.item == id)
+        .map(|r| r.outside)
+        .sum();
+    let count_items: Vec<(u64, String)> = app
+        .job
+        .items
+        .iter()
+        .filter(|i| i.is_count())
+        .map(|i| (i.id, i.name.clone()))
+        .collect();
     if let takeoff::job::ItemKind::Count(c) = &mut app.job.items[index].kind {
-        match &mut c.symbol {
-            Some(s) => {
-                ui.label(RichText::new(format!("Symbol picked on {}", sheet_name(s.sheet))).weak());
-                ui.horizontal(|ui| {
+        if let Some(q) = &mut c.text {
+            ui.label(
+                RichText::new(format!(
+                    "Counts the text \"{}\" written on the sheets",
+                    q.text
+                ))
+                .weak(),
+            );
+            changed |= ui
+                .checkbox(&mut q.whole_word, "Whole tags only")
+                .on_hover_text("Don't count it inside a longer word or number")
+                .changed();
+            if ui
+                .button("Count again")
+                .on_hover_text("Search every sheet again. Your added and removed marks are kept.")
+                .clicked()
+            {
+                acts.push(Act::Recount(id));
+            }
+        } else {
+            match &mut c.symbol {
+                Some(s) => {
+                    ui.label(
+                        RichText::new(format!("Symbol picked on {}", sheet_name(s.sheet))).weak(),
+                    );
+                    ui.horizontal(|ui| {
                     ui.label("Tolerance");
                     changed |= ui
                         .add(egui::DragValue::new(&mut s.tolerance).range(0.1..=3.0).speed(0.02).suffix(" pt"))
                         .on_hover_text("How far a copy's lines may be from the picked symbol's. Raise it if copies are missed; lower it if look-alikes are counted.")
                         .changed();
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Copies may be");
-                    let text = |r: Rotation| match r {
-                        Rotation::Any => "turned any way",
-                        Rotation::RightAngles => "turned by 90°",
-                        Rotation::None => "upright only",
-                    };
-                    egui::ComboBox::from_id_salt("rotation")
-                        .selected_text(text(s.rotation))
-                        .show_ui(ui, |ui| {
-                            for r in [Rotation::Any, Rotation::RightAngles, Rotation::None] {
-                                changed |=
-                                    ui.selectable_value(&mut s.rotation, r, text(r)).changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Copies may be");
+                        let text = |r: Rotation| match r {
+                            Rotation::Any => "turned any way",
+                            Rotation::RightAngles => "turned by 90°",
+                            Rotation::None => "upright only",
+                        };
+                        egui::ComboBox::from_id_salt("rotation")
+                            .selected_text(text(s.rotation))
+                            .show_ui(ui, |ui| {
+                                for r in [Rotation::Any, Rotation::RightAngles, Rotation::None] {
+                                    changed |=
+                                        ui.selectable_value(&mut s.rotation, r, text(r)).changed();
+                                }
+                            });
+                    });
+                    changed |= ui
+                        .checkbox(&mut s.mirror, "Also count mirror images")
+                        .changed();
+                    ui.horizontal(|ui| {
+                        let mut bare = s.max_clutter.is_some();
+                        if ui
+                            .checkbox(&mut bare, "Skip copies with more drawn inside")
+                            .on_hover_text("Leaves out a busier symbol that contains this one: a plain receptacle is then not also counted where a GFCI one is drawn. A line running through the symbol counts as extra too, so raise the allowance if plain copies go missing.")
+                            .changed()
+                        {
+                            s.max_clutter = bare.then_some(0.25);
+                            changed = true;
+                        }
+                        if let Some(limit) = &mut s.max_clutter {
+                            let mut percent = *limit * 100.0;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut percent)
+                                        .range(0.0..=300.0)
+                                        .speed(0.5)
+                                        .suffix(" % allowed"),
+                                )
+                                .changed()
+                            {
+                                *limit = percent / 100.0;
+                                changed = true;
                             }
-                        });
-                });
-                changed |= ui
-                    .checkbox(&mut s.mirror, "Also count mirror images")
-                    .changed();
-                if ui
-                    .button("Count again")
-                    .on_hover_text(
-                        "Search every sheet again. Your added and removed marks are kept.",
-                    )
-                    .clicked()
-                {
-                    acts.push(Act::Recount(id));
+                        }
+                    });
+                    if ui
+                        .button("Count again")
+                        .on_hover_text(
+                            "Search every sheet again. Your added and removed marks are kept.",
+                        )
+                        .clicked()
+                    {
+                        acts.push(Act::Recount(id));
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("No symbol picked. Choose Pick symbol and drag a box around one, or add marks by hand with Add / remove.").weak());
                 }
             }
-            None => {
-                ui.label(RichText::new("No symbol picked. Choose Pick symbol and drag a box around one, or add marks by hand with Add / remove.").weak());
-            }
+        }
+        if outside > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{outside} found symbol(s) are not counted because of the sheets' count regions."
+                ))
+                .small()
+                .color(Color32::from_rgb(200, 120, 0)),
+            );
         }
         ui.add_space(4.0);
         egui::Grid::new("count-rows")
@@ -751,6 +1092,94 @@ fn details(
                     .color(Color32::from_rgb(200, 120, 0)),
             );
         }
+        ui.add_space(6.0);
+        ui.label(RichText::new("To order").small().strong());
+        if let takeoff::job::ItemKind::Length(l) = &mut app.job.items[index].kind {
+            ui.horizontal(|ui| {
+                ui.label("Multiply by");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut l.multiplier)
+                            .range(1.0..=500.0)
+                            .speed(0.05),
+                    )
+                    .on_hover_text(
+                        "How many times the run is pulled: 3 for three conductors in the conduit",
+                    )
+                    .changed();
+                ui.label("Waste");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut l.waste)
+                            .range(0.0..=100.0)
+                            .speed(0.2)
+                            .suffix(" %"),
+                    )
+                    .on_hover_text("Extra for cuts and scrap, added last")
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Drop / riser");
+                let mut text = l.drop.as_ref().map_or(String::new(), |d| d.text.clone());
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .hint_text("8ft")
+                        .desired_width(60.0),
+                );
+                if field
+                    .on_hover_text("Length that is not on the plan: down to a box, up to a tray. Added for each run and each counted symbol as set here.")
+                    .changed()
+                {
+                    // Kept as typed; it adds nothing until it reads as a length.
+                    l.drop = (!text.trim().is_empty()).then(|| takeoff::job::Depth {
+                        meters: takeoff::scale::parse_length(&text, unit)
+                            .map_or(0.0, |(m, _)| m),
+                        text: text.clone(),
+                    });
+                    changed = true;
+                }
+                ui.label("×");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut l.drops_per_run).range(0..=20))
+                    .on_hover_text("Drops for each run: 2 is one at each end")
+                    .changed();
+                ui.label("per run");
+            });
+            ui.horizontal(|ui| {
+                ui.label("and one per");
+                let name = l
+                    .drop_for
+                    .and_then(|d| count_items.iter().find(|c| c.0 == d))
+                    .map_or("nothing", |c| c.1.as_str());
+                egui::ComboBox::from_id_salt("drop-for")
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(&mut l.drop_for, None, "nothing")
+                            .changed();
+                        for (item, name) in &count_items {
+                            changed |= ui
+                                .selectable_value(&mut l.drop_for, Some(*item), name)
+                                .changed();
+                        }
+                    })
+                    .response
+                    .on_hover_text("A count whose every counted symbol adds one more drop");
+            });
+            if l.drop.as_ref().is_some_and(|d| d.meters <= 0.0) {
+                ui.label(
+                    RichText::new("Can't read that drop as a length; try 8ft, 30in or 2.5m.")
+                        .small()
+                        .color(Color32::from_rgb(200, 120, 0)),
+                );
+            }
+            if l.has_extras() {
+                ui.horizontal(|ui| {
+                    ui.label("Length to order");
+                    ui.strong(fmt_length(summary.order_total(id), unit));
+                });
+            }
+        }
         measurements(app, ui, index, &sheet_name, acts);
     } else {
         let volume = app.job.items[index].what() == Kind::Volume;
@@ -786,6 +1215,13 @@ fn details(
                 ui.strong(fmt_quantity(summary.area_total(id).0, unit, volume));
                 ui.end_row();
             });
+        if !volume {
+            ui.horizontal(|ui| {
+                ui.label("Perimeter");
+                ui.strong(fmt_length(summary.perimeter_total(id), unit))
+                    .on_hover_text("The length of the areas' outlines, without their cut-outs");
+            });
+        }
         if summary.area_total(id).1 > 0 {
             ui.label(
                 RichText::new("Sheets without a scale are not in the total.")
@@ -797,6 +1233,41 @@ fn details(
     }
     if changed {
         app.dirty = true;
+        // What a count item looks for changed: its count is out of date until it is counted
+        // again, which happens by itself when the change is finished.
+        if app.job.items[index].is_count() {
+            app.stale.insert(id);
+        }
+    }
+    let kind = app.job.items[index].what();
+    let zones: Vec<&takeoff::job::ZoneRow> =
+        summary.zones.iter().filter(|z| z.item == id).collect();
+    if !zones.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new("By zone").small().strong());
+        egui::Grid::new("zone-rows")
+            .striped(true)
+            .num_columns(2)
+            .show(ui, |ui| {
+                for z in zones {
+                    ui.label(if z.zone.is_empty() {
+                        "(no zone)"
+                    } else {
+                        &z.zone
+                    });
+                    let mut text = match kind {
+                        Kind::Count => format!("{:.0} ea", z.quantity),
+                        Kind::Length => fmt_length(z.quantity, unit),
+                        Kind::Area => fmt_quantity(z.quantity, unit, false),
+                        Kind::Volume => fmt_quantity(z.quantity, unit, true),
+                    };
+                    if z.unscaled > 0 {
+                        text.push_str(" +?");
+                    }
+                    ui.strong(text);
+                    ui.end_row();
+                }
+            });
     }
     ui.add_space(8.0);
     if ui.button("Delete item").clicked() {
@@ -968,11 +1439,15 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                         egui::Grid::new("found").striped(true).num_columns(3).show(ui, |ui| {
+                            // What each is added with depends on which bigger symbols
+                            // are added too.
+                            let wanted: std::collections::HashSet<usize> =
+                                list.iter().filter(|f| f.add).map(|f| f.id).collect();
                             for f in list.iter_mut() {
                                 ui.checkbox(&mut f.add, "");
                                 preview(ui, &f.template);
                                 ui.vertical(|ui| {
-                                    ui.strong(format!("{} found", f.count()));
+                                    ui.strong(format!("{} found", f.count_given(&wanted)));
                                     ui.label(
                                         RichText::new(format!(
                                             "on {} sheet(s), {:.2} x {:.2} in on the sheet",
@@ -1038,7 +1513,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if (ui.button("Add volume").clicked() || entered)
-                            && app.add_shape(*outline, Some(text))
+                            && app.add_shape(outline.clone(), Some(text))
                         {
                             keep = false;
                         }
@@ -1050,6 +1525,227 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     if !app.status.is_empty() && keep {
                         ui.label(RichText::new(&app.status).small().weak());
                     }
+                });
+        }
+        Dialog::Zone { target, text } => {
+            let names = app.job.zone_names();
+            egui::Window::new("Zone")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label(match target {
+                        ZoneTarget::Sheet(_) => "Zone for everything on this sheet:",
+                        ZoneTarget::Rect(_) => "Zone for what is inside the box:",
+                    });
+                    let field = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("Level 2, Plant room, Phase 1")
+                            .desired_width(200.0),
+                    );
+                    if !field.has_focus() && !field.lost_focus() {
+                        field.request_focus();
+                    }
+                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if !names.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for name in &names {
+                                if ui.small_button(name).clicked() {
+                                    *text = name.clone();
+                                }
+                            }
+                        });
+                    }
+                    if matches!(target, ZoneTarget::Sheet(_)) {
+                        ui.label(RichText::new("Leave it empty for no zone.").small().weak());
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if (ui.button("Set zone").clicked() || entered)
+                            && app.set_zone(*target, text)
+                        {
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                    if !app.status.is_empty() && keep {
+                        ui.label(RichText::new(&app.status).small().weak());
+                    }
+                });
+        }
+        Dialog::Revise {
+            sheet,
+            file,
+            pages,
+            page,
+            all,
+        } => {
+            let name = |p: &std::path::Path| {
+                p.file_name()
+                    .map_or(String::new(), |n| n.to_string_lossy().into_owned())
+            };
+            let old = app
+                .job
+                .sheet(*sheet)
+                .map(|s| (s.name.clone(), name(&s.file)));
+            let (sheet_name, old_file) = old.unwrap_or_default();
+            egui::Window::new("Replace with revision")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label(format!("{sheet_name} will show {}.", name(file)));
+                    ui.label(
+                        RichText::new("Everything taken off the sheet stays where it is. Symbols are counted again on the new drawing, and what changed is highlighted so you can check it.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!*all, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Page of the revised PDF");
+                            ui.add(egui::DragValue::new(page).range(1..=*pages));
+                            ui.label(format!("of {pages}"));
+                        });
+                    });
+                    ui.checkbox(
+                        all,
+                        format!("Do the same for every sheet from {old_file}, page for page"),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace").clicked()
+                            && app.revise(*sheet, file, page.saturating_sub(1), *all)
+                        {
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                    if !app.status.is_empty() && keep {
+                        ui.label(RichText::new(&app.status).small().weak());
+                    }
+                });
+        }
+        Dialog::Text { text, whole_word } => {
+            egui::Window::new("Count text")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("Text to count on every sheet:");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("LP-1")
+                            .desired_width(200.0),
+                    );
+                    if !field.has_focus() && !field.lost_focus() {
+                        field.request_focus();
+                    }
+                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    ui.checkbox(whole_word, "Whole tags only")
+                        .on_hover_text("Don't count it inside a longer word or number: 52 is not counted in 152");
+                    ui.label(
+                        RichText::new("Finds text the PDF holds as text. Lettering drawn as lines can't be found this way.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if (ui.button("Count").clicked() || entered)
+                            && app.count_text(text, *whole_word)
+                        {
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                    if !app.status.is_empty() && keep {
+                        ui.label(RichText::new(&app.status).small().weak());
+                    }
+                });
+        }
+        Dialog::Names { list } => {
+            let mut apply = false;
+            egui::Window::new("Sheet names")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("These sheet numbers were read from the title blocks. Tick the ones to use.");
+                    ui.label(
+                        RichText::new("A guess from the lettering at the edge of each sheet: correct any that are wrong.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        egui::Grid::new("names").striped(true).num_columns(3).show(ui, |ui| {
+                            for n in list.iter_mut() {
+                                ui.checkbox(&mut n.apply, "");
+                                ui.label(&n.old);
+                                ui.add(egui::TextEdit::singleline(&mut n.new).desired_width(120.0));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let ticked = list.iter().filter(|n| n.apply).count();
+                        if ui
+                            .add_enabled(ticked > 0, egui::Button::new(format!("Rename {ticked}")))
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                });
+            if apply {
+                app.apply_names(list);
+                keep = false;
+            }
+        }
+        Dialog::ConfirmOpen { path } => {
+            let path = path.clone();
+            egui::Window::new("Unsaved takeoff")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("This takeoff has changes that are not saved.");
+                    ui.label(
+                        RichText::new(format!("Opening {} replaces it.", path.display()))
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save, then open").clicked() {
+                            keep = false;
+                            if save(app) {
+                                app.open_job(&path);
+                            }
+                        }
+                        if ui.button("Open without saving").clicked() {
+                            keep = false;
+                            app.open_job(&path);
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
                 });
         }
         Dialog::ConfirmClose => {

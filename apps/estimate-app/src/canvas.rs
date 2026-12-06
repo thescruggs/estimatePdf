@@ -7,7 +7,7 @@ use egui::{
 use pdfcraft_render::{RenderRequest, RequestKind, Tile};
 use takeoff::{
     Point,
-    job::{ItemKind, Outline, path_length},
+    job::{ItemKind, Outline, RegionKind, path_length},
     snap::{Snap, SnapKind},
 };
 
@@ -49,6 +49,8 @@ pub struct View {
     drag_from: Option<Point>,
     /// Where the pointer is on the page, after snapping.
     pub hover: Option<Snap>,
+    /// A mouse button is held down on the sheet (panning, drawing).
+    pub pressed: bool,
 }
 
 impl Default for View {
@@ -61,6 +63,7 @@ impl Default for View {
             raster: Raster::default(),
             drag_from: None,
             hover: None,
+            pressed: false,
         }
     }
 }
@@ -175,7 +178,68 @@ fn draw_outline(
             painter.rect_filled(r, 0.0, fill);
             painter.rect_stroke(r, 0.0, stroke, StrokeKind::Middle);
         }
+        Outline::Polygon { points } => {
+            let corners: Vec<Pos2> = points.iter().map(|p| view.to_screen(*p)).collect();
+            // Shading is worked out every frame; a polygon with a great many corners is only
+            // outlined.
+            if corners.len() <= 300 {
+                let mut mesh = egui::Mesh::default();
+                for p in &corners {
+                    mesh.colored_vertex(*p, fill);
+                }
+                for [a, b, c] in triangles(&corners) {
+                    mesh.add_triangle(a, b, c);
+                }
+                painter.add(Shape::mesh(mesh));
+            }
+            painter.add(Shape::closed_line(corners, stroke));
+        }
     }
+}
+
+/// A polygon cut into triangles (corner numbers), by clipping ears. Corners may run either way
+/// round and the polygon may be concave; one that crosses itself is filled only roughly.
+fn triangles(p: &[Pos2]) -> Vec<[u32; 3]> {
+    let cross = |a: Pos2, b: Pos2, c: Pos2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let area: f32 = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    let turn = if area >= 0.0 { 1.0 } else { -1.0 };
+    let mut left: Vec<u32> = (0..p.len() as u32).collect();
+    let mut out = Vec::new();
+    let mut tries = 0;
+    while left.len() > 3 && tries < 4 * p.len() * p.len() + 16 {
+        tries += 1;
+        let n = left.len();
+        let ear = (0..n).find(|i| {
+            let (a, b, c) = (left[(i + n - 1) % n], left[*i], left[(i + 1) % n]);
+            let (pa, pb, pc) = (p[a as usize], p[b as usize], p[c as usize]);
+            if cross(pa, pb, pc) * turn <= 0.0 {
+                return false;
+            }
+            // No other corner may lie inside the ear.
+            !left.iter().any(|q| {
+                let q = *q;
+                q != a && q != b && q != c && {
+                    let x = p[q as usize];
+                    cross(pa, pb, x) * turn >= 0.0
+                        && cross(pb, pc, x) * turn >= 0.0
+                        && cross(pc, pa, x) * turn >= 0.0
+                }
+            })
+        });
+        // A polygon that crosses itself may have no ear left: clip any corner to finish.
+        let i = ear.unwrap_or(0);
+        out.push([left[(i + n - 1) % n], left[i], left[(i + 1) % n]]);
+        left.remove(i);
+    }
+    if let [a, b, c] = left[..] {
+        out.push([a, b, c]);
+    }
+    out
 }
 
 fn message(painter: &egui::Painter, rect: egui::Rect, text: &str) {
@@ -241,7 +305,7 @@ impl App {
     pub fn fmt_shape(&self, shape: &takeoff::job::Shape) -> String {
         match (self.job.quantity(shape), &shape.depth) {
             (Some(v), depth) => fmt_quantity(v, self.job.unit, depth.is_some()),
-            (None, None) => format!("{:.2} sq in on sheet", shape.outline.area() / 5184.0),
+            (None, None) => format!("{:.2} sq in on sheet", shape.area() / 5184.0),
             (None, Some(_)) => "no scale".to_string(),
         }
     }
@@ -255,6 +319,11 @@ impl App {
                 self.fmt_points(sheet, rect[2] - rect[0]),
                 self.fmt_points(sheet, rect[3] - rect[1])
             ),
+            Outline::Polygon { points } => format!(
+                "{} corners, {} around",
+                points.len(),
+                self.fmt_points(sheet, outline.perimeter())
+            ),
         }
     }
 }
@@ -263,6 +332,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = resp.rect;
     app.view.rect = rect;
+    app.view.pressed = resp.is_pointer_button_down_on();
     let Some(sheet) = app.current else {
         message(
             &painter,
@@ -280,6 +350,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.load_page(sheet);
         return;
     };
+    if app.revised() && app.show_changes {
+        app.load_changes();
+    }
     let page = &loaded.page;
     let size = vec2(page.width.max(1.0) as f32, page.height.max(1.0) as f32);
     if app.view.fit && rect.width() > 10.0 && rect.height() > 10.0 {
@@ -383,12 +456,56 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .job
                     .run_at(sheet, at, reach)
                     .or_else(|| app.job.shape_at(sheet, at, reach / 2.0));
+                app.selected_region = None;
                 if let Some((item, _)) = app.selected {
                     app.active = Some(item);
                     app.status =
                         "Measurement selected. Name it in the list on the right; Delete removes it."
                             .into();
+                } else if let Some((item, name)) = app.job.items.iter().find_map(|i| {
+                    // A counted symbol: its item becomes the one being worked on.
+                    let reach = app.job.mark_radius(i.id).max(reach);
+                    let mark = app.job.mark_at(i.id, sheet, at, reach)?;
+                    (!i.hidden && !mark.excluded).then(|| (i.id, i.name.clone()))
+                }) {
+                    app.active = Some(item);
+                    app.status = format!("{name}. Choose Add / remove (C) to correct its count.");
+                } else if let Some(region) = app.job.region_at(sheet, at) {
+                    app.selected_region = Some(region.id);
+                    app.status = "Region selected. Delete removes it.".into();
                 }
+            }
+        }
+        Tool::Region if !space => {
+            if resp.drag_started_by(PointerButton::Primary) {
+                let origin = ui.input(|i| i.pointer.press_origin());
+                app.view.drag_from = origin.map(|p| app.view.to_page(p));
+            }
+            if resp.drag_stopped_by(PointerButton::Primary)
+                && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover)
+            {
+                let b = b.point;
+                let r = [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[0].max(b[0]),
+                    a[1].max(b[1]),
+                ];
+                if r[2] - r[0] > 2.0 && r[3] - r[1] > 2.0 {
+                    app.draw_region(r);
+                } else {
+                    app.status = "Drag a box around the part of the sheet.".into();
+                }
+            }
+            // A click on a region selects it, so Delete removes it without changing tools.
+            if let Some(pos) = click {
+                let at = app.view.to_page(pos);
+                app.selected_region = app.job.region_at(sheet, at).map(|r| r.id);
+                app.status = if app.selected_region.is_some() {
+                    "Region selected. Delete removes it.".into()
+                } else {
+                    app.region.hint().into()
+                };
             }
         }
         Tool::Symbol if !space => {
@@ -436,6 +553,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 && let Some(h) = app.view.hover
             {
                 app.move_mark(mark, [h.point[0] + grab[0], h.point[1] + grab[1]]);
+            }
+        }
+        Tool::Measure if app.mode.polygon() => {
+            if let Some(pos) = click
+                && app.dialog.is_none()
+            {
+                let p = place(app, pos).point;
+                let near = |q: &Point| app.view.to_screen(*q).distance(pos) < 7.0;
+                // A click on the first corner closes the polygon; so does one on the last
+                // corner again (the second click of a double-click).
+                let closes = app.measure.len() >= 3
+                    && (app.measure.first().is_some_and(near)
+                        || app.measure.last().is_some_and(near));
+                if closes {
+                    app.finish_polygon();
+                } else if !app.measure.last().is_some_and(near) {
+                    app.measure.push(p);
+                }
+            }
+            if resp.double_clicked() && app.measure.len() >= 3 {
+                app.finish_polygon();
             }
         }
         Tool::Measure if app.mode != Mode::Line => {
@@ -502,7 +640,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.click_calibrate(p);
             }
         }
-        Tool::Symbol => {}
+        Tool::Symbol | Tool::Region => {}
     }
 }
 
@@ -664,6 +802,84 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
     let view = &app.view;
     let to = |p: Point| view.to_screen(p);
 
+    // What a revision changed, under the takeoff.
+    if app.show_changes
+        && let Some(diff) = app.changes()
+    {
+        let seen = view.rect.expand(40.0);
+        let mut drawn = 0;
+        for (lines, color) in [
+            (&diff.removed, Color32::from_rgb(225, 45, 45)),
+            (&diff.added, Color32::from_rgb(0, 165, 80)),
+        ] {
+            for l in lines {
+                let (a, b) = (to(l[0]), to(l[1]));
+                if drawn < 40_000 && seen.intersects(egui::Rect::from_two_pos(a, b)) {
+                    painter.line_segment([a, b], Stroke::new(2.2, color));
+                    drawn += 1;
+                }
+            }
+        }
+        for (rects, color) in [
+            (&diff.removed_text, Color32::from_rgb(225, 45, 45)),
+            (&diff.added_text, Color32::from_rgb(0, 165, 80)),
+        ] {
+            for r in rects {
+                let r = egui::Rect::from_min_max(to([r[0], r[1]]), to([r[2], r[3]]));
+                painter.rect_filled(r, 0.0, color.gamma_multiply(0.3));
+            }
+        }
+        let cloud = Color32::from_rgb(240, 140, 0);
+        for b in &diff.boxes {
+            let r = egui::Rect::from_min_max(to([b[0], b[1]]), to([b[2], b[3]])).expand(3.0);
+            if seen.intersects(r) {
+                painter.rect_stroke(r, 6.0, Stroke::new(1.6, cloud), StrokeKind::Outside);
+            }
+        }
+    }
+
+    // Zones and count regions.
+    for region in app.job.regions.iter().filter(|r| r.sheet == sheet) {
+        let r = egui::Rect::from_min_max(
+            to([region.rect[0], region.rect[1]]),
+            to([region.rect[2], region.rect[3]]),
+        );
+        let (color, label) = match &region.kind {
+            RegionKind::Zone { name } => (accent(app.dark), name.clone()),
+            RegionKind::Exclude => (Color32::from_rgb(215, 60, 60), "not counted".to_string()),
+            RegionKind::Only => (
+                Color32::from_rgb(40, 150, 80),
+                "count only here".to_string(),
+            ),
+        };
+        let selected = app.selected_region == Some(region.id);
+        if matches!(region.kind, RegionKind::Exclude) || selected {
+            painter.rect_filled(
+                r,
+                0.0,
+                color.gamma_multiply(if selected { 0.22 } else { 0.1 }),
+            );
+        }
+        let edge = [
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+            r.left_top(),
+        ];
+        painter.extend(Shape::dashed_line(
+            &edge,
+            Stroke::new(if selected { 2.6 } else { 1.4 }, color),
+            7.0,
+            4.0,
+        ));
+        let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), Color32::WHITE);
+        let at = r.left_top() + vec2(3.0, 3.0);
+        let back = egui::Rect::from_min_size(at, galley.size()).expand2(vec2(4.0, 2.0));
+        painter.rect_filled(back, 3.0, color);
+        painter.galley(at, galley, Color32::WHITE);
+    }
+
     for item in app.job.items.iter().filter(|i| !i.hidden) {
         let color = item.color;
         let active = app.active == Some(item.id);
@@ -691,7 +907,11 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                 }
                 // Removed marks are kept (so counting again doesn't bring them back) but not
                 // shown. Found and hand-added marks look the same.
-                for m in c.marks.iter().filter(|m| m.sheet == sheet && !m.excluded) {
+                for m in c
+                    .marks
+                    .iter()
+                    .filter(|m| m.sheet == sheet && app.job.counts(m))
+                {
                     let r = app.job.mark_box(item.id, m);
                     let mut shape =
                         egui::Rect::from_min_max(to([r[0], r[1]]), to([r[2], r[3]])).expand(2.5);
@@ -730,6 +950,15 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                         rgba(color, if selected { 95 } else { 55 }),
                         Stroke::new(pen, rgb(color)),
                     );
+                    // Cut-outs show the paper through.
+                    let paper = if app.dark {
+                        Color32::from_rgba_unmultiplied(18, 18, 18, 200)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+                    };
+                    for hole in &shape.holes {
+                        draw_outline(painter, view, hole, paper, Stroke::new(1.2, rgb(color)));
+                    }
                     let mut text = app.fmt_shape(shape);
                     if let Some(d) = &shape.depth {
                         text = format!("{text} ({})", d.text);
@@ -830,7 +1059,50 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                 .and_then(|id| app.job.item(id))
                 .filter(|i| i.what() == app.mode.kind())
                 .map_or([0, 90, 255], |i| i.color);
-            if let (Some(a), Some(h), Some(shape)) =
+            let color = if matches!(app.mode, Mode::Cutout(_)) {
+                [230, 120, 0]
+            } else {
+                color
+            };
+            if app.mode.polygon() {
+                // The corners clicked so far, and where the next one would go.
+                let mut points = app.measure.clone();
+                if let Some(h) = hover.filter(|_| !points.is_empty()) {
+                    points.push(h.point);
+                }
+                if points.len() >= 3 {
+                    let o = Outline::Polygon {
+                        points: points.clone(),
+                    };
+                    draw_outline(
+                        painter,
+                        view,
+                        &o,
+                        rgba(color, 45),
+                        Stroke::new(1.0, rgba(color, 120)),
+                    );
+                    let area = match app.job.real(sheet, 1.0) {
+                        Some(k) => fmt_quantity(o.area() * k * k, app.job.unit, false),
+                        None => format!("{:.2} sq in on sheet", o.area() / 5184.0),
+                    };
+                    if let Some(h) = hover {
+                        tag(painter, to(h.point) + vec2(0.0, -20.0), &area, rgb(color));
+                    }
+                }
+                let screen: Vec<Pos2> = points.iter().map(|p| to(*p)).collect();
+                if screen.len() >= 2 {
+                    painter.add(Shape::line(screen.clone(), Stroke::new(2.0, rgb(color))));
+                }
+                for (i, p) in screen.iter().take(app.measure.len()).enumerate() {
+                    // The first corner is the one to click to close the shape.
+                    let r = if i == 0 && app.measure.len() >= 3 {
+                        5.5
+                    } else {
+                        3.0
+                    };
+                    painter.circle_filled(*p, r, rgb(color));
+                }
+            } else if let (Some(a), Some(h), Some(shape)) =
                 (app.measure.first().copied(), hover, app.mode.shape())
             {
                 let o = outline(shape, a, h.point);
@@ -884,7 +1156,7 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                 }
             }
         }
-        Tool::Symbol => {
+        Tool::Symbol | Tool::Region => {
             if let (Some(a), Some(h)) = (view.drag_from, hover) {
                 let r = egui::Rect::from_two_pos(to(a), to(h.point));
                 painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 90, 255, 25));

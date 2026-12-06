@@ -1320,7 +1320,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "estimate-app"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "eframe",
  "egui",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-cli"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "clap",
  "serde",
@@ -2791,11 +2791,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdfcraft-edit"
+version = "0.4.0"
+dependencies = [
+ "pdfcraft-content",
+ "pdfcraft-cos",
+ "pdfcraft-fonts",
+ "pdfcraft-model",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pdfcraft-filters"
 version = "0.4.0"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "pdfcraft-fonts"
+version = "0.4.0"
+dependencies = [
+ "pdfcraft-cos",
+ "skrifa 0.44.0",
 ]
 
 [[package]]
@@ -3644,10 +3663,12 @@ dependencies = [
 
 [[package]]
 name = "takeoff"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "pdfcraft-content",
  "pdfcraft-cos",
+ "pdfcraft-edit",
+ "pdfcraft-fonts",
  "pdfcraft-model",
  "serde",
  "serde_json",

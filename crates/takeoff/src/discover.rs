@@ -37,6 +37,8 @@ pub struct Cluster {
     pub length: f64,
     /// The largest distance between two of its line ends: the same however it is turned.
     pub diameter: f64,
+    /// Two like pieces facing each other across a gap, taken as one: a transformer's windings.
+    pub paired: bool,
 }
 
 /// A symbol found on a set of pages.
@@ -46,13 +48,22 @@ pub struct Discovered {
     pub page: usize,
     pub rect: Rect,
     pub template: Template,
-    /// The matcher's hits, per page given.
+    /// A number that tells this symbol from the others found with it.
+    pub id: usize,
+    /// The matcher's hits for `template`, per page given.
     pub hits: Vec<Vec<Hit>>,
+    /// Copies drawn slightly differently, which `template` itself does not match (a variant of
+    /// the symbol on another sheet), per page. Counting `template` again will not find these.
+    pub extra: Vec<Vec<Hit>>,
+    /// Copies that `template` matches but that are part of a bigger found symbol (one winding
+    /// of a transformer), per page, with that symbol's `id`. Not in [`Discovered::count`].
+    pub inside: Vec<Vec<(Hit, usize)>>,
 }
 
 impl Discovered {
+    /// The copies that are this symbol's own: matched or variant, and not part of a bigger one.
     pub fn count(&self) -> usize {
-        self.hits.iter().map(Vec::len).sum()
+        self.hits.iter().chain(&self.extra).map(Vec::len).sum()
     }
 }
 
@@ -169,10 +180,72 @@ pub fn clusters(page: &Page) -> Vec<Cluster> {
             segments: p.segments,
             length: p.length,
             diameter,
+            paired: false,
         });
     }
     out.retain(|c| c.segments >= MIN_SEGMENTS && side(c.rect) >= MIN_SIDE);
-    out
+    pair(out)
+}
+
+/// Whether two pieces are the two halves of one symbol: the same size, long and thin, lying
+/// side by side along their length with a gap no wider than they are.
+fn facing(a: Rect, b: Rect) -> bool {
+    let (aw, ah, bw, bh) = (a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1]);
+    let close = |x: f64, y: f64| (x - y).abs() <= (x.max(y) * 0.05).max(0.5);
+    if !close(aw, bw) || !close(ah, bh) {
+        return false;
+    }
+    // `l` runs along the pieces, `s` across them.
+    let (l, s) = if aw >= ah { (0, 1) } else { (1, 0) };
+    let (long, short) = (a[l + 2] - a[l], a[s + 2] - a[s]);
+    if long < 2.0 * short {
+        return false;
+    }
+    let gap = (b[s] - a[s + 2]).max(a[s] - b[s + 2]);
+    (a[l] - b[l]).abs() <= long * 0.1 && gap > 0.0 && gap <= short
+}
+
+/// Joins pieces that face exactly one other like piece. Three in a row are left alone: there is
+/// no telling which two belong together.
+fn pair(mut all: Vec<Cluster>) -> Vec<Cluster> {
+    // Every piece is compared with every other: on a sheet with a great many pieces that is
+    // too slow to be worth it, and halves are then offered separately.
+    if all.len() > 5000 {
+        return all;
+    }
+    let partners: Vec<Vec<usize>> = (0..all.len())
+        .map(|i| {
+            (0..all.len())
+                .filter(|j| *j != i && facing(all[i].rect, all[*j].rect))
+                .collect()
+        })
+        .collect();
+    let mut gone = vec![false; all.len()];
+    for i in 0..all.len() {
+        if let [j] = partners[i][..]
+            && j > i
+            && partners[j].len() == 1
+        {
+            let (a, b) = (all[i].rect, all[j].rect);
+            let rect = [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ];
+            all[i] = Cluster {
+                rect,
+                segments: all[i].segments + all[j].segments,
+                length: all[i].length + all[j].length,
+                diameter: dist([rect[0], rect[1]], [rect[2], rect[3]]),
+                paired: true,
+            };
+            gone[j] = true;
+        }
+    }
+    let mut keep = gone.iter().map(|g| !g);
+    all.retain(|_| keep.next().unwrap_or(true));
+    all
 }
 
 fn alike(a: f64, b: f64) -> bool {
@@ -208,7 +281,8 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
             }
         }
     }
-    groups.retain(|g| g.members.len() >= 2);
+    // A joined pair is a repeat in itself; the matcher still has to find it twice.
+    groups.retain(|g| g.members.len() >= 2 || g.like.paired);
     groups.sort_by(|a, b| {
         b.members
             .len()
@@ -219,13 +293,14 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
 
     let indexes: Vec<PageIndex> = pages.iter().map(|p| PageIndex::new(p)).collect();
     let mut out: Vec<Discovered> = Vec::new();
+    let mut next_id = 0;
     for g in groups {
         let (slot, rect) = g.members[0];
         let center = [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0];
         let reach = (rect[2] - rect[0]).min(rect[3] - rect[1]) / 2.0;
         // Already counted as a copy of a symbol found before (two groups of one symbol)?
         let known = out.iter().any(|d| {
-            d.hits[slot].iter().any(|h| {
+            d.hits[slot].iter().chain(&d.extra[slot]).any(|h| {
                 dist(h.center, center) <= reach && alike(side(h.rect) + 1.0, side(rect) + 1.0)
             })
         });
@@ -244,12 +319,82 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
             page: slot,
             rect: grown,
             template,
+            id: next_id,
+            extra: vec![Vec::new(); hits.len()],
+            inside: vec![Vec::new(); hits.len()],
             hits,
         };
-        if found.count() >= 2 {
-            out.push(found);
+        next_id += 1;
+        if found.count() < 2 {
+            continue;
+        }
+        // Two symbols that both match the same copy are one symbol drawn slightly differently
+        // from sheet to sheet: the later one's other copies go to the earlier.
+        let same = |a: &Hit, b: &Hit| {
+            (side(a.rect) - side(b.rect)).abs() <= side(a.rect) * 0.1
+                && dist(a.center, b.center) <= side(a.rect) * 0.1
+        };
+        let twin = out.iter().position(|d| {
+            d.hits
+                .iter()
+                .zip(&d.extra)
+                .zip(&found.hits)
+                .any(|((own, extra), new)| {
+                    own.iter()
+                        .chain(extra)
+                        .any(|a| new.iter().any(|b| same(a, b)))
+                })
+        });
+        match twin {
+            Some(t) => {
+                let d = &mut out[t];
+                for ((own, extra), new) in d.hits.iter().zip(&mut d.extra).zip(found.hits) {
+                    for h in new {
+                        if !own.iter().chain(extra.iter()).any(|a| same(a, &h)) {
+                            extra.push(h);
+                        }
+                    }
+                }
+            }
+            None => out.push(found),
         }
     }
+    // A copy lying inside a copy of a bigger symbol is part of that symbol: one winding of a
+    // transformer is not counted again as a coil. It is set aside, not forgotten: if the
+    // bigger symbol is not wanted, the copy is the smaller one's after all.
+    let area = |r: Rect| (r[2] - r[0]) * (r[3] - r[1]);
+    let bigger: Vec<Vec<Vec<(Rect, usize)>>> = out
+        .iter()
+        .map(|d| {
+            (0..pages.len())
+                .map(|slot| {
+                    out.iter()
+                        .filter(|o| area(o.rect) >= 1.5 * area(d.rect))
+                        .flat_map(|o| {
+                            o.hits[slot]
+                                .iter()
+                                .chain(&o.extra[slot])
+                                .map(|h| (h.rect, o.id))
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    for (d, bigger) in out.iter_mut().zip(&bigger) {
+        for (slot, bigger) in bigger.iter().enumerate() {
+            let owner = |h: &Hit| bigger.iter().find(|b| contains(b.0, h.rect)).map(|b| b.1);
+            let (own, part): (Vec<Hit>, Vec<Hit>) =
+                d.hits[slot].iter().partition(|h| owner(h).is_none());
+            d.inside[slot] = part
+                .into_iter()
+                .filter_map(|h| Some((h, owner(&h)?)))
+                .collect();
+            d.hits[slot] = own;
+            d.extra[slot].retain(|h| owner(h).is_none());
+        }
+    }
+    out.retain(|d| d.count() >= 2);
     out.sort_by_key(|d| std::cmp::Reverse(d.count()));
     out
 }

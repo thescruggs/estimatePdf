@@ -18,7 +18,8 @@ use pdfcraft_render::{RenderConfig, RenderPool};
 use takeoff::{
     Document, Page, Point, Rect,
     discover::discover,
-    job::{Job, Kind, MarkEdit, Outline, ScaleSource, Symbol},
+    job::{Job, Kind, MarkEdit, Outline, RegionKind, ScaleSource, Symbol, TextQuery},
+    revise::Diff,
     runs::{RunIndex, TraceOptions, lines},
     scale::Unit,
     snap::Snapper,
@@ -41,16 +42,19 @@ pub enum Tool {
     Trace,
     /// Click two points a known distance apart to set the sheet's scale.
     Calibrate,
+    /// Drag a box that is a zone, or that says where symbols are counted.
+    Region,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [
+    pub const ALL: [Tool; 7] = [
         Tool::Select,
         Tool::Symbol,
         Tool::Count,
         Tool::Measure,
         Tool::Trace,
         Tool::Calibrate,
+        Tool::Region,
     ];
 
     pub fn label(self) -> &'static str {
@@ -61,6 +65,20 @@ impl Tool {
             Tool::Measure => "Measure",
             Tool::Trace => "Trace run",
             Tool::Calibrate => "Calibrate",
+            Tool::Region => "Regions",
+        }
+    }
+
+    /// The key that chooses this tool.
+    pub fn key(self) -> &'static str {
+        match self {
+            Tool::Select => "V",
+            Tool::Symbol => "P",
+            Tool::Count => "C",
+            Tool::Measure => "L",
+            Tool::Trace => "T",
+            Tool::Calibrate => "K",
+            Tool::Region => "R",
         }
     }
 
@@ -84,6 +102,41 @@ impl Tool {
             Tool::Calibrate => {
                 "Click the two ends of a known distance (a dimension or the scale bar), then type its real length."
             }
+            Tool::Region => RegionDraw::Zone.hint(),
+        }
+    }
+}
+
+/// What a box dragged with the Regions tool becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionDraw {
+    Zone,
+    Exclude,
+    Only,
+}
+
+impl RegionDraw {
+    pub const ALL: [RegionDraw; 3] = [RegionDraw::Zone, RegionDraw::Exclude, RegionDraw::Only];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RegionDraw::Zone => "Zone…",
+            RegionDraw::Exclude => "Don't count here",
+            RegionDraw::Only => "Count only here",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            RegionDraw::Zone => {
+                "Drag a box around part of the sheet and name it: what is inside is reported under that zone. With Select, click a region and press Delete to remove it."
+            }
+            RegionDraw::Exclude => {
+                "Drag a box around what must not be counted, such as the symbol legend. Symbols found inside are left out of every count."
+            }
+            RegionDraw::Only => {
+                "Drag a box around the part of the sheet to count. Symbols found outside it are left out of every count."
+            }
         }
     }
 }
@@ -91,16 +144,23 @@ impl Tool {
 /// A shape an area or volume is drawn as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
+    Polygon,
     Circle,
     Rectangle,
     Square,
 }
 
 impl ShapeKind {
-    pub const ALL: [ShapeKind; 3] = [ShapeKind::Circle, ShapeKind::Rectangle, ShapeKind::Square];
+    pub const ALL: [ShapeKind; 4] = [
+        ShapeKind::Polygon,
+        ShapeKind::Rectangle,
+        ShapeKind::Square,
+        ShapeKind::Circle,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            ShapeKind::Polygon => "Polygon",
             ShapeKind::Circle => "Circle",
             ShapeKind::Rectangle => "Rectangle",
             ShapeKind::Square => "Square",
@@ -116,6 +176,8 @@ pub enum Mode {
     Area(ShapeKind),
     /// An area with a height or depth, asked for when the shape is drawn.
     Volume(ShapeKind),
+    /// An opening taken out of the area or volume it is drawn in.
+    Cutout(ShapeKind),
 }
 
 impl Mode {
@@ -123,7 +185,7 @@ impl Mode {
     pub fn kind(self) -> Kind {
         match self {
             Mode::Line => Kind::Length,
-            Mode::Area(_) => Kind::Area,
+            Mode::Area(_) | Mode::Cutout(_) => Kind::Area,
             Mode::Volume(_) => Kind::Volume,
         }
     }
@@ -131,8 +193,13 @@ impl Mode {
     pub fn shape(self) -> Option<ShapeKind> {
         match self {
             Mode::Line => None,
-            Mode::Area(s) | Mode::Volume(s) => Some(s),
+            Mode::Area(s) | Mode::Volume(s) | Mode::Cutout(s) => Some(s),
         }
+    }
+
+    /// Whether this mode is drawn by clicking corner after corner.
+    pub fn polygon(self) -> bool {
+        self.shape() == Some(ShapeKind::Polygon)
     }
 
     pub fn label(self) -> String {
@@ -140,15 +207,28 @@ impl Mode {
             Mode::Line => "Measure: line".to_string(),
             Mode::Area(s) => format!("Measure: area, {}", s.label().to_lowercase()),
             Mode::Volume(s) => format!("Measure: volume, {}", s.label().to_lowercase()),
+            Mode::Cutout(s) => format!("Measure: cut-out, {}", s.label().to_lowercase()),
         }
     }
 
     pub fn hint(self) -> &'static str {
         let shape = match self {
             Mode::Line => return Tool::Measure.hint(),
+            Mode::Cutout(ShapeKind::Polygon) => {
+                return "Click the corners of the opening, inside the area it is cut out of. To finish: click the first corner again, double-click, or press Enter. Esc cancels.";
+            }
+            Mode::Cutout(_) => {
+                return "Draw the opening inside the area it is cut out of: its area is taken off. Esc cancels.";
+            }
             Mode::Area(s) | Mode::Volume(s) => s,
         };
         match (shape, matches!(self, Mode::Volume(_))) {
+            (ShapeKind::Polygon, false) => {
+                "Click the corners of the area, one after another. To finish: click the first corner again, double-click, or press Enter. Backspace undoes a corner, Esc cancels."
+            }
+            (ShapeKind::Polygon, true) => {
+                "Click the corners of the area, then finish (click the first corner again, double-click or Enter); you are then asked for the height or depth."
+            }
             (ShapeKind::Circle, false) => {
                 "Click the centre of the circle, then its edge (or drag from centre to edge). Esc cancels."
             }
@@ -176,6 +256,8 @@ impl Mode {
 pub fn outline(shape: ShapeKind, a: Point, b: Point) -> Outline {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     match shape {
+        // A polygon is clicked corner by corner; between two points it is their box.
+        ShapeKind::Polygon => outline(ShapeKind::Rectangle, a, b),
         ShapeKind::Circle => Outline::Circle {
             center: a,
             radius: dx.hypot(dy),
@@ -208,6 +290,34 @@ pub fn fmt_quantity(v: f64, unit: Unit, volume: bool) -> String {
     )
 }
 
+/// The keyboard shortcuts, for the toolbar's help.
+pub const SHORTCUTS: &str = "Tools\n\
+  V  Select\n\
+  P  Pick symbol\n\
+  C  Add / remove counted symbols\n\
+  L  Measure a line\n\
+  A  Measure an area (the shape used last)\n\
+  O  Measure a volume\n\
+  X  Cut-out\n\
+  T  Trace run\n\
+  K  Calibrate the scale\n\
+  R  Regions (the kind used last)\n\
+View\n\
+  F or 0  Fit the sheet\n\
+  + / -  Zoom in and out\n\
+  Page Down / Page Up  Next and previous sheet\n\
+  D  Dark sheet\n\
+  H  Hide or show the selected item\n\
+  Space + drag  Pan\n\
+Drawing\n\
+  Enter  Finish a run or polygon\n\
+  Backspace  Undo the last point\n\
+  Esc  Cancel what is being drawn, then deselect, then Select\n\
+  Shift  Keep lines square    Alt  No snapping\n\
+  Delete  Remove the selected measurement or region\n\
+File\n\
+  Ctrl+S  Save    Ctrl+Z  Undo    Ctrl+Shift+Z or Ctrl+Y  Redo";
+
 /// Which sheets a scale applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -228,8 +338,41 @@ pub enum Dialog {
     Found { list: Vec<FoundSymbol> },
     /// A volume's shape is drawn; waiting for its height or depth.
     Depth { outline: Outline, text: String },
+    /// A zone is being named: a box just drawn, or a whole sheet.
+    Zone { target: ZoneTarget, text: String },
+    /// A revised drawing was picked for a sheet; waiting for which page and how far to apply.
+    Revise {
+        sheet: u64,
+        file: PathBuf,
+        pages: usize,
+        /// One-based, as typed.
+        page: usize,
+        /// Replace every sheet of the same old PDF with the same page of the new one.
+        all: bool,
+    },
+    /// Text to count is being typed.
+    Text { text: String, whole_word: bool },
+    /// Sheet numbers were read from the title blocks; waiting for which to use.
+    Names { list: Vec<SheetName> },
     /// The window was asked to close with unsaved changes.
     ConfirmClose,
+    /// Another takeoff is to be opened over unsaved changes.
+    ConfirmOpen { path: PathBuf },
+}
+
+/// What a zone name being typed is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZoneTarget {
+    Sheet(u64),
+    Rect(Rect),
+}
+
+/// A sheet number read from a title block, offered as the sheet's name.
+pub struct SheetName {
+    pub sheet: u64,
+    pub old: String,
+    pub new: String,
+    pub apply: bool,
 }
 
 /// What an inline name edit is renaming.
@@ -253,15 +396,35 @@ pub struct FoundSymbol {
     pub sheet: u64,
     pub rect: Rect,
     pub template: Template,
+    /// A number that tells it from the others found with it.
+    pub id: usize,
     /// Where it was found: sheet and hits.
     pub hits: Vec<(u64, Vec<Hit>)>,
+    /// Copies drawn slightly differently on some sheets, which counting again would not find
+    /// for itself: sheet and hits. They are added as marks of their own, so they stay.
+    pub extra: Vec<(u64, Vec<Hit>)>,
+    /// Copies that are part of a bigger found symbol: sheet, hit, and that symbol's `id`.
+    /// They are this symbol's only if the bigger one is not added.
+    pub inside: Vec<(u64, Hit, usize)>,
     /// Ticked to be added as a count item.
     pub add: bool,
 }
 
 impl FoundSymbol {
+    /// The copies that are this symbol's own when every bigger symbol is added too.
     pub fn count(&self) -> usize {
-        self.hits.iter().map(|h| h.1.len()).sum()
+        self.hits.iter().chain(&self.extra).map(|h| h.1.len()).sum()
+    }
+
+    /// The copies it will be added with, given the symbols (by `id`) being added: copies that
+    /// are part of a bigger symbol count here when that symbol is left out.
+    pub fn count_given(&self, wanted: &HashSet<usize>) -> usize {
+        let loose = self
+            .inside
+            .iter()
+            .filter(|i| !wanted.contains(&i.2))
+            .count();
+        self.count() + loose
     }
 
     pub fn sheets(&self) -> usize {
@@ -280,6 +443,35 @@ const FIND_LIMIT: usize = 60;
 pub struct Loaded {
     pub page: Arc<Page>,
     pub snapper: Arc<Snapper>,
+    /// The index Trace searches, built the first time it is needed and kept.
+    runs: Arc<std::sync::OnceLock<Arc<takeoff::grid::SegGrid>>>,
+    /// The file and page this was read from: a sheet can be given a revision.
+    source: (PathBuf, usize),
+    /// The scales written on the sheet, as the scale field takes them.
+    pub scales: Vec<String>,
+}
+
+/// A state the job can be put back to.
+struct Step {
+    job: Job,
+    /// Count items that were still being counted: their hits in `job` are not complete, so
+    /// they are counted again when it is restored.
+    counting: Vec<u64>,
+}
+
+/// A count in progress.
+struct Counting {
+    generation: u64,
+    /// Sheets still to come.
+    left: usize,
+    /// Sheets that could not be searched.
+    failed: usize,
+}
+
+/// What a count item is searched for.
+enum Search {
+    Symbol(Symbol),
+    Text(TextQuery),
 }
 
 struct Doc {
@@ -290,7 +482,19 @@ struct Doc {
 enum Msg {
     Page {
         sheet: u64,
+        source: (PathBuf, usize),
         result: Result<Loaded, String>,
+    },
+    Diff {
+        sheet: u64,
+        /// The drawing compared and the one it replaced.
+        key: DiffKey,
+        result: Result<Diff, String>,
+    },
+    Names {
+        generation: u64,
+        skipped: usize,
+        result: Result<Vec<SheetName>, String>,
     },
     Hits {
         item: u64,
@@ -300,9 +504,13 @@ enum Msg {
     },
     Found {
         generation: u64,
+        /// Sheets that could not be read and were left out.
+        skipped: usize,
         result: Result<Vec<FoundSymbol>, String>,
     },
 }
+
+type DiffKey = ((PathBuf, usize), (PathBuf, usize));
 
 /// Extracted pages kept in memory; large sheets hold millions of segments.
 const PAGE_CACHE: usize = 4;
@@ -314,8 +522,15 @@ pub struct App {
     pub job: Job,
     pub job_path: Option<PathBuf>,
     pub dirty: bool,
-    undo: Vec<Job>,
-    redo: Vec<Job>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// Changes whenever the job is replaced or an edit is recorded: see [`App::tweaked`].
+    epoch: u64,
+    /// Count items whose settings changed and are to be counted again once the change is
+    /// finished (a drag released, typing stopped).
+    pub(crate) stale: HashSet<u64>,
+    /// Dialogs waiting for the one on screen to be answered.
+    waiting: VecDeque<Dialog>,
 
     docs: HashMap<PathBuf, Doc>,
     pages: HashMap<u64, Loaded>,
@@ -359,10 +574,26 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     /// Count searches in flight: item → (generation, sheets still to come).
-    counting: HashMap<u64, (u64, usize)>,
+    counting: HashMap<u64, Counting>,
     generation: u64,
     /// The symbol search in flight, by generation.
     finding: Option<u64>,
+    /// The reading of sheet numbers in flight, by generation.
+    naming: Option<u64>,
+    /// What the Regions tool draws.
+    pub region: RegionDraw,
+    /// The region selected with Select.
+    pub selected_region: Option<u64>,
+    /// What changed on revised sheets, by sheet.
+    diffs: HashMap<u64, (DiffKey, Arc<Diff>)>,
+    diffing: HashSet<u64>,
+    /// Sheets whose comparison failed: not tried again until the sheet changes.
+    diff_failed: HashSet<u64>,
+    /// A run of direct edits in the panels (a dragged value, a typed name) that is one undo
+    /// step and already on the undo stack.
+    tweaking: bool,
+    /// Draw what a revision changed over the sheet.
+    pub show_changes: bool,
     ctx: Option<egui::Context>,
 }
 
@@ -429,8 +660,19 @@ impl App {
             tx,
             rx,
             counting: HashMap::new(),
+            epoch: 0,
+            stale: HashSet::new(),
+            waiting: VecDeque::new(),
             generation: 0,
             finding: None,
+            naming: None,
+            region: RegionDraw::Zone,
+            selected_region: None,
+            diffs: HashMap::new(),
+            diffing: HashSet::new(),
+            diff_failed: HashSet::new(),
+            tweaking: false,
+            show_changes: true,
             ctx: None,
         }
     }
@@ -453,12 +695,7 @@ impl App {
         match f(&mut self.job) {
             Ok(v) => {
                 if self.job != before {
-                    self.undo.push(before);
-                    if self.undo.len() > UNDO_LIMIT {
-                        self.undo.remove(0);
-                    }
-                    self.redo.clear();
-                    self.dirty = true;
+                    self.record(before);
                 }
                 Some(v)
             }
@@ -470,6 +707,82 @@ impl App {
         }
     }
 
+    /// Put the state before a change on the undo stack.
+    fn record(&mut self, before: Job) {
+        self.undo.push(Step {
+            job: before,
+            counting: self.counting.keys().copied().collect(),
+        });
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+        self.epoch += 1;
+    }
+
+    /// A number that changes whenever an edit is recorded or the job is replaced: see
+    /// [`App::tweaked`].
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The panels changed the job directly (a dragged value, a typed name, a colour): make it
+    /// undoable. `before` is the job before this frame's panels ran and `epoch` what
+    /// [`App::epoch`] was then. A drag or a spell of typing (`held`) is one step, not one per
+    /// frame.
+    pub(crate) fn tweaked(&mut self, before: Option<Job>, epoch: u64, held: bool) {
+        // An edit that went through `edit` is on the stack already, and a job that was opened
+        // or restored is not a change to undo.
+        if let Some(before) = before
+            && self.epoch == epoch
+            && self.job != before
+        {
+            if self.tweaking {
+                self.dirty = true;
+            } else {
+                self.record(before);
+            }
+            self.tweaking = true;
+        }
+        if !held {
+            self.tweaking = false;
+        }
+    }
+
+    /// Show the sheet after (`1`) or before (`-1`) the current one.
+    pub fn step_sheet(&mut self, by: isize) {
+        let sheets = self.job.sheets.len();
+        let Some(at) = self
+            .current
+            .and_then(|id| self.job.sheets.iter().position(|s| s.id == id))
+        else {
+            return;
+        };
+        let next = at.saturating_add_signed(by).min(sheets.saturating_sub(1));
+        if next != at && self.may_switch() {
+            let (id, name) = (self.job.sheets[next].id, self.job.sheets[next].name.clone());
+            self.show_sheet(id);
+            self.say(format!("{name} ({} of {sheets})", next + 1));
+        }
+    }
+
+    /// Whether the tool, the item or the sheet may be changed now. Not while something is half
+    /// drawn: its points would be thrown away. Says so if not.
+    pub fn may_switch(&mut self) -> bool {
+        if self.drawing() {
+            self.say("Finish what you are drawing (Enter) or cancel it (Esc) first.");
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Whether a run, a polygon or a calibration is half drawn.
+    pub fn drawing(&self) -> bool {
+        !self.measure.is_empty() || !self.calibrate.is_empty()
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -478,13 +791,25 @@ impl App {
         !self.redo.is_empty()
     }
 
-    fn after_history(&mut self) {
+    /// The job was put back to an earlier or later state. `recount` are the count items whose
+    /// hits may be incomplete in it.
+    fn after_history(&mut self, mut recount: Vec<u64>) {
         self.dirty = true;
+        self.epoch += 1;
         self.selected = None;
+        self.selected_region = None;
         self.rename = None;
-        // Searches in flight would write into the restored state.
+        self.scale_text_for = None;
+        // Searches in flight would write into the restored state; what they were counting is
+        // counted afresh.
+        recount.extend(self.counting.keys());
         self.counting.clear();
+        self.stale.clear();
         self.finding = None;
+        self.naming = None;
+        self.tweaking = false;
+        self.diff_failed.clear();
+        self.sync_pages();
         if self.current.is_some_and(|id| self.job.sheet(id).is_none()) {
             self.current = None;
         }
@@ -496,20 +821,29 @@ impl App {
         {
             self.show_sheet(first);
         }
+        recount.sort_unstable();
+        recount.dedup();
+        self.start_counts(&recount, None);
     }
 
     pub fn undo(&mut self) {
         if let Some(prev) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.job, prev));
-            self.after_history();
+            self.redo.push(Step {
+                job: std::mem::replace(&mut self.job, prev.job),
+                counting: self.counting.keys().copied().collect(),
+            });
+            self.after_history(prev.counting);
             self.say("Undone");
         }
     }
 
     pub fn redo(&mut self) {
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.job, next));
-            self.after_history();
+            self.undo.push(Step {
+                job: std::mem::replace(&mut self.job, next.job),
+                counting: self.counting.keys().copied().collect(),
+            });
+            self.after_history(next.counting);
             self.say("Redone");
         }
     }
@@ -544,7 +878,7 @@ impl App {
                 Err(e) => problems.push(format!("{}: {e}", file.display())),
             }
         }
-        let before = self.job.sheets.len();
+        let known: HashSet<u64> = self.job.sheets.iter().map(|s| s.id).collect();
         self.edit(|job| {
             for (file, pages) in &found {
                 for page in 0..*pages {
@@ -553,11 +887,28 @@ impl App {
             }
             Ok(())
         });
-        let added = self.job.sheets.len() - before;
+        let new: Vec<u64> = self
+            .job
+            .sheets
+            .iter()
+            .map(|s| s.id)
+            .filter(|id| !known.contains(id))
+            .collect();
+        // The symbols and text already being counted are looked for on the new sheets too.
+        let counts = self.searchable();
+        if !new.is_empty() && !counts.is_empty() {
+            self.start_counts(&counts, Some(&new));
+        }
         if let Some(p) = problems.first() {
             self.say(format!("Couldn't open {p}"));
+        } else if !new.is_empty() && !counts.is_empty() {
+            self.say(format!(
+                "Added {} sheet(s). Counting your {} count item(s) on them…",
+                new.len(),
+                counts.len()
+            ));
         } else {
-            self.say(format!("Added {added} sheet(s)"));
+            self.say(format!("Added {} sheet(s)", new.len()));
         }
         if self.current.is_none()
             && let Some(first) = self.job.sheets.first().map(|s| s.id)
@@ -575,7 +926,29 @@ impl App {
         self.measure.clear();
         self.calibrate.clear();
         self.selected = None;
+        self.selected_region = None;
         self.load_page(id);
+    }
+
+    /// Forget pages and comparisons read from a drawing their sheet no longer shows (after a
+    /// revision, or undoing one).
+    fn sync_pages(&mut self) {
+        let job = &self.job;
+        let source = |id: &u64| job.sheet(*id).map(|s| (s.file.clone(), s.page));
+        let before = self.pages.len();
+        self.pages
+            .retain(|id, l| source(id).is_some_and(|s| s == l.source));
+        self.page_order.retain(|id| self.pages.contains_key(id));
+        self.diffs.retain(|id, (key, _)| {
+            job.sheet(*id).is_some_and(|s| {
+                s.previous.as_ref().is_some_and(|p| {
+                    key.0 == (s.file.clone(), s.page) && key.1 == (p.file.clone(), p.page)
+                })
+            })
+        });
+        if self.pages.len() != before {
+            self.view.redraw();
+        }
     }
 
     /// The current sheet's page, once it has been read.
@@ -600,16 +973,25 @@ impl App {
         self.page_errors.remove(&sheet);
         self.loading.insert(sheet);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let unit = self.job.unit;
+        let source = (file, index);
         std::thread::spawn(move || {
             let result = Document::open(bytes)
                 .map_err(takeoff::TakeoffError::from)
                 .and_then(|doc| takeoff::extract_page(&doc, index))
                 .map(|page| Loaded {
                     snapper: Arc::new(Snapper::new(&page)),
+                    runs: Arc::default(),
+                    scales: takeoff::text::scale_notes(&page, unit),
                     page: Arc::new(page),
+                    source: source.clone(),
                 })
                 .map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Page { sheet, result });
+            let _ = tx.send(Msg::Page {
+                sheet,
+                source,
+                result,
+            });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -620,18 +1002,87 @@ impl App {
     pub fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Page { sheet, result } => {
+                Msg::Diff { sheet, key, result } => {
+                    self.diffing.remove(&sheet);
+                    match result {
+                        Ok(diff) => {
+                            let touched = takeoff::revise::affected(&self.job, sheet, &diff);
+                            if self.current == Some(sheet) {
+                                self.say(if diff.is_empty() {
+                                    "The revision's linework and text are the same as before.".to_string()
+                                } else {
+                                    format!(
+                                        "{} place(s) changed in this revision (green added, red removed). {touched} of your marks and measurements are in them: check those.",
+                                        diff.boxes.len()
+                                    )
+                                });
+                            }
+                            self.diffs.insert(sheet, (key, Arc::new(diff)));
+                            self.sync_pages();
+                        }
+                        Err(e) => {
+                            self.diff_failed.insert(sheet);
+                            self.say(format!("Couldn't compare with the earlier drawing: {e}"));
+                        }
+                    }
+                }
+                Msg::Names {
+                    generation,
+                    skipped,
+                    result,
+                } => {
+                    if self.naming != Some(generation) {
+                        continue;
+                    }
+                    self.naming = None;
+                    let unread = if skipped > 0 {
+                        format!(" {skipped} sheet(s) could not be read and were left out.")
+                    } else {
+                        String::new()
+                    };
+                    match result {
+                        Ok(list) if list.is_empty() && skipped > 0 => {
+                            self.say(format!("No sheet numbers could be read.{unread}"))
+                        }
+                        Ok(list) if !list.is_empty() && skipped > 0 => {
+                            self.say(unread.trim().to_string());
+                            self.offer(Dialog::Names { list });
+                        }
+                        Ok(list) if list.is_empty() => self.say(
+                            "No sheet numbers could be read from the title blocks. Rename sheets by double-clicking them.",
+                        ),
+                        Ok(list) => {
+                            self.status.clear();
+                            self.offer(Dialog::Names { list });
+                        }
+                        Err(e) => self.say(format!("Couldn't read the sheets: {e}")),
+                    }
+                }
+                Msg::Page {
+                    sheet,
+                    source,
+                    result,
+                } => {
                     self.loading.remove(&sheet);
+                    // The sheet was given another drawing while this one was being read.
+                    if self.job.sheet(sheet).map(|s| (s.file.clone(), s.page)) != Some(source) {
+                        continue;
+                    }
                     match result {
                         Ok(loaded) => {
                             self.pages.insert(sheet, loaded);
                             self.page_order.retain(|s| *s != sheet);
                             self.page_order.push_back(sheet);
                             while self.page_order.len() > PAGE_CACHE {
-                                if let Some(old) = self.page_order.pop_front()
-                                    && Some(old) != self.current
-                                {
-                                    self.pages.remove(&old);
+                                match self.page_order.pop_front() {
+                                    // The sheet on screen stays, and stays in the queue.
+                                    Some(old) if Some(old) == self.current => {
+                                        self.page_order.push_back(old);
+                                    }
+                                    Some(old) => {
+                                        self.pages.remove(&old);
+                                    }
+                                    None => break,
                                 }
                             }
                         }
@@ -640,12 +1091,25 @@ impl App {
                         }
                     }
                 }
-                Msg::Found { generation, result } => {
+                Msg::Found {
+                    generation,
+                    skipped,
+                    result,
+                } => {
                     if self.finding != Some(generation) {
                         continue;
                     }
                     self.finding = None;
                     match result {
+                        Ok(list) if skipped > 0 => {
+                            self.say(format!(
+                                "{} repeated symbols found, but {skipped} sheet(s) could not be read and were NOT searched: nothing on them is in these counts.",
+                                list.len()
+                            ));
+                            if !list.is_empty() {
+                                self.offer(Dialog::Found { list });
+                            }
+                        }
                         Ok(list) if list.is_empty() => self
                             .say("No repeated symbols found. Pick one yourself with Pick symbol."),
                         Ok(list) => {
@@ -653,7 +1117,7 @@ impl App {
                                 "{} repeated symbols found. Choose which to count.",
                                 list.len()
                             ));
-                            self.dialog = Some(Dialog::Found { list });
+                            self.offer(Dialog::Found { list });
                         }
                         Err(e) => self.say(format!("Couldn't search the sheets: {e}")),
                     }
@@ -664,14 +1128,13 @@ impl App {
                     generation,
                     result,
                 } => {
-                    let Some((current, left)) = self.counting.get_mut(&item) else {
+                    let Some(count) = self.counting.get_mut(&item) else {
                         continue;
                     };
-                    if *current != generation {
+                    if count.generation != generation {
                         continue;
                     }
-                    *left = left.saturating_sub(1);
-                    let done = *left == 0;
+                    count.left = count.left.saturating_sub(1);
                     match result {
                         // Not an undo step of its own: it completes the edit that started it.
                         Ok(hits) => {
@@ -679,28 +1142,55 @@ impl App {
                                 self.dirty = true;
                             }
                         }
-                        Err(e) => self.say(format!("Couldn't search a sheet: {e}")),
+                        Err(_) => count.failed += 1,
                     }
-                    if done {
+                    if count.left == 0 {
+                        let failed = count.failed;
                         self.counting.remove(&item);
                         let total = self.job.summary().count_total(item);
                         let name = self
                             .job
                             .item(item)
                             .map_or(String::new(), |i| i.name.clone());
-                        self.say(format!(
-                            "{name}: {total} found on {} sheet(s). Use Add / remove to correct the count.",
-                            self.job.sheets.len()
-                        ));
+                        self.say(if failed > 0 {
+                            format!(
+                                "{name}: {total} counted, but {failed} sheet(s) could not be searched and are NOT in that count. Check the drawings are where the takeoff expects them, then Count again."
+                            )
+                        } else {
+                            format!(
+                                "{name}: {total} found on {} sheet(s). Use Add / remove to correct the count.",
+                                self.job.sheets.len()
+                            )
+                        });
                     }
                 }
             }
+        }
+        // A result that wants a dialog waits for the one on screen.
+        if self.dialog.is_none()
+            && let Some(next) = self.waiting.pop_front()
+        {
+            self.dialog = Some(next);
+        }
+    }
+
+    /// Show a dialog, after the one on screen if there is one: a background result must not
+    /// throw away what is being typed.
+    fn offer(&mut self, dialog: Dialog) {
+        if self.dialog.is_some() {
+            self.waiting.push_back(dialog);
+        } else {
+            self.dialog = Some(dialog);
         }
     }
 
     /// Whether background work is still running (pages loading or symbols being counted).
     pub fn busy(&self) -> bool {
-        !self.loading.is_empty() || !self.counting.is_empty() || self.finding.is_some()
+        !self.loading.is_empty()
+            || !self.counting.is_empty()
+            || self.finding.is_some()
+            || self.naming.is_some()
+            || !self.diffing.is_empty()
     }
 
     pub fn counting(&self, item: u64) -> bool {
@@ -839,6 +1329,8 @@ impl App {
         self.calibrate.clear();
         let want = match tool {
             Tool::Symbol | Tool::Count => Some(Kind::Count),
+            // A cut-out goes into whatever area it is drawn in.
+            Tool::Measure if matches!(self.mode, Mode::Cutout(_)) => None,
             Tool::Measure => Some(self.mode.kind()),
             Tool::Trace => Some(Kind::Length),
             _ => None,
@@ -856,10 +1348,10 @@ impl App {
                 .find(|i| i.what() == kind)
                 .map(|i| i.id);
         }
-        self.say(if tool == Tool::Measure {
-            self.mode.hint()
-        } else {
-            tool.hint()
+        self.say(match tool {
+            Tool::Measure => self.mode.hint(),
+            Tool::Region => self.region.hint(),
+            _ => tool.hint(),
         });
     }
 
@@ -871,12 +1363,12 @@ impl App {
         let (Some(sheet), Some(loaded)) = (self.current, self.page().cloned()) else {
             return;
         };
-        // A new symbol is a new item unless the active count item has no symbol yet.
+        // A new symbol is a new item unless the active count item looks for nothing yet.
         let reuse = self.active.filter(|id| {
             self.job
                 .item(*id)
                 .and_then(|i| i.count())
-                .is_some_and(|c| c.symbol.is_none())
+                .is_some_and(|c| c.symbol.is_none() && c.text.is_none())
         });
         let name = match reuse.and_then(|id| self.job.item(id)) {
             Some(i) => i.name.clone(),
@@ -898,6 +1390,7 @@ impl App {
             rotation: Rotation::Any,
             mirror: false,
             strokes_only: false,
+            max_clutter: None,
         };
         let item = self.edit(|job| {
             let item = reuse.unwrap_or_else(|| job.add_count(&name));
@@ -914,40 +1407,79 @@ impl App {
         }
     }
 
-    /// Search every sheet for a count item's symbol, in the background.
+    /// The count items that look for something: a symbol or text.
+    fn searchable(&self) -> Vec<u64> {
+        self.job
+            .items
+            .iter()
+            .filter(|i| {
+                i.count()
+                    .is_some_and(|c| c.symbol.is_some() || c.text.is_some())
+            })
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// Search every sheet for a count item's symbol or text, in the background.
     pub fn start_count(&mut self, item: u64) {
-        let Some(symbol) = self
-            .job
-            .item(item)
-            .and_then(|i| i.count())
-            .and_then(|c| c.symbol.clone())
-        else {
+        if !self.searchable().contains(&item) {
             self.say("Pick a symbol first: choose Pick symbol and drag a box around one.");
             return;
-        };
-        if self.job.sheets.is_empty() {
-            return;
         }
-        self.generation += 1;
-        let generation = self.generation;
+        self.start_counts(&[item], None);
+        self.say("Counting…");
+    }
+
+    /// Search sheets (all of them, or only `sheets`) for several count items at once. Each
+    /// sheet is read once and searched for every item, on a few threads however many items
+    /// there are.
+    fn start_counts(&mut self, items: &[u64], sheets: Option<&[u64]>) {
+        let searches: Vec<(u64, Search)> = items
+            .iter()
+            .filter_map(|id| {
+                let c = self.job.item(*id)?.count()?;
+                match (&c.symbol, &c.text) {
+                    (Some(symbol), _) => Some((*id, Search::Symbol(symbol.clone()))),
+                    (None, Some(text)) => Some((*id, Search::Text(text.clone()))),
+                    _ => None,
+                }
+            })
+            .collect();
+        // A count already running for one of the items covers other sheets: do them all.
+        let partial = sheets.filter(|_| !searches.iter().any(|s| self.counting.contains_key(&s.0)));
         type Task = (u64, PathBuf, usize, Option<Arc<Page>>);
         let tasks: Vec<Task> = self
             .job
             .sheets
             .iter()
+            .filter(|s| partial.is_none_or(|only| only.contains(&s.id)))
             .map(|s| {
                 let cached = self.pages.get(&s.id).map(|l| l.page.clone());
                 (s.id, s.file.clone(), s.page, cached)
             })
             .collect();
-        self.counting.insert(item, (generation, tasks.len()));
+        if searches.is_empty() || tasks.is_empty() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        for (item, _) in &searches {
+            self.counting.insert(
+                *item,
+                Counting {
+                    generation,
+                    left: tasks.len(),
+                    failed: 0,
+                },
+            );
+        }
         let workers = tasks.len().min(4);
         let queue = Arc::new(Mutex::new(tasks));
-        let symbol = Arc::new(symbol);
+        let searches = Arc::new(searches);
         for _ in 0..workers {
-            let (queue, symbol, tx, ctx) = (
+            let (queue, searches, tx, ctx) = (
                 queue.clone(),
-                symbol.clone(),
+                searches.clone(),
                 self.tx.clone(),
                 self.ctx.clone(),
             );
@@ -958,37 +1490,61 @@ impl App {
                     let Some((sheet, file, index, cached)) = next else {
                         break;
                     };
-                    let page = match cached {
-                        Some(p) => Ok(p),
-                        None => (|| {
-                            if !open.contains_key(&file) {
-                                open.insert(file.clone(), takeoff::open(&file)?);
+                    // Whatever goes wrong with a sheet, every item hears about it: a count
+                    // that never finishes, or finishes short without saying so, is worse.
+                    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let page = match cached {
+                            Some(p) => p,
+                            None => {
+                                if !open.contains_key(&file) {
+                                    open.insert(file.clone(), takeoff::open(&file)?);
+                                }
+                                let doc = open
+                                    .get(&file)
+                                    .ok_or(takeoff::TakeoffError::NoSuchPage(index))?;
+                                Arc::new(takeoff::extract_page(doc, index)?)
                             }
-                            let doc = open
-                                .get(&file)
-                                .ok_or(takeoff::TakeoffError::NoSuchPage(index))?;
-                            takeoff::extract_page(doc, index).map(Arc::new)
-                        })(),
+                        };
+                        // The page's index is built once for all the symbols searched for.
+                        let mut indexes: [Option<PageIndex>; 2] = [None, None];
+                        let hits: Vec<Vec<Hit>> = searches
+                            .iter()
+                            .map(|(_, search)| match search {
+                                Search::Symbol(symbol) => {
+                                    let index = indexes[usize::from(symbol.strokes_only)]
+                                        .get_or_insert_with(|| {
+                                            PageIndex::with_filter(&page, symbol.strokes_only)
+                                        });
+                                    find(index, &symbol.template, &symbol.options())
+                                }
+                                Search::Text(query) => takeoff::text::find_text(&page, query),
+                            })
+                            .collect();
+                        Ok::<_, takeoff::TakeoffError>(hits)
+                    }));
+                    let found = match found {
+                        Ok(Ok(hits)) => Ok(hits),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("the search stopped unexpectedly".to_string()),
                     };
-                    let result = page
-                        .map(|page| {
-                            let index = PageIndex::with_filter(&page, symbol.strokes_only);
-                            find(&index, &symbol.template, &symbol.options())
-                        })
-                        .map_err(|e: takeoff::TakeoffError| e.to_string());
-                    let _ = tx.send(Msg::Hits {
-                        item,
-                        sheet,
-                        generation,
-                        result,
-                    });
+                    for (i, (item, _)) in searches.iter().enumerate() {
+                        let result = match &found {
+                            Ok(hits) => Ok(hits.get(i).cloned().unwrap_or_default()),
+                            Err(e) => Err(e.clone()),
+                        };
+                        let _ = tx.send(Msg::Hits {
+                            item: *item,
+                            sheet,
+                            generation,
+                            result,
+                        });
+                    }
                     if let Some(ctx) = &ctx {
                         ctx.request_repaint();
                     }
                 }
             });
         }
-        self.say("Counting…");
     }
 
     /// Whether the search for repeated symbols is running.
@@ -1021,45 +1577,71 @@ impl App {
             .collect();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let result = (|| -> takeoff::Result<Vec<FoundSymbol>> {
-                let mut open: HashMap<PathBuf, Document> = HashMap::new();
-                let mut pages: Vec<(u64, Arc<Page>)> = Vec::new();
-                for (sheet, file, index, cached) in tasks {
-                    let page = match cached {
-                        Some(p) => p,
-                        None => {
-                            if !open.contains_key(&file) {
-                                open.insert(file.clone(), takeoff::open(&file)?);
-                            }
-                            let doc = open
-                                .get(&file)
-                                .ok_or(takeoff::TakeoffError::NoSuchPage(index))?;
-                            Arc::new(takeoff::extract_page(doc, index)?)
-                        }
-                    };
-                    pages.push((sheet, page));
+            // A sheet that can't be read is left out and reported, not a reason to find nothing.
+            let mut open: HashMap<PathBuf, Option<Document>> = HashMap::new();
+            let mut pages: Vec<(u64, Arc<Page>)> = Vec::new();
+            let mut skipped = 0;
+            for (sheet, file, index, cached) in tasks {
+                let page = cached.or_else(|| {
+                    let doc = open
+                        .entry(file.clone())
+                        .or_insert_with(|| takeoff::open(&file).ok());
+                    let page = takeoff::extract_page(doc.as_ref()?, index).ok()?;
+                    Some(Arc::new(page))
+                });
+                match page {
+                    Some(page) => pages.push((sheet, page)),
+                    None => skipped += 1,
                 }
-                let refs: Vec<&Page> = pages.iter().map(|p| p.1.as_ref()).collect();
-                let options = MatchOptions {
-                    tolerance: TOLERANCE,
-                    min_score: MIN_SCORE,
-                    rotation: Rotation::Any,
-                    mirror: false,
-                    max_clutter: None,
-                };
-                Ok(discover(&refs, &options, FIND_LIMIT)
+            }
+            let refs: Vec<&Page> = pages.iter().map(|p| p.1.as_ref()).collect();
+            let options = MatchOptions {
+                tolerance: TOLERANCE,
+                min_score: MIN_SCORE,
+                rotation: Rotation::Any,
+                mirror: false,
+                max_clutter: None,
+            };
+            let sheets = |per_page: Vec<Vec<Hit>>| -> Vec<(u64, Vec<Hit>)> {
+                pages.iter().map(|p| p.0).zip(per_page).collect()
+            };
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                discover(&refs, &options, FIND_LIMIT)
+            }));
+            let result = match found {
+                Ok(list) => Ok(list
                     .into_iter()
                     .map(|d| FoundSymbol {
                         sheet: pages[d.page].0,
                         rect: d.rect,
                         template: d.template,
-                        hits: pages.iter().map(|p| p.0).zip(d.hits).collect(),
+                        id: d.id,
+                        hits: sheets(d.hits),
+                        extra: sheets(d.extra),
+                        inside: pages
+                            .iter()
+                            .map(|p| p.0)
+                            .zip(d.inside)
+                            .flat_map(|(sheet, part)| {
+                                part.into_iter()
+                                    .map(move |(hit, owner)| (sheet, hit, owner))
+                            })
+                            .collect(),
                         add: true,
                     })
-                    .collect())
-            })()
-            .map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Found { generation, result });
+                    .collect()),
+                Err(_) => Err("the search stopped unexpectedly".to_string()),
+            };
+            let result = if pages.is_empty() {
+                Err("none of the sheets could be read".to_string())
+            } else {
+                result
+            };
+            let _ = tx.send(Msg::Found {
+                generation,
+                skipped,
+                result,
+            });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -1075,6 +1657,7 @@ impl App {
             return 0;
         }
         let mut first = None;
+        let wanted: HashSet<usize> = picked.iter().map(|f| f.id).collect();
         let added = self.edit(|job| {
             let mut n = 1;
             for f in &picked {
@@ -1100,11 +1683,33 @@ impl App {
                         rotation: Rotation::Any,
                         mirror: false,
                         strokes_only: false,
+                        max_clutter: None,
                     },
                 )?;
                 for (sheet, hits) in &f.hits {
-                    if job.sheet(*sheet).is_some() {
-                        job.merge_hits(item, *sheet, hits)?;
+                    if job.sheet(*sheet).is_none() {
+                        continue;
+                    }
+                    // Copies that are part of a bigger symbol are found whenever this one is
+                    // counted, so they are recorded too: taken out of the count if the bigger
+                    // symbol is being added, where a re-count then leaves them out as well.
+                    let part = f.inside.iter().filter(|i| i.0 == *sheet);
+                    let mut all = hits.clone();
+                    all.extend(part.clone().map(|i| i.1));
+                    job.merge_hits(item, *sheet, &all)?;
+                    for (_, hit, owner) in part {
+                        if wanted.contains(owner) {
+                            job.exclude_found(item, *sheet, hit.center);
+                        }
+                    }
+                }
+                // Copies only a variant of the symbol matched are kept as marks of their own.
+                for (sheet, hits) in &f.extra {
+                    if job.sheet(*sheet).is_none() {
+                        continue;
+                    }
+                    for hit in hits {
+                        job.add_found_mark(item, *sheet, hit)?;
                     }
                 }
             }
@@ -1162,6 +1767,10 @@ impl App {
 
     /// Finish the measurement being drawn and add it to the active length item.
     pub fn finish_measure(&mut self) {
+        if self.mode.polygon() {
+            self.finish_polygon();
+            return;
+        }
         if self.mode != Mode::Line {
             return;
         }
@@ -1203,7 +1812,11 @@ impl App {
         let (Some(sheet), Some(loaded)) = (self.current, self.page().cloned()) else {
             return;
         };
-        let index = RunIndex::new(&loaded.page);
+        let grid = loaded
+            .runs
+            .get_or_init(|| Arc::new(RunIndex::grid(&loaded.page)))
+            .clone();
+        let index = RunIndex::with_grid(&loaded.page, grid);
         let Some(seed) = index.pick(at, radius) else {
             let any = loaded
                 .page
@@ -1229,6 +1842,20 @@ impl App {
         let Some(item) = self.active_of(Kind::Length) else {
             return;
         };
+        // A second click on the same run (or a double-click) must not measure it twice.
+        let already = self
+            .job
+            .item(item)
+            .and_then(|i| i.length())
+            .is_some_and(|l| {
+                l.runs
+                    .iter()
+                    .any(|r| r.sheet == sheet && r.traced && r.paths == paths)
+            });
+        if already {
+            self.say("That run is already measured. Select it and press Delete to take it out.");
+            return;
+        }
         if self
             .edit(|job| job.add_run(item, sheet, paths, true))
             .is_some()
@@ -1243,20 +1870,365 @@ impl App {
         let Some(shape) = self.mode.shape() else {
             return;
         };
-        let outline = outline(shape, a, b);
-        if outline.area() < 1.0 {
-            self.say("That shape is too small. Click two points further apart.");
+        self.finish_outline(outline(shape, a, b));
+    }
+
+    /// The corners clicked so far are a polygon: add it.
+    pub fn finish_polygon(&mut self) {
+        let mut points = std::mem::take(&mut self.measure);
+        points.dedup_by(|a, b| takeoff_dist(*a, *b) < 0.05);
+        if points.len() >= 2 && takeoff_dist(points[0], points[points.len() - 1]) < 0.05 {
+            points.pop();
+        }
+        if points.len() < 3 {
+            self.measure = points;
+            self.say(
+                "An area needs at least three corners. Keep clicking, or press Esc to cancel.",
+            );
             return;
         }
-        if matches!(self.mode, Mode::Volume(_)) {
-            self.status.clear();
-            self.dialog = Some(Dialog::Depth {
-                outline,
-                text: self.depth_text.clone(),
-            });
-        } else {
-            self.add_shape(outline, None);
+        self.finish_outline(Outline::Polygon { points });
+    }
+
+    /// An outline is drawn: add it as an area, cut it out of the area it is in, or ask for a
+    /// volume's height or depth first.
+    fn finish_outline(&mut self, outline: Outline) {
+        if outline.area() < 1.0 {
+            self.say("That shape is too small. Click points further apart.");
+            return;
         }
+        match self.mode {
+            Mode::Volume(_) => {
+                self.status.clear();
+                self.dialog = Some(Dialog::Depth {
+                    outline,
+                    text: self.depth_text.clone(),
+                });
+            }
+            Mode::Cutout(_) => self.cut_out(outline),
+            _ => {
+                self.add_shape(outline, None);
+            }
+        }
+    }
+
+    /// Take an opening out of the area or volume it was drawn in.
+    fn cut_out(&mut self, hole: Outline) {
+        let Some(sheet) = self.current else {
+            return;
+        };
+        let Some((item, shape)) = self.job.shape_at(sheet, hole.center(), 0.0) else {
+            self.say(
+                "Draw the cut-out inside an area or volume: it is taken out of the one it is in.",
+            );
+            return;
+        };
+        if self.edit(|job| job.add_hole(item, shape, hole)).is_none() {
+            return;
+        }
+        self.active = Some(item);
+        let text = self.job.item(item).and_then(|i| {
+            let s = i.shapes()?.iter().find(|s| s.id == shape)?;
+            Some(format!(
+                "{}: {} after the cut-out",
+                i.name,
+                self.fmt_shape(s)
+            ))
+        });
+        if let Some(text) = text {
+            self.say(text);
+        }
+    }
+
+    // ---- zones and count regions ----
+
+    /// A box was dragged with the Regions tool.
+    pub fn draw_region(&mut self, rect: Rect) {
+        let Some(sheet) = self.current else {
+            return;
+        };
+        let kind = match self.region {
+            RegionDraw::Zone => {
+                self.status.clear();
+                self.dialog = Some(Dialog::Zone {
+                    target: ZoneTarget::Rect(rect),
+                    text: String::new(),
+                });
+                return;
+            }
+            RegionDraw::Exclude => RegionKind::Exclude,
+            RegionDraw::Only => RegionKind::Only,
+        };
+        let before = self.job.summary();
+        if self.edit(|job| job.add_region(sheet, rect, kind)).is_some() {
+            let total = |s: &takeoff::job::Summary| s.counts.iter().map(|r| r.total).sum::<usize>();
+            let dropped = total(&before).saturating_sub(total(&self.job.summary()));
+            self.say(format!(
+                "Region added: {dropped} found symbol(s) on this sheet are no longer counted. Select it and press Delete to remove it."
+            ));
+        }
+    }
+
+    /// Name a zone: a box drawn on the current sheet, or a whole sheet (an empty name takes
+    /// the sheet out of its zone).
+    pub fn set_zone(&mut self, target: ZoneTarget, name: &str) -> bool {
+        let done = match target {
+            ZoneTarget::Sheet(sheet) => self.edit(|job| job.set_sheet_zone(sheet, name)).is_some(),
+            ZoneTarget::Rect(rect) => {
+                let Some(sheet) = self.current else {
+                    return false;
+                };
+                let kind = RegionKind::Zone {
+                    name: name.to_string(),
+                };
+                self.edit(|job| job.add_region(sheet, rect, kind)).is_some()
+            }
+        };
+        if done {
+            self.say("Zone set. Quantities by zone are in the item details and the CSV.");
+        }
+        done
+    }
+
+    /// Choose what the Regions tool draws, and switch to it.
+    pub fn set_region(&mut self, region: RegionDraw) {
+        self.region = region;
+        self.set_tool(Tool::Region);
+    }
+
+    // ---- text ----
+
+    /// Count a piece of text (a tag such as `LP-1`) on every sheet, as a new count item.
+    pub fn count_text(&mut self, text: &str, whole_word: bool) -> bool {
+        let name = text.trim().to_string();
+        let query = TextQuery {
+            text: name.clone(),
+            whole_word,
+        };
+        let item = self.edit(|job| {
+            let item = job.add_count(&name);
+            job.set_text(item, query)?;
+            Ok(item)
+        });
+        let Some(item) = item else {
+            return false;
+        };
+        self.active = Some(item);
+        self.start_count(item);
+        true
+    }
+
+    /// Whether sheet numbers are being read.
+    pub fn naming(&self) -> bool {
+        self.naming.is_some()
+    }
+
+    /// Read the sheet number from every sheet's title block, in the background, and offer
+    /// them as sheet names.
+    pub fn name_sheets(&mut self) {
+        if self.job.sheets.is_empty() || self.naming.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.naming = Some(generation);
+        type Task = (u64, String, PathBuf, usize, Option<Arc<Page>>);
+        let tasks: Vec<Task> = self
+            .job
+            .sheets
+            .iter()
+            .map(|s| {
+                let cached = self.pages.get(&s.id).map(|l| l.page.clone());
+                (s.id, s.name.clone(), s.file.clone(), s.page, cached)
+            })
+            .collect();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut open: HashMap<PathBuf, Option<Document>> = HashMap::new();
+            let mut list = Vec::new();
+            let mut skipped = 0;
+            for (sheet, old, file, index, cached) in tasks {
+                let page = cached.or_else(|| {
+                    let doc = open
+                        .entry(file.clone())
+                        .or_insert_with(|| takeoff::open(&file).ok());
+                    let page = takeoff::extract_page(doc.as_ref()?, index).ok()?;
+                    Some(Arc::new(page))
+                });
+                let Some(page) = page else {
+                    skipped += 1;
+                    continue;
+                };
+                if let Some(new) = takeoff::text::sheet_number(&page).filter(|n| *n != old) {
+                    list.push(SheetName {
+                        sheet,
+                        old,
+                        new,
+                        apply: true,
+                    });
+                }
+            }
+            let result: Result<Vec<SheetName>, String> = Ok(list);
+            let _ = tx.send(Msg::Names {
+                generation,
+                skipped,
+                result,
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.say("Reading the title blocks…");
+    }
+
+    /// Rename the ticked sheets to the numbers read from them. One undo step.
+    pub fn apply_names(&mut self, list: &[SheetName]) {
+        // A name edited to nothing leaves that sheet as it is.
+        let wanted = |n: &&SheetName| n.apply && !n.new.trim().is_empty();
+        let n = list.iter().filter(wanted).count();
+        let done = self.edit(|job| {
+            for name in list.iter().filter(wanted) {
+                if job.sheet(name.sheet).is_some() {
+                    job.rename_sheet(name.sheet, &name.new)?;
+                }
+            }
+            Ok(())
+        });
+        if done.is_some() {
+            self.say(format!("Renamed {n} sheet(s)"));
+        }
+    }
+
+    // ---- revisions ----
+
+    /// The number of pages of a PDF, for choosing which one a sheet becomes.
+    pub fn pages_of(&mut self, file: &Path) -> Result<usize, String> {
+        let bytes = self.doc(file)?.bytes.clone();
+        Document::open(bytes)
+            .map(|doc| takeoff::page_count(&doc))
+            .map_err(|e| e.to_string())
+    }
+
+    /// A revised PDF was picked for a sheet: ask which of its pages the sheet becomes.
+    pub fn ask_revision(&mut self, sheet: u64, file: PathBuf) {
+        let file = std::path::absolute(&file).unwrap_or(file);
+        match self.pages_of(&file) {
+            Ok(0) => self.say(format!("{}: no pages", file.display())),
+            Ok(pages) => {
+                let same = self.job.sheet(sheet).map_or(0, |s| s.page);
+                self.status.clear();
+                self.dialog = Some(Dialog::Revise {
+                    sheet,
+                    file,
+                    pages,
+                    page: same.min(pages - 1) + 1,
+                    all: false,
+                });
+            }
+            Err(e) => self.say(format!("Couldn't open {}: {e}", file.display())),
+        }
+    }
+
+    /// Show a revised drawing in place of a sheet's (`page` is zero-based), keeping everything
+    /// taken off it, and count its symbols again. With `all`, every sheet from the same PDF
+    /// gets the page of the revision with its own page number.
+    pub fn revise(&mut self, sheet: u64, file: &Path, page: usize, all: bool) -> bool {
+        let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        let pages = match self.pages_of(&file) {
+            Ok(n) => n,
+            Err(e) => {
+                self.say(format!("Couldn't open {}: {e}", file.display()));
+                return false;
+            }
+        };
+        let Some(old) = self.job.sheet(sheet).map(|s| s.file.clone()) else {
+            return false;
+        };
+        let targets: Vec<(u64, usize)> = if all {
+            self.job
+                .sheets
+                .iter()
+                .filter(|s| s.file == old && s.page < pages)
+                .map(|s| (s.id, s.page))
+                .collect()
+        } else {
+            vec![(sheet, page)]
+        };
+        let done = self.edit(|job| {
+            for (id, page) in &targets {
+                job.revise_sheet(*id, &file, *page)?;
+            }
+            Ok(())
+        });
+        if done.is_none() {
+            return false;
+        }
+        self.sync_pages();
+        self.diff_failed.clear();
+        self.show_changes = true;
+        if let Some(current) = self.current {
+            self.load_page(current);
+        }
+        // The marks found on the old drawing are looked for again on the new one. Marks
+        // added and removed by hand stay as they are.
+        let counts = self.searchable();
+        self.start_counts(&counts, None);
+        self.say(format!(
+            "{} sheet(s) now show the revision. Symbols are being counted again; your own marks and measurements are kept.",
+            targets.len()
+        ));
+        true
+    }
+
+    /// What changed on the current sheet since the drawing it replaced, once compared.
+    pub fn changes(&self) -> Option<&Diff> {
+        self.diffs.get(&self.current?).map(|d| d.1.as_ref())
+    }
+
+    /// Whether the current sheet replaced an earlier drawing.
+    pub fn revised(&self) -> bool {
+        self.current
+            .and_then(|id| self.job.sheet(id))
+            .is_some_and(|s| s.previous.is_some())
+    }
+
+    /// Compare the current sheet with the drawing it replaced, in the background.
+    pub fn load_changes(&mut self) {
+        let Some(sheet) = self.current.and_then(|id| self.job.sheet(id)) else {
+            return;
+        };
+        let (id, Some(previous)) = (sheet.id, sheet.previous.clone()) else {
+            return;
+        };
+        if self.diffs.contains_key(&id)
+            || self.diffing.contains(&id)
+            || self.diff_failed.contains(&id)
+        {
+            return;
+        }
+        let Some(new) = self.pages.get(&id).map(|l| l.page.clone()) else {
+            return;
+        };
+        let key: DiffKey = (
+            (sheet.file.clone(), sheet.page),
+            (previous.file.clone(), previous.page),
+        );
+        self.diffing.insert(id);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = takeoff::open(&previous.file)
+                .and_then(|doc| takeoff::extract_page(&doc, previous.page))
+                .map(|old| takeoff::revise::diff(&old, &new, 0.5))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Diff {
+                sheet: id,
+                key,
+                result,
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Add a drawn shape to the active area item, or with a height or depth to the active
@@ -1293,6 +2265,14 @@ impl App {
     }
 
     pub fn delete_selected(&mut self) {
+        if let Some(region) = self.selected_region.take() {
+            self.edit(|job| {
+                job.remove_region(region);
+                Ok(())
+            });
+            self.say("Region removed");
+            return;
+        }
         if let Some((item, run)) = self.selected.take() {
             self.edit(|job| {
                 if !job.remove_run(item, run) {
@@ -1372,10 +2352,24 @@ impl App {
 
     // ---- files ----
 
+    /// Open a takeoff, asking first if the one on screen has unsaved changes.
+    pub fn request_open(&mut self, path: &Path) {
+        if self.dirty {
+            self.dialog = Some(Dialog::ConfirmOpen {
+                path: path.to_path_buf(),
+            });
+        } else {
+            self.open_job(path);
+        }
+    }
+
     pub fn open_job(&mut self, path: &Path) {
         match Job::load(path) {
             Ok(job) => {
                 self.job = job;
+                self.epoch += 1;
+                self.stale.clear();
+                self.waiting.clear();
                 self.job_path = Some(path.to_path_buf());
                 self.dirty = false;
                 self.undo.clear();
@@ -1385,6 +2379,11 @@ impl App {
                 self.page_errors.clear();
                 self.counting.clear();
                 self.finding = None;
+                self.naming = None;
+                self.diffs.clear();
+                self.diff_failed.clear();
+                self.tweaking = false;
+                self.selected_region = None;
                 self.current = None;
                 self.rename = None;
                 self.active = self.job.items.first().map(|i| i.id);
@@ -1410,6 +2409,18 @@ impl App {
                 self.say(e.to_string());
                 false
             }
+        }
+    }
+
+    /// Write a marked-up copy of every drawing into `dir`.
+    pub fn export_marked(&mut self, dir: &Path) {
+        match takeoff::markup::export(&self.job, dir) {
+            Ok(files) => self.say(format!(
+                "Wrote {} marked-up PDF(s) to {}",
+                files.len(),
+                dir.display()
+            )),
+            Err(e) => self.say(format!("Couldn't write the marked-up PDFs: {e}")),
         }
     }
 

@@ -159,6 +159,8 @@ pub struct Page {
     pub inline_images: usize,
     /// Text-showing operators (`Tj`, `TJ`, `'`, `"`).
     pub text_ops: usize,
+    /// The lines of text in the page's own content (not inside blocks), where they are shown.
+    pub texts: Vec<crate::text::Text>,
     /// Layer names seen on the page.
     pub layers: Vec<String>,
     /// A limit stopped extraction early.
@@ -235,6 +237,34 @@ struct Gs {
     fill: Option<[u8; 3]>,
     width: f64,
     dash: Vec<f64>,
+    /// The box around the clipping path, in display space: nothing outside it is shown.
+    clip: Option<Rect>,
+}
+
+/// Narrow a clip box to what is also inside `to`.
+fn narrow(clip: Option<Rect>, to: Rect) -> Rect {
+    match clip {
+        None => to,
+        Some(c) => [
+            c[0].max(to[0]),
+            c[1].max(to[1]),
+            c[2].min(to[2]),
+            c[3].min(to[3]),
+        ],
+    }
+}
+
+/// Whether a line lies wholly outside a clip box, so none of it is shown. A line that crosses
+/// the box is kept whole.
+fn clipped(clip: Option<Rect>, a: Point, b: Point) -> bool {
+    let Some(c) = clip else {
+        return false;
+    };
+    let eps = 0.5;
+    (a[0] < c[0] - eps && b[0] < c[0] - eps)
+        || (a[0] > c[2] + eps && b[0] > c[2] + eps)
+        || (a[1] < c[1] - eps && b[1] < c[1] - eps)
+        || (a[1] > c[3] + eps && b[1] > c[3] + eps)
 }
 
 fn channel(v: f64) -> u8 {
@@ -394,6 +424,8 @@ impl Walker<'_> {
         let mut current: Option<Point> = None;
         // The path under construction: (a, b, is a curve chord).
         let mut path: Vec<(Point, Point, bool)> = Vec::new();
+        // `W` was seen: the path being built becomes the clip once it is ended.
+        let mut clip_pending = false;
         let at = |m: &Matrix, x: f64, y: f64| -> Point {
             let (x, y) = m.apply(x, y);
             [x, y]
@@ -542,9 +574,24 @@ impl Walker<'_> {
                     let style = self.style(paint, &gs);
                     let id = self.page.paths;
                     let before = self.page.segments.len();
+                    // The path is painted under the clip in force, then (after `W`) becomes
+                    // part of it.
+                    let old_clip = gs.clip;
+                    if std::mem::take(&mut clip_pending)
+                        && let Some(r) = crate::rect_of(
+                            path.iter().flat_map(|p| [p.0, p.1]).filter(|p| finite(*p)),
+                        )
+                    {
+                        gs.clip = Some(narrow(gs.clip, r));
+                    }
                     for (a, b, curve) in path.drain(..) {
-                        // Zero-length pieces (dots, closing a closed path) carry no geometry.
-                        if finite(a) && finite(b) && crate::dist(a, b) > 1e-6 {
+                        // Zero-length pieces (dots, closing a closed path) carry no geometry;
+                        // what the clip hides is not on the sheet.
+                        if finite(a)
+                            && finite(b)
+                            && crate::dist(a, b) > 1e-6
+                            && !clipped(old_clip, a, b)
+                        {
                             self.page.segments.push(Segment {
                                 a,
                                 b,
@@ -560,8 +607,16 @@ impl Walker<'_> {
                     current = None;
                     start = None;
                 }
+                b"W" | b"W*" => clip_pending = true,
                 b"n" => {
                     // Ends a path without painting it (clipping paths).
+                    if std::mem::take(&mut clip_pending)
+                        && let Some(r) = crate::rect_of(
+                            path.iter().flat_map(|p| [p.0, p.1]).filter(|p| finite(*p)),
+                        )
+                    {
+                        gs.clip = Some(narrow(gs.clip, r));
+                    }
                     path.clear();
                     current = None;
                     start = None;
@@ -661,6 +716,10 @@ impl Walker<'_> {
                         ])
                     })
                     .filter(|b| b.iter().all(|v| v.is_finite()));
+                // A form shows nothing outside its bounding box.
+                if let Some(r) = rect {
+                    inner.clip = Some(narrow(inner.clip, r));
+                }
                 if self.page.forms.len() < 1_000_000 {
                     self.page.forms.push(FormUse {
                         object: r.map(|r| r.num),
@@ -690,6 +749,111 @@ impl Walker<'_> {
             _ => {}
         }
     }
+}
+
+/// Whether the page is drawn on a dark ground: a dark filled shape covers most of it.
+fn dark_background(page: &Page) -> bool {
+    let mut boxes: HashMap<u32, Rect> = HashMap::new();
+    for s in &page.segments {
+        let dark_fill = page.style(s).is_some_and(|st| {
+            st.paint != Paint::Stroke
+                && st
+                    .color
+                    .is_some_and(|c| u32::from(c[0]) + u32::from(c[1]) + u32::from(c[2]) < 240)
+        });
+        if !dark_fill {
+            continue;
+        }
+        let r = boxes.entry(s.path).or_insert([
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ]);
+        for p in [s.a, s.b] {
+            *r = [
+                r[0].min(p[0]),
+                r[1].min(p[1]),
+                r[2].max(p[0]),
+                r[3].max(p[1]),
+            ];
+        }
+    }
+    let page_area = page.width * page.height;
+    boxes.values().any(|r| {
+        let w = r[2].min(page.width) - r[0].max(0.0);
+        let h = r[3].min(page.height) - r[1].max(0.0);
+        w > 0.0 && h > 0.0 && w * h >= 0.8 * page_area
+    })
+}
+
+/// The layers a document shows by default (`/OCProperties /D`, ISO 32000-2 §8.11.4.3).
+struct Hidden {
+    /// `/BaseState /OFF`: every layer is off unless listed in `/ON`.
+    base_off: bool,
+    on: HashSet<String>,
+    off: HashSet<String>,
+}
+
+impl Hidden {
+    fn hides(&self, layer: &str) -> bool {
+        if self.base_off {
+            !self.on.contains(layer)
+        } else {
+            self.off.contains(layer)
+        }
+    }
+}
+
+fn hidden_layers(doc: &Document) -> Hidden {
+    let mut out = Hidden {
+        base_off: false,
+        on: HashSet::new(),
+        off: HashSet::new(),
+    };
+    let config = doc
+        .root()
+        .map(|r| doc.get(r))
+        .and_then(|root| root.as_dict()?.get(b"OCProperties").map(|o| doc.resolve(o)))
+        .and_then(|props| props.as_dict()?.get(b"D").map(|o| doc.resolve(o)));
+    let Some(config) = config.as_ref().and_then(|c| c.as_dict()) else {
+        return out;
+    };
+    out.base_off = config.name(b"BaseState") == Some(b"OFF".as_slice());
+    let names = |key: &[u8]| -> HashSet<String> {
+        let list = config.get(key).map(|o| doc.resolve(o));
+        let groups = list.as_ref().and_then(|l| l.as_array());
+        groups
+            .into_iter()
+            .flatten()
+            .take(100_000)
+            .filter_map(|g| {
+                let g = doc.resolve(g);
+                let name = doc.resolve(g.as_dict()?.get(b"Name")?);
+                Some(name.as_string()?.to_text())
+            })
+            .collect()
+    };
+    out.on = names(b"ON");
+    out.off = names(b"OFF");
+    // A name both on and off (two layers of one name) is shown: better counted than missed.
+    out.off.retain(|n| !out.on.contains(n));
+    out
+}
+
+/// The matrix from a page's user space to display space (points, y down), and the displayed
+/// size in points.
+pub(crate) fn display_matrix(doc: &Document, p: &pdfcraft_model::Page) -> (Matrix, f64, f64) {
+    let (w, h) = p.display_size(doc);
+    let unit = p
+        .dict
+        .get(b"UserUnit")
+        .and_then(|o| doc.resolve(o).as_f64())
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(1.0);
+    let to_view = Matrix(p.view_matrix(doc)).invert().unwrap_or_default();
+    let base = to_view.then(&Matrix([unit, 0.0, 0.0, -unit, 0.0, h * unit]));
+    (base, w * unit, h * unit)
 }
 
 /// Extract the linework of one page (zero-based index).
@@ -737,8 +901,36 @@ pub fn extract_page(doc: &Document, index: usize) -> Result<Page> {
             fill: Some([0, 0, 0]),
             width: 1.0,
             dash: Vec::new(),
+            clip: None,
         };
         walker.contents(contents, resources, gs, 0);
     }
-    Ok(walker.page)
+    walker.page.texts = crate::text::lines(doc, index, &base);
+    let mut page = walker.page;
+    // What the sheet doesn't show is not taken off: linework wholly outside the page (cropped
+    // away), and layers the drawing has switched off.
+    let (w, h) = (page.width, page.height);
+    let off = hidden_layers(doc);
+    // White ink can't be seen on white paper: masks, and lines "erased" by drawing over them
+    // in white. On a sheet with a dark background it is the drawing, and is kept.
+    let dark_sheet = dark_background(&page);
+    let hidden: Vec<bool> = page
+        .styles
+        .iter()
+        .map(|s| {
+            s.layer.as_ref().is_some_and(|l| off.hides(l))
+                || (!dark_sheet && s.color == Some([255, 255, 255]))
+        })
+        .collect();
+    page.segments.retain(|s| {
+        let out = |f: fn(Point) -> f64, lo: f64, hi: f64| {
+            (f(s.a) < lo && f(s.b) < lo) || (f(s.a) > hi && f(s.b) > hi)
+        };
+        !(out(|p| p[0], -0.5, w + 0.5)
+            || out(|p| p[1], -0.5, h + 0.5)
+            || hidden.get(s.style as usize).copied().unwrap_or(false))
+    });
+    page.texts
+        .retain(|t| t.rect[2] >= 0.0 && t.rect[0] <= w && t.rect[3] >= 0.0 && t.rect[1] <= h);
+    Ok(page)
 }
