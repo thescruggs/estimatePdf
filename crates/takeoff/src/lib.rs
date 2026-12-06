@@ -14,6 +14,7 @@
 //! Everything read from a PDF is untrusted: extraction is lenient, bounded, and reports what it
 //! skipped instead of failing.
 
+pub mod discover;
 pub mod extract;
 pub mod grid;
 pub mod job;

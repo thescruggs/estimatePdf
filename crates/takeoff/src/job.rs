@@ -100,7 +100,8 @@ pub struct Mark {
     pub id: u64,
     pub sheet: u64,
     pub at: Point,
-    /// The matched symbol's box; manual marks have none.
+    /// The mark's box: the matched symbol's, or for a mark added by hand a box the size of the
+    /// item's symbol. Hand marks of an item without a symbol have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<Rect>,
     /// Found by the matcher (`true`) or added by hand.
@@ -168,11 +169,96 @@ pub struct LengthItem {
     pub runs: Vec<Run>,
 }
 
+/// The outline of a measured area, in points on the sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outline {
+    Circle {
+        center: Point,
+        radius: f64,
+    },
+    /// A rectangle with its sides along the sheet's. A square is one with equal sides.
+    Rect {
+        rect: Rect,
+    },
+}
+
+impl Outline {
+    /// Area in square points.
+    pub fn area(&self) -> f64 {
+        match self {
+            Outline::Circle { radius, .. } => std::f64::consts::PI * radius * radius,
+            Outline::Rect { rect } => (rect[2] - rect[0]) * (rect[3] - rect[1]),
+        }
+    }
+
+    pub fn center(&self) -> Point {
+        match self {
+            Outline::Circle { center, .. } => *center,
+            Outline::Rect { rect } => [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
+        }
+    }
+
+    /// Whether `at` is inside the outline, or within `eps` of it.
+    pub fn contains(&self, at: Point, eps: f64) -> bool {
+        match self {
+            Outline::Circle { center, radius } => dist(*center, at) <= radius + eps,
+            Outline::Rect { rect } => crate::in_rect(at, *rect, eps),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let finite = match self {
+            Outline::Circle { center, radius } => valid_point(*center) && radius.is_finite(),
+            Outline::Rect { rect } => rect.iter().all(|v| v.is_finite()),
+        };
+        finite && self.area() > 0.0 && self.area().is_finite()
+    }
+}
+
+/// A height or depth: as typed, and in metres.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Depth {
+    pub text: String,
+    pub meters: f64,
+}
+
+/// One measured area on a sheet. With a depth it is a volume.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shape {
+    pub id: u64,
+    pub sheet: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub outline: Outline,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<Depth>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AreaItem {
+    #[serde(default)]
+    pub shapes: Vec<Shape>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ItemKind {
     Count(CountItem),
     Length(LengthItem),
+    /// Areas: slabs, pads, floor finishes.
+    Area(AreaItem),
+    /// Areas with a height or depth each: concrete, excavation, tanks.
+    Volume(AreaItem),
+}
+
+/// What an item measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Count,
+    Length,
+    Area,
+    Volume,
 }
 
 /// Something being taken off: "Duplex receptacle", "3/4 in EMT".
@@ -181,6 +267,9 @@ pub struct Item {
     pub id: u64,
     pub name: String,
     pub color: [u8; 3],
+    /// Not drawn on the sheets. It is still counted and reported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     pub kind: ItemKind,
 }
 
@@ -192,14 +281,31 @@ impl Item {
     pub fn count(&self) -> Option<&CountItem> {
         match &self.kind {
             ItemKind::Count(c) => Some(c),
-            ItemKind::Length(_) => None,
+            _ => None,
         }
     }
 
     pub fn length(&self) -> Option<&LengthItem> {
         match &self.kind {
             ItemKind::Length(l) => Some(l),
-            ItemKind::Count(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn what(&self) -> Kind {
+        match &self.kind {
+            ItemKind::Count(_) => Kind::Count,
+            ItemKind::Length(_) => Kind::Length,
+            ItemKind::Area(_) => Kind::Area,
+            ItemKind::Volume(_) => Kind::Volume,
+        }
+    }
+
+    /// The shapes of an area or volume item.
+    pub fn shapes(&self) -> Option<&[Shape]> {
+        match &self.kind {
+            ItemKind::Area(a) | ItemKind::Volume(a) => Some(&a.shapes),
+            _ => None,
         }
     }
 }
@@ -241,11 +347,27 @@ pub struct LengthRow {
     pub length: Option<f64>,
 }
 
+/// An area or volume item's shapes on one sheet.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AreaRow {
+    pub item: u64,
+    pub sheet: u64,
+    pub shapes: usize,
+    /// Area on the sheet, in square points.
+    pub points2: f64,
+    /// `true` for a volume item: `quantity` is then cubic, not square.
+    pub volume: bool,
+    /// Real area or volume in the job's unit squared or cubed; `None` while the sheet has no
+    /// scale.
+    pub quantity: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Summary {
     pub unit: Option<Unit>,
     pub counts: Vec<CountRow>,
     pub lengths: Vec<LengthRow>,
+    pub areas: Vec<AreaRow>,
 }
 
 impl Summary {
@@ -256,6 +378,16 @@ impl Summary {
             .filter(|r| r.item == item)
             .map(|r| r.total)
             .sum()
+    }
+
+    /// An item's real area or volume over the sheets that have a scale, and how many of its
+    /// sheets don't.
+    pub fn area_total(&self, item: u64) -> (f64, usize) {
+        let rows = self.areas.iter().filter(|r| r.item == item);
+        rows.fold((0.0, 0), |(sum, missing), r| match r.quantity {
+            Some(v) => (sum + v, missing),
+            None => (sum, missing + 1),
+        })
     }
 
     /// An item's real length over the sheets that have a scale, and how many of its sheets
@@ -370,6 +502,7 @@ impl Job {
             match &mut item.kind {
                 ItemKind::Count(c) => c.marks.retain(|m| m.sheet != id),
                 ItemKind::Length(l) => l.runs.retain(|r| r.sheet != id),
+                ItemKind::Area(a) | ItemKind::Volume(a) => a.shapes.retain(|s| s.sheet != id),
             }
         }
     }
@@ -455,6 +588,7 @@ impl Job {
             id,
             name: name.to_string(),
             color,
+            hidden: false,
             kind,
         });
         id
@@ -466,6 +600,14 @@ impl Job {
 
     pub fn add_length(&mut self, name: &str) -> u64 {
         self.add_item(name, ItemKind::Length(LengthItem::default()))
+    }
+
+    pub fn add_area(&mut self, name: &str) -> u64 {
+        self.add_item(name, ItemKind::Area(AreaItem::default()))
+    }
+
+    pub fn add_volume(&mut self, name: &str) -> u64 {
+        self.add_item(name, ItemKind::Volume(AreaItem::default()))
     }
 
     pub fn item(&self, id: u64) -> Option<&Item> {
@@ -578,6 +720,57 @@ impl Job {
             .min_by(|a, b| dist(a.at, at).total_cmp(&dist(b.at, at)))
     }
 
+    /// The size of an item's symbol as picked, if it has one.
+    fn symbol_size(&self, item: u64) -> Option<(f64, f64)> {
+        let s = self.item(item)?.count()?.symbol.as_ref()?;
+        Some((s.template.width, s.template.height))
+    }
+
+    /// The box to highlight for a mark: its own, or one of the symbol's size around it.
+    pub fn mark_box(&self, item: u64, mark: &Mark) -> Rect {
+        if let Some(r) = mark.rect {
+            return r;
+        }
+        let r = self.mark_radius(item);
+        let (w, h) = self.symbol_size(item).unwrap_or((r * 2.0, r * 2.0));
+        let [x, y] = mark.at;
+        [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0]
+    }
+
+    /// Move a counted mark to `to`. A found hit stays where the matcher saw it, no longer
+    /// counted, and a hand mark takes its place at `to`: counting again then neither brings the
+    /// old one back nor loses the moved one. Returns the id of the mark now at `to`.
+    pub fn move_mark(&mut self, item: u64, mark: u64, to: Point) -> Result<u64> {
+        if !valid_point(to) {
+            return Err(TakeoffError::Invalid("not a point on the sheet".into()));
+        }
+        let id = self.id();
+        let c = self.count_mut(item)?;
+        let m = c
+            .marks
+            .iter_mut()
+            .find(|m| m.id == mark && !m.excluded)
+            .ok_or_else(|| TakeoffError::Invalid("no such mark".into()))?;
+        let (dx, dy) = (to[0] - m.at[0], to[1] - m.at[1]);
+        let rect = m.rect.map(|r| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]);
+        if !m.auto {
+            m.at = to;
+            m.rect = rect;
+            return Ok(mark);
+        }
+        m.excluded = true;
+        let sheet = m.sheet;
+        c.marks.push(Mark {
+            id,
+            sheet,
+            at: to,
+            rect,
+            auto: false,
+            excluded: false,
+        });
+        Ok(id)
+    }
+
     /// A click with the count tool: on a found hit it toggles whether the hit is counted, on a
     /// manual mark it removes the mark, and anywhere else it adds a manual mark.
     pub fn toggle_mark(&mut self, item: u64, sheet: u64, at: Point) -> Result<MarkEdit> {
@@ -590,6 +783,14 @@ impl Job {
         let radius = self.mark_radius(item);
         let under = self.mark_at(item, sheet, at, radius).map(|m| m.id);
         let id = self.id();
+        let rect = self.symbol_size(item).map(|(w, h)| {
+            [
+                at[0] - w / 2.0,
+                at[1] - h / 2.0,
+                at[0] + w / 2.0,
+                at[1] + h / 2.0,
+            ]
+        });
         let c = self.count_mut(item)?;
         match under.and_then(|id| c.marks.iter().position(|m| m.id == id)) {
             Some(i) if c.marks[i].auto => {
@@ -609,7 +810,7 @@ impl Job {
                     id,
                     sheet,
                     at,
-                    rect: None,
+                    rect,
                     auto: false,
                     excluded: false,
                 });
@@ -677,10 +878,11 @@ impl Job {
         l.runs.len() != before
     }
 
-    /// The run nearest to `at` on `sheet`, within `radius`: `(item, run)`.
+    /// The run nearest to `at` on `sheet`, within `radius`: `(item, run)`. Hidden items are
+    /// passed over.
     pub fn run_at(&self, sheet: u64, at: Point, radius: f64) -> Option<(u64, u64)> {
         let mut best: Option<(f64, u64, u64)> = None;
-        for item in &self.items {
+        for item in self.items.iter().filter(|i| !i.hidden) {
             let Some(l) = item.length() else { continue };
             for run in l.runs.iter().filter(|r| r.sheet == sheet) {
                 let d = run.distance(at);
@@ -690,6 +892,123 @@ impl Job {
             }
         }
         best.map(|(_, item, run)| (item, run))
+    }
+
+    // ---- areas and volumes ----
+
+    fn shapes_mut(&mut self, item: u64) -> Result<&mut AreaItem> {
+        match self.item_mut(item).map(|i| &mut i.kind) {
+            Some(ItemKind::Area(a) | ItemKind::Volume(a)) => Ok(a),
+            _ => Err(TakeoffError::Invalid("not an area or volume item".into())),
+        }
+    }
+
+    /// A height or depth such as `8ft`, `6in` or `2.5` (a bare number is in the job's unit).
+    pub fn parse_depth(&self, text: &str) -> Result<Depth> {
+        match parse_length(text, self.unit) {
+            Some((meters, _)) if meters > 0.0 && meters.is_finite() => Ok(Depth {
+                text: text.trim().to_string(),
+                meters,
+            }),
+            _ => Err(TakeoffError::Invalid(format!(
+                "can't read \"{}\" as a height or depth; try 8ft, 6in or 2.5m",
+                text.trim()
+            ))),
+        }
+    }
+
+    /// Add a shape to an area item, or with a height or depth to a volume item.
+    pub fn add_shape(
+        &mut self,
+        item: u64,
+        sheet: u64,
+        outline: Outline,
+        depth: Option<&str>,
+    ) -> Result<u64> {
+        if self.sheet(sheet).is_none() {
+            return Err(TakeoffError::Invalid("no such sheet".into()));
+        }
+        if !outline.valid() {
+            return Err(TakeoffError::Invalid("the shape has no area".into()));
+        }
+        let volume = self.item(item).map(Item::what) == Some(Kind::Volume);
+        let depth = match (volume, depth) {
+            (true, Some(text)) => Some(self.parse_depth(text)?),
+            (true, None) => {
+                return Err(TakeoffError::Invalid(
+                    "a volume needs a height or depth".into(),
+                ));
+            }
+            (false, _) => None,
+        };
+        let id = self.id();
+        self.shapes_mut(item)?.shapes.push(Shape {
+            id,
+            sheet,
+            name: String::new(),
+            outline,
+            depth,
+        });
+        Ok(id)
+    }
+
+    pub fn remove_shape(&mut self, item: u64, shape: u64) -> bool {
+        let Ok(a) = self.shapes_mut(item) else {
+            return false;
+        };
+        let before = a.shapes.len();
+        a.shapes.retain(|s| s.id != shape);
+        a.shapes.len() != before
+    }
+
+    /// The smallest shape on `sheet` that `at` is inside: `(item, shape)`.
+    pub fn shape_at(&self, sheet: u64, at: Point, eps: f64) -> Option<(u64, u64)> {
+        let mut best: Option<(f64, u64, u64)> = None;
+        for item in self.items.iter().filter(|i| !i.hidden) {
+            for s in item.shapes().unwrap_or_default() {
+                let area = s.outline.area();
+                if s.sheet == sheet
+                    && s.outline.contains(at, eps)
+                    && best.is_none_or(|(b, _, _)| area < b)
+                {
+                    best = Some((area, item.id, s.id));
+                }
+            }
+        }
+        best.map(|(_, item, shape)| (item, shape))
+    }
+
+    /// A shape's real area in the job's unit squared, or its volume in that unit cubed if it
+    /// has a depth. `None` while its sheet has no scale.
+    pub fn quantity(&self, shape: &Shape) -> Option<f64> {
+        let k = self.real(shape.sheet, 1.0)?;
+        let area = shape.outline.area() * k * k;
+        Some(match &shape.depth {
+            Some(d) => area * d.meters / self.unit.meters(),
+            None => area,
+        })
+    }
+
+    /// The name of a run or a shape, to read or change.
+    pub fn measurement_name_mut(&mut self, item: u64, id: u64) -> Option<&mut String> {
+        match &mut self.item_mut(item)?.kind {
+            ItemKind::Length(l) => l.runs.iter_mut().find(|r| r.id == id).map(|r| &mut r.name),
+            ItemKind::Area(a) | ItemKind::Volume(a) => a
+                .shapes
+                .iter_mut()
+                .find(|s| s.id == id)
+                .map(|s| &mut s.name),
+            ItemKind::Count(_) => None,
+        }
+    }
+
+    /// Name one run or shape, or clear its name with an empty string.
+    pub fn name_measurement(&mut self, item: u64, id: u64, name: &str) -> Result<()> {
+        let slot = self
+            .measurement_name_mut(item, id)
+            .ok_or_else(|| TakeoffError::Invalid("no such measurement".into()))?;
+        *slot = name.trim().to_string();
+        Ok(())
     }
 
     // ---- results ----
@@ -724,6 +1043,21 @@ impl Job {
                                 total: found + added,
                             });
                         }
+                    }
+                    ItemKind::Area(a) | ItemKind::Volume(a) => {
+                        let shapes: Vec<&Shape> =
+                            a.shapes.iter().filter(|s| s.sheet == sheet.id).collect();
+                        if shapes.is_empty() {
+                            continue;
+                        }
+                        out.areas.push(AreaRow {
+                            item: item.id,
+                            sheet: sheet.id,
+                            shapes: shapes.len(),
+                            points2: shapes.iter().map(|s| s.outline.area()).sum(),
+                            volume: item.what() == Kind::Volume,
+                            quantity: shapes.iter().map(|s| self.quantity(s)).sum(),
+                        });
                     }
                     ItemKind::Length(l) => {
                         let runs: Vec<&Run> =
@@ -771,6 +1105,37 @@ impl Job {
                     "{name},count,TOTAL,{},ea,,,,\n",
                     s.count_total(item.id)
                 ));
+            } else if item.shapes().is_some() {
+                let volume = item.what() == Kind::Volume;
+                let (kind, power) = if volume {
+                    ("volume", "cu")
+                } else {
+                    ("area", "sq")
+                };
+                for r in s.areas.iter().filter(|r| r.item == item.id) {
+                    let sheet = csv_field(&sheet_name(r.sheet));
+                    match r.quantity {
+                        Some(v) => out.push_str(&format!(
+                            "{name},{kind},{sheet},{v:.2},{power} {unit},,,,\n"
+                        )),
+                        None if volume => out
+                            .push_str(&format!("{name},{kind},{sheet},,,,,,sheet has no scale\n")),
+                        None => out.push_str(&format!(
+                            "{name},{kind},{sheet},{:.2},sq in on sheet,,,,sheet has no scale\n",
+                            r.points2 / 5184.0
+                        )),
+                    }
+                }
+                let (total, missing) = s.area_total(item.id);
+                let note = if missing > 0 {
+                    format!("{missing} sheet(s) without a scale are not included")
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "{name},{kind},TOTAL,{total:.2},{power} {unit},,,,{}\n",
+                    csv_field(&note)
+                ));
             } else {
                 for r in s.lengths.iter().filter(|r| r.item == item.id) {
                     let sheet = csv_field(&sheet_name(r.sheet));
@@ -798,6 +1163,30 @@ impl Job {
         }
         let mut named = String::new();
         for item in &self.items {
+            let power = if item.what() == Kind::Volume {
+                "cu"
+            } else {
+                "sq"
+            };
+            for shape in item.shapes().unwrap_or_default() {
+                if shape.name.is_empty() {
+                    continue;
+                }
+                let depth = shape
+                    .depth
+                    .as_ref()
+                    .map_or(String::new(), |d| format!("{} high or deep", d.text));
+                let row = match self.quantity(shape) {
+                    Some(v) => format!("{v:.2},{power} {unit},{}", csv_field(&depth)),
+                    None => ",,sheet has no scale".to_string(),
+                };
+                named.push_str(&format!(
+                    "{},{},{},{row}\n",
+                    csv_field(&shape.name),
+                    csv_field(&item.name),
+                    csv_field(&sheet_name(shape.sheet)),
+                ));
+            }
             let Some(l) = item.length() else { continue };
             for run in l.runs.iter().filter(|r| !r.name.is_empty()) {
                 let (quantity, unit, note) = match self.real(run.sheet, run.length()) {
@@ -866,6 +1255,7 @@ impl Job {
             .chain(job.items.iter().flat_map(|i| match &i.kind {
                 ItemKind::Count(c) => c.marks.iter().map(|m| m.id).collect::<Vec<_>>(),
                 ItemKind::Length(l) => l.runs.iter().map(|r| r.id).collect(),
+                ItemKind::Area(a) | ItemKind::Volume(a) => a.shapes.iter().map(|s| s.id).collect(),
             }))
             .max()
             .unwrap_or(0);

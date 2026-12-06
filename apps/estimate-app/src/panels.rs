@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use egui::{Align, Align2, Color32, Key, Layout, Modifiers, RichText};
 use takeoff::{scale::Unit, symbol::Rotation};
 
-use crate::{App, Dialog, Named, Scope, Tool, fmt_length};
+use takeoff::job::Kind;
+
+use crate::{App, Dialog, Mode, Named, Scope, ShapeKind, Tool, fmt_length, fmt_quantity};
 
 fn pick_pdfs() -> Option<Vec<PathBuf>> {
     rfd::FileDialog::new()
@@ -189,12 +191,28 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.horizontal(|ui| {
             for tool in Tool::ALL {
+                if tool == Tool::Measure {
+                    measure_menu(app, ui);
+                    continue;
+                }
                 if ui
                     .selectable_label(app.tool == tool, tool.label())
                     .on_hover_text(tool.hint())
                     .clicked()
                 {
                     app.set_tool(tool);
+                }
+            }
+            if app.tool == Tool::Measure && app.mode == Mode::Line && !app.measure.is_empty() {
+                if ui
+                    .add_enabled(app.measure.len() >= 2, egui::Button::new("Finish"))
+                    .on_hover_text("Add this run to the selected length (Enter)")
+                    .clicked()
+                {
+                    app.finish_measure();
+                }
+                if ui.button("Cancel").on_hover_text("Discard this run (Esc)").clicked() {
+                    app.measure.clear();
                 }
             }
             if app.tool == Tool::Trace {
@@ -205,6 +223,43 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(3.0);
     });
+}
+
+/// The Measure tool's entry in the toolbar: a menu of what to measure.
+fn measure_menu(app: &mut App, ui: &mut egui::Ui) {
+    let mut pick = None;
+    let button =
+        egui::Button::selectable(app.tool == Tool::Measure, format!("{} ⏷", app.mode.label()));
+    egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        if ui
+            .button("Line")
+            .on_hover_text("A run, clicked along: a length")
+            .clicked()
+        {
+            pick = Some(Mode::Line);
+        }
+        ui.menu_button("Area", |ui| {
+            for shape in ShapeKind::ALL {
+                if ui.button(shape.label()).clicked() {
+                    pick = Some(Mode::Area(shape));
+                }
+            }
+        });
+        ui.menu_button("Volume", |ui| {
+            for shape in ShapeKind::ALL {
+                if ui
+                    .button(shape.label())
+                    .on_hover_text("Draw the shape, then type its height or depth")
+                    .clicked()
+                {
+                    pick = Some(Mode::Volume(shape));
+                }
+            }
+        });
+    });
+    if let Some(mode) = pick {
+        app.set_mode(mode);
+    }
 }
 
 fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
@@ -384,18 +439,49 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
         ui.strong("Takeoff");
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("+ Count").on_hover_text("A new symbol to count").clicked() {
-                let id = app.new_count();
-                app.set_tool(Tool::Symbol);
-                if let Some(id) = id {
-                    app.start_rename(Named::Item(id));
+            let kinds = [
+                (Kind::Count, "+ Count", "A new symbol to count"),
+                (Kind::Length, "+ Length", "A new size or type of run to measure"),
+                (Kind::Area, "+ Area", "A new area to measure: a slab, a pad, a floor finish"),
+                (Kind::Volume, "+ Volume", "A new volume to measure: areas with a height or depth"),
+            ];
+            for (kind, label, hint) in kinds {
+                if ui.button(label).on_hover_text(hint).clicked() {
+                    let id = app.new_item(kind);
+                    match app.mode_for(kind) {
+                        Some(mode) => app.set_mode(mode),
+                        None => app.set_tool(Tool::Symbol),
+                    }
+                    app.active = id.or(app.active);
+                    if let Some(id) = id {
+                        app.start_rename(Named::Item(id));
+                    }
                 }
             }
-            if ui.button("+ Length").on_hover_text("A new size or type of run to measure").clicked() {
-                let id = app.new_length();
-                app.set_tool(Tool::Measure);
-                if let Some(id) = id {
-                    app.start_rename(Named::Item(id));
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!app.finding(), egui::Button::new("Find symbols…"))
+                .on_hover_text("Look through every sheet for shapes that repeat, and choose which to add as counts")
+                .clicked()
+            {
+                app.find_symbols();
+            }
+            if app.finding() {
+                ui.spinner();
+            }
+            if !app.job.items.is_empty() {
+                let all_shown = app.job.items.iter().all(|i| !i.hidden);
+                let label = if all_shown { "Hide all" } else { "Show all" };
+                if ui
+                    .button(label)
+                    .on_hover_text("Show or hide every item on the sheets. Hidden items are still counted.")
+                    .clicked()
+                {
+                    let ids: Vec<u64> = app.job.items.iter().map(|i| i.id).collect();
+                    for id in ids {
+                        app.set_hidden(id, all_shown);
+                    }
                 }
             }
         });
@@ -405,17 +491,47 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
         let mut acts: Vec<Act> = Vec::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for i in 0..app.job.items.len() {
-                let (id, name, is_count) = {
+                let (id, name, kind) = {
                     let item = &app.job.items[i];
-                    (item.id, item.name.clone(), item.is_count())
+                    (item.id, item.name.clone(), item.what())
                 };
-                let total = if is_count {
+                let total = if kind == Kind::Count {
                     format!("{} ea", summary.count_total(id))
+                } else if kind != Kind::Length {
+                    let (v, missing) = summary.area_total(id);
+                    let text = fmt_quantity(v, unit, kind == Kind::Volume);
+                    if missing > 0 {
+                        format!("{text} +?")
+                    } else {
+                        text
+                    }
                 } else {
                     let (v, missing) = summary.length_total(id);
-                    format!("{}{}", fmt_length(v, unit), if missing > 0 { " +?" } else { "" })
+                    // Runs on sheets without a scale have no real length yet: show them as
+                    // drawn rather than as zero.
+                    let unscaled: f64 = summary
+                        .lengths
+                        .iter()
+                        .filter(|r| r.item == id && r.length.is_none())
+                        .map(|r| r.points / 72.0)
+                        .sum();
+                    if missing > 0 && v == 0.0 {
+                        format!("{unscaled:.2} in on sheet")
+                    } else if missing > 0 {
+                        format!("{} + {unscaled:.2} in on sheet", fmt_length(v, unit))
+                    } else {
+                        fmt_length(v, unit)
+                    }
                 };
                 ui.horizontal(|ui| {
+                    let mut shown = !app.job.items[i].hidden;
+                    if ui
+                        .checkbox(&mut shown, "")
+                        .on_hover_text("Show on the sheets. A hidden item is still counted.")
+                        .changed()
+                    {
+                        app.set_hidden(id, !shown);
+                    }
                     let mut color = app.job.items[i].color;
                     if ui.color_edit_button_srgb(&mut color).changed() {
                         app.job.items[i].color = color;
@@ -463,11 +579,17 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
                 Act::Activate(id) => {
                     app.active = Some(id);
                     // Keep the tool usable with the newly active item.
-                    let is_count = app.job.item(id).is_some_and(|i| i.is_count());
-                    match (app.tool, is_count) {
-                        (Tool::Measure | Tool::Trace, true) => app.set_tool(Tool::Count),
-                        (Tool::Symbol | Tool::Count, false) => app.set_tool(Tool::Measure),
-                        _ => {}
+                    let Some(kind) = app.job.item(id).map(|i| i.what()) else {
+                        continue;
+                    };
+                    match (app.mode_for(kind), app.tool) {
+                        (None, Tool::Measure | Tool::Trace) => app.set_tool(Tool::Count),
+                        (Some(mode), Tool::Trace) if kind == Kind::Length => app.mode = mode,
+                        (Some(mode), Tool::Symbol | Tool::Count | Tool::Measure | Tool::Trace) => {
+                            app.set_mode(mode)
+                        }
+                        (Some(mode), _) => app.mode = mode,
+                        (None, _) => {}
                     }
                     app.active = Some(id);
                 }
@@ -590,7 +712,7 @@ fn details(
                 ui.strong(summary.count_total(id).to_string());
                 ui.end_row();
             });
-    } else {
+    } else if app.job.items[index].what() == Kind::Length {
         egui::Grid::new("length-rows")
             .striped(true)
             .num_columns(3)
@@ -630,6 +752,48 @@ fn details(
             );
         }
         measurements(app, ui, index, &sheet_name, acts);
+    } else {
+        let volume = app.job.items[index].what() == Kind::Volume;
+        let amber = Color32::from_rgb(200, 120, 0);
+        egui::Grid::new("area-rows")
+            .striped(true)
+            .num_columns(3)
+            .show(ui, |ui| {
+                for h in ["Sheet", "Shapes", if volume { "Volume" } else { "Area" }] {
+                    ui.label(RichText::new(h).small().strong());
+                }
+                ui.end_row();
+                for r in summary.areas.iter().filter(|r| r.item == id) {
+                    if ui.link(sheet_name(r.sheet)).clicked() {
+                        acts.push(Act::Show(r.sheet));
+                    }
+                    ui.label(r.shapes.to_string());
+                    match r.quantity {
+                        Some(v) => ui.strong(fmt_quantity(v, unit, volume)),
+                        None if volume => ui.label(RichText::new("no scale").color(amber)),
+                        None => ui.label(
+                            RichText::new(format!(
+                                "{:.2} sq in on sheet (no scale)",
+                                r.points2 / 5184.0
+                            ))
+                            .color(amber),
+                        ),
+                    };
+                    ui.end_row();
+                }
+                ui.strong("All sheets");
+                ui.label("");
+                ui.strong(fmt_quantity(summary.area_total(id).0, unit, volume));
+                ui.end_row();
+            });
+        if summary.area_total(id).1 > 0 {
+            ui.label(
+                RichText::new("Sheets without a scale are not in the total.")
+                    .small()
+                    .color(amber),
+            );
+        }
+        measurements(app, ui, index, &sheet_name, acts);
     }
     if changed {
         app.dirty = true;
@@ -650,18 +814,39 @@ fn measurements(
 ) {
     let item = &app.job.items[index];
     let id = item.id;
-    let runs: Vec<(u64, u64, String, f64)> = item.length().map_or_else(Vec::new, |l| {
-        l.runs
+    // Each run or shape: its id, sheet, name and quantity as shown.
+    let runs: Vec<(u64, u64, String, String)> = match &item.kind {
+        takeoff::job::ItemKind::Length(l) => l
+            .runs
             .iter()
-            .map(|r| (r.id, r.sheet, r.name.clone(), r.length()))
-            .collect()
-    });
+            .map(|r| {
+                (
+                    r.id,
+                    r.sheet,
+                    r.name.clone(),
+                    app.fmt_points(r.sheet, r.length()),
+                )
+            })
+            .collect(),
+        takeoff::job::ItemKind::Area(a) | takeoff::job::ItemKind::Volume(a) => a
+            .shapes
+            .iter()
+            .map(|s| {
+                let mut text = app.fmt_shape(s);
+                if let Some(d) = &s.depth {
+                    text = format!("{text} ({})", d.text);
+                }
+                (s.id, s.sheet, s.name.clone(), text)
+            })
+            .collect(),
+        takeoff::job::ItemKind::Count(_) => Vec::new(),
+    };
     if runs.is_empty() {
         return;
     }
     ui.add_space(6.0);
     ui.label(RichText::new("Measurements").small().strong());
-    for (run, sheet, name, points) in runs {
+    for (run, sheet, name, quantity) in runs {
         ui.push_id(run, |ui| {
             ui.horizontal(|ui| {
                 let mut text = name;
@@ -671,21 +856,16 @@ fn measurements(
                         .desired_width(120.0),
                 );
                 if field.changed()
-                    && let Some(takeoff::job::ItemKind::Length(l)) =
-                        app.job.item_mut(id).map(|i| &mut i.kind)
-                    && let Some(r) = l.runs.iter_mut().find(|r| r.id == run)
+                    && let Some(slot) = app.job.measurement_name_mut(id, run)
                 {
-                    r.name = text.trim_start().to_string();
+                    *slot = text.trim_start().to_string();
                     app.dirty = true;
                 }
                 if field.gained_focus() && app.current == Some(sheet) {
                     app.selected = Some((id, run));
                 }
                 if ui
-                    .selectable_label(
-                        app.selected == Some((id, run)),
-                        app.fmt_points(sheet, points),
-                    )
+                    .selectable_label(app.selected == Some((id, run)), quantity)
                     .on_hover_text(format!("On {}. Click to show it.", sheet_name(sheet)))
                     .clicked()
                 {
@@ -700,6 +880,24 @@ fn measurements(
                 }
             });
         });
+    }
+}
+
+/// A symbol's linework, drawn small.
+fn preview(ui: &mut egui::Ui, template: &takeoff::symbol::Template) {
+    let side = 56.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, Color32::WHITE);
+    let (w, h) = (
+        template.width.max(0.01) as f32,
+        template.height.max(0.01) as f32,
+    );
+    let scale = ((side - 8.0) / w).min((side - 8.0) / h);
+    let origin = rect.center() - egui::vec2(w, h) * scale / 2.0;
+    let to = |p: takeoff::Point| origin + egui::vec2(p[0] as f32, p[1] as f32) * scale;
+    for s in &template.segments {
+        painter.line_segment([to(s[0]), to(s[1])], egui::Stroke::new(1.0, Color32::BLACK));
     }
 }
 
@@ -746,6 +944,106 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             app.calibrate.clear();
+                            keep = false;
+                        }
+                    });
+                    if !app.status.is_empty() && keep {
+                        ui.label(RichText::new(&app.status).small().weak());
+                    }
+                });
+        }
+        Dialog::Found { list } => {
+            let mut add = false;
+            egui::Window::new("Repeated symbols")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("These shapes repeat on the sheets. Tick the ones to add as counts.");
+                    ui.label(
+                        RichText::new("Lettering and other repeated linework can show up too: untick what isn't a symbol.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        egui::Grid::new("found").striped(true).num_columns(3).show(ui, |ui| {
+                            for f in list.iter_mut() {
+                                ui.checkbox(&mut f.add, "");
+                                preview(ui, &f.template);
+                                ui.vertical(|ui| {
+                                    ui.strong(format!("{} found", f.count()));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "on {} sheet(s), {:.2} x {:.2} in on the sheet",
+                                            f.sheets(),
+                                            f.template.width / 72.0,
+                                            f.template.height / 72.0
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let ticked = list.iter().filter(|f| f.add).count();
+                        if ui
+                            .add_enabled(ticked > 0, egui::Button::new(format!("Add {ticked} as counts")))
+                            .clicked()
+                        {
+                            add = true;
+                        }
+                        if ui.button("Tick all").clicked() {
+                            list.iter_mut().for_each(|f| f.add = true);
+                        }
+                        if ui.button("Untick all").clicked() {
+                            list.iter_mut().for_each(|f| f.add = false);
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                });
+            if add {
+                app.add_found(std::mem::take(list));
+                keep = false;
+            }
+        }
+        Dialog::Depth { outline, text } => {
+            egui::Window::new("Height or depth")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("Height or depth of this volume:");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("8ft, 6in, 2.5m")
+                            .desired_width(180.0),
+                    );
+                    if !field.has_focus() && !field.lost_focus() {
+                        field.request_focus();
+                    }
+                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    ui.label(
+                        RichText::new(format!("A bare number is in {}.", app.job.unit.name()))
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if (ui.button("Add volume").clicked() || entered)
+                            && app.add_shape(*outline, Some(text))
+                        {
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
                             keep = false;
                         }
                     });

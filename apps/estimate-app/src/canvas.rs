@@ -7,11 +7,11 @@ use egui::{
 use pdfcraft_render::{RenderRequest, RequestKind, Tile};
 use takeoff::{
     Point,
-    job::{ItemKind, path_length},
+    job::{ItemKind, Outline, path_length},
     snap::{Snap, SnapKind},
 };
 
-use crate::{App, Tool, fmt_length};
+use crate::{App, Mode, Tool, fmt_length, fmt_quantity, outline};
 
 /// The whole page at a modest resolution; shown at once and under the sharp detail.
 const BASE_TAG: u64 = 1;
@@ -151,6 +151,33 @@ fn accent(dark: bool) -> Color32 {
     }
 }
 
+fn draw_outline(
+    painter: &egui::Painter,
+    view: &View,
+    outline: &Outline,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    match outline {
+        Outline::Circle { center, radius } => {
+            painter.circle(
+                view.to_screen(*center),
+                *radius as f32 * view.zoom,
+                fill,
+                stroke,
+            );
+        }
+        Outline::Rect { rect } => {
+            let r = egui::Rect::from_min_max(
+                view.to_screen([rect[0], rect[1]]),
+                view.to_screen([rect[2], rect[3]]),
+            );
+            painter.rect_filled(r, 0.0, fill);
+            painter.rect_stroke(r, 0.0, stroke, StrokeKind::Middle);
+        }
+    }
+}
+
 fn message(painter: &egui::Painter, rect: egui::Rect, text: &str) {
     painter.text(
         rect.center(),
@@ -207,6 +234,27 @@ impl App {
         match self.job.real(sheet, points) {
             Some(v) => fmt_length(v, self.job.unit),
             None => format!("{:.2} in on sheet", points / 72.0),
+        }
+    }
+
+    /// A shape's area, or its volume if it has a height or depth, for display.
+    pub fn fmt_shape(&self, shape: &takeoff::job::Shape) -> String {
+        match (self.job.quantity(shape), &shape.depth) {
+            (Some(v), depth) => fmt_quantity(v, self.job.unit, depth.is_some()),
+            (None, None) => format!("{:.2} sq in on sheet", shape.outline.area() / 5184.0),
+            (None, Some(_)) => "no scale".to_string(),
+        }
+    }
+
+    /// An outline's size for display: a circle's radius, a rectangle's sides.
+    fn fmt_size(&self, sheet: u64, outline: &Outline) -> String {
+        match outline {
+            Outline::Circle { radius, .. } => format!("r {}", self.fmt_points(sheet, *radius)),
+            Outline::Rect { rect } => format!(
+                "{} x {}",
+                self.fmt_points(sheet, rect[2] - rect[0]),
+                self.fmt_points(sheet, rect[3] - rect[1])
+            ),
         }
     }
 }
@@ -330,7 +378,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Tool::Select => {
             if let Some(pos) = click {
                 let at = app.view.to_page(pos);
-                app.selected = app.job.run_at(sheet, at, 6.0 / f64::from(app.view.zoom));
+                let reach = 6.0 / f64::from(app.view.zoom);
+                app.selected = app
+                    .job
+                    .run_at(sheet, at, reach)
+                    .or_else(|| app.job.shape_at(sheet, at, reach / 2.0));
                 if let Some((item, _)) = app.selected {
                     app.active = Some(item);
                     app.status =
@@ -365,11 +417,73 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if let Some(pos) = click {
                 app.click_count(app.view.to_page(pos));
             }
+            // Dragging a highlight moves it.
+            if resp.drag_started_by(PointerButton::Primary)
+                && !space
+                && let Some(item) = app.active
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+            {
+                let at = app.view.to_page(from);
+                let reach = app.job.mark_radius(item);
+                app.moving = app
+                    .job
+                    .mark_at(item, sheet, at, reach)
+                    .filter(|m| !m.excluded)
+                    .map(|m| (m.id, [m.at[0] - at[0], m.at[1] - at[1]]));
+            }
+            if resp.drag_stopped_by(PointerButton::Primary)
+                && let Some((mark, grab)) = app.moving.take()
+                && let Some(h) = app.view.hover
+            {
+                app.move_mark(mark, [h.point[0] + grab[0], h.point[1] + grab[1]]);
+            }
+        }
+        Tool::Measure if app.mode != Mode::Line => {
+            // Two points make the shape: click and click, or press, drag and release.
+            let mut end = None;
+            if let Some(pos) = click
+                && app.dialog.is_none()
+            {
+                let p = place(app, pos).point;
+                match app.measure.first().copied() {
+                    Some(a) => end = Some((a, p)),
+                    None => app.measure.push(p),
+                }
+            }
+            if resp.drag_started_by(PointerButton::Primary)
+                && !space
+                && app.measure.is_empty()
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+            {
+                let p = place(app, from).point;
+                app.measure.push(p);
+                app.view.drag_from = Some(p);
+            }
+            if resp.drag_stopped_by(PointerButton::Primary)
+                && let Some(a) = app.view.drag_from.take()
+                && let Some(h) = app.view.hover
+            {
+                end = Some((a, h.point));
+            }
+            if let Some((a, b)) = end {
+                app.measure.clear();
+                app.finish_shape(a, b);
+            }
         }
         Tool::Measure => {
             if let Some(pos) = click {
                 let p = place(app, pos).point;
-                app.measure.push(p);
+                // A click on the last point again (the second click of a double-click, too)
+                // finishes the run instead of adding a point.
+                let again = app
+                    .measure
+                    .last()
+                    .is_some_and(|last| app.view.to_screen(*last).distance(pos) < 6.0);
+                if !again {
+                    app.measure.push(p);
+                } else if app.measure.len() >= 2 {
+                    app.finish_measure();
+                }
             }
             if resp.double_clicked() {
                 app.finish_measure();
@@ -526,15 +640,22 @@ fn name_at(app: &App, sheet: u64, at: Point) -> Option<(String, [u8; 3])> {
         };
         return Some((text, item.color));
     }
-    app.job.items.iter().find_map(|item| {
-        let radius = app.job.mark_radius(item.id).max(reach);
-        let mark = app.job.mark_at(item.id, sheet, at, radius)?;
-        let text = if mark.excluded {
-            format!("{} (not counted)", item.name)
-        } else {
+    if let Some((item, shape)) = app.job.shape_at(sheet, at, reach / 2.0) {
+        let item = app.job.item(item)?;
+        let shape = item.shapes()?.iter().find(|s| s.id == shape)?;
+        let text = if shape.name.is_empty() {
             item.name.clone()
+        } else {
+            format!("{}: {}", item.name, shape.name)
         };
-        Some((text, item.color))
+        return Some((text, item.color));
+    }
+    app.job.items.iter().filter(|i| !i.hidden).find_map(|item| {
+        let radius = app.job.mark_radius(item.id).max(reach);
+        app.job
+            .mark_at(item.id, sheet, at, radius)
+            .filter(|m| !m.excluded)?;
+        Some((item.name.clone(), item.color))
     })
 }
 
@@ -542,15 +663,13 @@ fn name_at(app: &App, sheet: u64, at: Point) -> Option<(String, [u8; 3])> {
 fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
     let view = &app.view;
     let to = |p: Point| view.to_screen(p);
-    let grey = Color32::from_gray(if app.dark { 175 } else { 110 });
 
-    for item in &app.job.items {
+    for item in app.job.items.iter().filter(|i| !i.hidden) {
         let color = item.color;
         let active = app.active == Some(item.id);
         let weight = if active { 2.2 } else { 1.4 };
         match &item.kind {
             ItemKind::Count(c) => {
-                let radius = (app.job.mark_radius(item.id) as f32 * view.zoom).max(6.0);
                 if let Some(s) = c.symbol.as_ref().filter(|s| s.sheet == sheet && active) {
                     let r = egui::Rect::from_min_max(
                         to([s.rect[0], s.rect[1]]),
@@ -570,48 +689,55 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                         3.0,
                     ));
                 }
-                for m in c.marks.iter().filter(|m| m.sheet == sheet) {
-                    let center = to(m.at);
-                    let shape = match m.rect {
-                        Some(r) => {
-                            egui::Rect::from_min_max(to([r[0], r[1]]), to([r[2], r[3]])).expand(2.5)
-                        }
-                        None => egui::Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
-                    };
-                    if m.excluded {
-                        // Not counted: struck out, so it is clear the matcher saw it and was overruled.
-                        painter.rect_stroke(
-                            shape,
-                            2.0,
-                            Stroke::new(1.2, grey),
-                            StrokeKind::Outside,
+                // Removed marks are kept (so counting again doesn't bring them back) but not
+                // shown. Found and hand-added marks look the same.
+                for m in c.marks.iter().filter(|m| m.sheet == sheet && !m.excluded) {
+                    let r = app.job.mark_box(item.id, m);
+                    let mut shape =
+                        egui::Rect::from_min_max(to([r[0], r[1]]), to([r[2], r[3]])).expand(2.5);
+                    if shape.width().min(shape.height()) < 12.0 {
+                        shape = egui::Rect::from_center_size(
+                            shape.center(),
+                            shape.size().max(Vec2::splat(12.0)),
                         );
-                        painter.line_segment(
-                            [shape.left_top(), shape.right_bottom()],
-                            Stroke::new(1.2, grey),
-                        );
-                        painter.line_segment(
-                            [shape.right_top(), shape.left_bottom()],
-                            Stroke::new(1.2, grey),
-                        );
-                    } else if m.auto {
-                        painter.rect_filled(shape, 2.0, rgba(color, 45));
-                        painter.rect_stroke(
-                            shape,
-                            2.0,
-                            Stroke::new(weight, rgb(color)),
-                            StrokeKind::Outside,
-                        );
-                    } else {
-                        // Added by hand: a ring, so it reads differently from a found hit.
-                        painter.circle_filled(center, radius, rgba(color, 45));
-                        painter.circle_stroke(
-                            center,
-                            radius,
-                            Stroke::new(weight + 0.6, rgb(color)),
-                        );
-                        painter.circle_filled(center, 2.0, rgb(color));
                     }
+                    let mut lifted = false;
+                    if let (Some((id, grab)), Some(h)) = (app.moving, view.hover)
+                        && active
+                        && id == m.id
+                    {
+                        let at = [h.point[0] + grab[0], h.point[1] + grab[1]];
+                        shape = shape.translate(to(at) - to(m.at));
+                        lifted = true;
+                    }
+                    painter.rect_filled(shape, 2.0, rgba(color, if lifted { 80 } else { 45 }));
+                    painter.rect_stroke(
+                        shape,
+                        2.0,
+                        Stroke::new(weight, rgb(color)),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+            ItemKind::Area(a) | ItemKind::Volume(a) => {
+                for shape in a.shapes.iter().filter(|s| s.sheet == sheet) {
+                    let selected = app.selected == Some((item.id, shape.id));
+                    let pen = if selected { weight + 2.5 } else { weight };
+                    draw_outline(
+                        painter,
+                        view,
+                        &shape.outline,
+                        rgba(color, if selected { 95 } else { 55 }),
+                        Stroke::new(pen, rgb(color)),
+                    );
+                    let mut text = app.fmt_shape(shape);
+                    if let Some(d) = &shape.depth {
+                        text = format!("{text} ({})", d.text);
+                    }
+                    if !shape.name.is_empty() {
+                        text = format!("{}  {text}", shape.name);
+                    }
+                    tag(painter, to(shape.outline.center()), &text, rgb(color));
                 }
             }
             ItemKind::Length(l) => {
@@ -698,11 +824,41 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                 painter.add(Shape::line(points, Stroke::new(2.0, blue)));
             }
         }
+        Tool::Measure if app.mode != Mode::Line => {
+            let color = app
+                .active
+                .and_then(|id| app.job.item(id))
+                .filter(|i| i.what() == app.mode.kind())
+                .map_or([0, 90, 255], |i| i.color);
+            if let (Some(a), Some(h), Some(shape)) =
+                (app.measure.first().copied(), hover, app.mode.shape())
+            {
+                let o = outline(shape, a, h.point);
+                draw_outline(
+                    painter,
+                    view,
+                    &o,
+                    rgba(color, 55),
+                    Stroke::new(2.0, rgb(color)),
+                );
+                painter.circle_filled(to(a), 3.0, rgb(color));
+                let area = match app.job.real(sheet, 1.0) {
+                    Some(k) => fmt_quantity(o.area() * k * k, app.job.unit, false),
+                    None => format!("{:.2} sq in on sheet", o.area() / 5184.0),
+                };
+                tag(
+                    painter,
+                    to(h.point) + vec2(0.0, -20.0),
+                    &format!("{}  {area}", app.fmt_size(sheet, &o)),
+                    rgb(color),
+                );
+            }
+        }
         Tool::Measure => {
             let color = app
                 .active
                 .and_then(|id| app.job.item(id))
-                .filter(|i| !i.is_count())
+                .filter(|i| i.length().is_some())
                 .map_or([0, 90, 255], |i| i.color);
             let mut path = app.measure.clone();
             if let Some(h) = hover.filter(|_| !path.is_empty()) {
@@ -736,6 +892,17 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
             }
         }
         _ => {}
+    }
+    // The volume whose height or depth is being asked for.
+    if let Some(crate::Dialog::Depth { outline, .. }) = &app.dialog {
+        let pen = accent(app.dark);
+        draw_outline(
+            painter,
+            view,
+            outline,
+            pen.gamma_multiply(0.25),
+            Stroke::new(2.0, pen),
+        );
     }
     // What is under the pointer, by name.
     if app.tool == Tool::Select

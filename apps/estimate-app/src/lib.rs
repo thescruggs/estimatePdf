@@ -17,11 +17,12 @@ use std::{
 use pdfcraft_render::{RenderConfig, RenderPool};
 use takeoff::{
     Document, Page, Point, Rect,
-    job::{Job, MarkEdit, ScaleSource, Symbol},
+    discover::discover,
+    job::{Job, Kind, MarkEdit, Outline, ScaleSource, Symbol},
     runs::{RunIndex, TraceOptions, lines},
     scale::Unit,
     snap::Snapper,
-    symbol::{Hit, PageIndex, Rotation, find, template_from_region},
+    symbol::{Hit, MatchOptions, PageIndex, Rotation, Template, find, template_from_region},
 };
 
 pub use canvas::View;
@@ -32,7 +33,7 @@ pub enum Tool {
     Select,
     /// Drag a box around a symbol to count it on every sheet.
     Symbol,
-    /// Click to add a missed symbol, or click a hit to stop counting it.
+    /// Click to add a missed symbol or to remove a counted one; drag a highlight to move it.
     Count,
     /// Click along a run to measure it.
     Measure,
@@ -72,17 +73,139 @@ impl Tool {
                 "Drag a box tightly around one symbol. It is then counted on every sheet."
             }
             Tool::Count => {
-                "Click a missed symbol to add it. Click a counted symbol to stop counting it; click again to restore."
+                "Click a missed symbol to add it. Click a counted symbol to remove it from the count. Drag a highlight to move it."
             }
             Tool::Measure => {
-                "Click along the run; double-click or Enter to finish. Backspace undoes a point, Esc cancels, Shift keeps lines square, Alt turns snapping off."
+                "Click along the run. To finish: double-click, click the last point again, press Enter or choose Finish. Backspace undoes a point, Esc cancels, Shift keeps lines square, Alt turns snapping off."
             }
-            Tool::Trace => "Click a line to take the whole connected run it belongs to.",
+            Tool::Trace => {
+                "Click a line: the whole connected run it belongs to is measured for you. Needs real lines in the PDF; where nothing is picked up, use Measure."
+            }
             Tool::Calibrate => {
                 "Click the two ends of a known distance (a dimension or the scale bar), then type its real length."
             }
         }
     }
+}
+
+/// A shape an area or volume is drawn as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeKind {
+    Circle,
+    Rectangle,
+    Square,
+}
+
+impl ShapeKind {
+    pub const ALL: [ShapeKind; 3] = [ShapeKind::Circle, ShapeKind::Rectangle, ShapeKind::Square];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeKind::Circle => "Circle",
+            ShapeKind::Rectangle => "Rectangle",
+            ShapeKind::Square => "Square",
+        }
+    }
+}
+
+/// What the Measure tool draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// A run, clicked along: a length.
+    Line,
+    Area(ShapeKind),
+    /// An area with a height or depth, asked for when the shape is drawn.
+    Volume(ShapeKind),
+}
+
+impl Mode {
+    /// The kind of item this mode adds to.
+    pub fn kind(self) -> Kind {
+        match self {
+            Mode::Line => Kind::Length,
+            Mode::Area(_) => Kind::Area,
+            Mode::Volume(_) => Kind::Volume,
+        }
+    }
+
+    pub fn shape(self) -> Option<ShapeKind> {
+        match self {
+            Mode::Line => None,
+            Mode::Area(s) | Mode::Volume(s) => Some(s),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Mode::Line => "Measure: line".to_string(),
+            Mode::Area(s) => format!("Measure: area, {}", s.label().to_lowercase()),
+            Mode::Volume(s) => format!("Measure: volume, {}", s.label().to_lowercase()),
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        let shape = match self {
+            Mode::Line => return Tool::Measure.hint(),
+            Mode::Area(s) | Mode::Volume(s) => s,
+        };
+        match (shape, matches!(self, Mode::Volume(_))) {
+            (ShapeKind::Circle, false) => {
+                "Click the centre of the circle, then its edge (or drag from centre to edge). Esc cancels."
+            }
+            (ShapeKind::Circle, true) => {
+                "Click the centre of the circle, then its edge; you are then asked for the height or depth. Esc cancels."
+            }
+            (ShapeKind::Rectangle, false) => {
+                "Click one corner of the rectangle, then the opposite corner (or drag between them). Esc cancels."
+            }
+            (ShapeKind::Rectangle, true) => {
+                "Click one corner of the rectangle, then the opposite corner; you are then asked for the height or depth. Esc cancels."
+            }
+            (ShapeKind::Square, false) => {
+                "Click one corner of the square, then drag or click to set its size. Esc cancels."
+            }
+            (ShapeKind::Square, true) => {
+                "Click one corner of the square, then click to set its size; you are then asked for the height or depth. Esc cancels."
+            }
+        }
+    }
+}
+
+/// The outline drawn from a first point `a` to a second point `b`: a circle from its centre to
+/// its edge, a rectangle between opposite corners, or a square from one corner.
+pub fn outline(shape: ShapeKind, a: Point, b: Point) -> Outline {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    match shape {
+        ShapeKind::Circle => Outline::Circle {
+            center: a,
+            radius: dx.hypot(dy),
+        },
+        ShapeKind::Rectangle => Outline::Rect {
+            rect: [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ],
+        },
+        ShapeKind::Square => {
+            let side = dx.abs().max(dy.abs());
+            let c = [
+                a[0] + if dx < 0.0 { -side } else { side },
+                a[1] + if dy < 0.0 { -side } else { side },
+            ];
+            outline(ShapeKind::Rectangle, a, c)
+        }
+    }
+}
+
+/// An area or volume for display: `120.00 sq ft`, `45.00 cu ft`.
+pub fn fmt_quantity(v: f64, unit: Unit, volume: bool) -> String {
+    format!(
+        "{v:.2} {} {}",
+        if volume { "cu" } else { "sq" },
+        unit.name()
+    )
 }
 
 /// Which sheets a scale applies to.
@@ -101,6 +224,10 @@ pub enum Dialog {
         text: String,
         scope: Scope,
     },
+    /// Repeated symbols were found; waiting for the user to choose which to count.
+    Found { list: Vec<FoundSymbol> },
+    /// A volume's shape is drawn; waiting for its height or depth.
+    Depth { outline: Outline, text: String },
     /// The window was asked to close with unsaved changes.
     ConfirmClose,
 }
@@ -119,6 +246,34 @@ pub struct Rename {
     /// The field has yet to take the keyboard.
     focus: bool,
 }
+
+/// A repeated symbol the finder suggests counting.
+pub struct FoundSymbol {
+    /// The sheet and box of the copy it was taken from.
+    pub sheet: u64,
+    pub rect: Rect,
+    pub template: Template,
+    /// Where it was found: sheet and hits.
+    pub hits: Vec<(u64, Vec<Hit>)>,
+    /// Ticked to be added as a count item.
+    pub add: bool,
+}
+
+impl FoundSymbol {
+    pub fn count(&self) -> usize {
+        self.hits.iter().map(|h| h.1.len()).sum()
+    }
+
+    pub fn sheets(&self) -> usize {
+        self.hits.iter().filter(|h| !h.1.is_empty()).count()
+    }
+}
+
+/// How symbols are matched unless the user changes it on the item.
+const TOLERANCE: f64 = 0.6;
+const MIN_SCORE: f64 = 0.9;
+/// The most symbols the finder suggests at once.
+const FIND_LIMIT: usize = 60;
 
 /// A page ready for takeoff.
 #[derive(Clone)]
@@ -142,6 +297,10 @@ enum Msg {
         sheet: u64,
         generation: u64,
         result: Result<Vec<Hit>, String>,
+    },
+    Found {
+        generation: u64,
+        result: Result<Vec<FoundSymbol>, String>,
     },
 }
 
@@ -169,6 +328,10 @@ pub struct App {
     /// The item that clicks apply to.
     pub active: Option<u64>,
     pub tool: Tool,
+    /// What the Measure tool draws.
+    pub mode: Mode,
+    /// The height or depth typed last, offered again for the next volume.
+    depth_text: String,
     pub view: View,
     /// Trace tool: take every line of the clicked line's style on the sheet, not just the
     /// connected run.
@@ -182,6 +345,9 @@ pub struct App {
     /// The selected run: `(item, run)`.
     pub selected: Option<(u64, u64)>,
     pub status: String,
+    /// The counted mark being dragged with Add / remove: its id, and where it was grabbed
+    /// relative to its centre.
+    pub moving: Option<(u64, Point)>,
     /// The name being edited in the sheet or takeoff list, if any.
     pub rename: Option<Rename>,
     /// Show sheets light-on-dark.
@@ -195,6 +361,8 @@ pub struct App {
     /// Count searches in flight: item → (generation, sheets still to come).
     counting: HashMap<u64, (u64, usize)>,
     generation: u64,
+    /// The symbol search in flight, by generation.
+    finding: Option<u64>,
     ctx: Option<egui::Context>,
 }
 
@@ -243,6 +411,8 @@ impl App {
             current: None,
             active: None,
             tool: Tool::Select,
+            mode: Mode::Line,
+            depth_text: String::new(),
             view: View::default(),
             trace_whole_style: false,
             measure: Vec::new(),
@@ -250,6 +420,7 @@ impl App {
             dialog: None,
             selected: None,
             status: String::new(),
+            moving: None,
             rename: None,
             dark: false,
             scale_text: String::new(),
@@ -259,6 +430,7 @@ impl App {
             rx,
             counting: HashMap::new(),
             generation: 0,
+            finding: None,
             ctx: None,
         }
     }
@@ -312,6 +484,7 @@ impl App {
         self.rename = None;
         // Searches in flight would write into the restored state.
         self.counting.clear();
+        self.finding = None;
         if self.current.is_some_and(|id| self.job.sheet(id).is_none()) {
             self.current = None;
         }
@@ -467,6 +640,24 @@ impl App {
                         }
                     }
                 }
+                Msg::Found { generation, result } => {
+                    if self.finding != Some(generation) {
+                        continue;
+                    }
+                    self.finding = None;
+                    match result {
+                        Ok(list) if list.is_empty() => self
+                            .say("No repeated symbols found. Pick one yourself with Pick symbol."),
+                        Ok(list) => {
+                            self.say(format!(
+                                "{} repeated symbols found. Choose which to count.",
+                                list.len()
+                            ));
+                            self.dialog = Some(Dialog::Found { list });
+                        }
+                        Err(e) => self.say(format!("Couldn't search the sheets: {e}")),
+                    }
+                }
                 Msg::Hits {
                     item,
                     sheet,
@@ -509,7 +700,7 @@ impl App {
 
     /// Whether background work is still running (pages loading or symbols being counted).
     pub fn busy(&self) -> bool {
-        !self.loading.is_empty() || !self.counting.is_empty()
+        !self.loading.is_empty() || !self.counting.is_empty() || self.finding.is_some()
     }
 
     pub fn counting(&self, item: u64) -> bool {
@@ -529,28 +720,61 @@ impl App {
         }
     }
 
-    pub fn new_count(&mut self) -> Option<u64> {
-        let name = self.numbered("Count");
-        let id = self.edit(|job| Ok(job.add_count(&name)));
+    /// Add an empty item of a kind and make it the active one.
+    pub fn new_item(&mut self, kind: Kind) -> Option<u64> {
+        let name = self.numbered(match kind {
+            Kind::Count => "Count",
+            Kind::Length => "Length",
+            Kind::Area => "Area",
+            Kind::Volume => "Volume",
+        });
+        let id = self.edit(|job| {
+            Ok(match kind {
+                Kind::Count => job.add_count(&name),
+                Kind::Length => job.add_length(&name),
+                Kind::Area => job.add_area(&name),
+                Kind::Volume => job.add_volume(&name),
+            })
+        });
         self.active = id.or(self.active);
         id
+    }
+
+    pub fn new_count(&mut self) -> Option<u64> {
+        self.new_item(Kind::Count)
     }
 
     pub fn new_length(&mut self) -> Option<u64> {
-        let name = self.numbered("Length");
-        let id = self.edit(|job| Ok(job.add_length(&name)));
-        self.active = id.or(self.active);
-        id
+        self.new_item(Kind::Length)
     }
 
     /// The active item if it is of the wanted kind; otherwise a new one.
-    fn active_of(&mut self, count: bool) -> Option<u64> {
-        let fits = |app: &App, id: u64| app.job.item(id).is_some_and(|i| i.is_count() == count);
+    fn active_of(&mut self, kind: Kind) -> Option<u64> {
         match self.active {
-            Some(id) if fits(self, id) => Some(id),
-            _ if count => self.new_count(),
-            _ => self.new_length(),
+            Some(id) if self.job.item(id).is_some_and(|i| i.what() == kind) => {
+                // Working on a hidden item shows it again: its marks must be seen to be edited.
+                self.set_hidden(id, false);
+                Some(id)
+            }
+            _ => self.new_item(kind),
         }
+    }
+
+    /// The Measure mode that adds to an item of `kind`, keeping the shape in use.
+    pub fn mode_for(&self, kind: Kind) -> Option<Mode> {
+        let shape = self.mode.shape().unwrap_or(ShapeKind::Rectangle);
+        match kind {
+            Kind::Count => None,
+            Kind::Length => Some(Mode::Line),
+            Kind::Area => Some(Mode::Area(shape)),
+            Kind::Volume => Some(Mode::Volume(shape)),
+        }
+    }
+
+    /// Choose what Measure draws, and switch to it.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.set_tool(Tool::Measure);
     }
 
     // ---- names ----
@@ -582,9 +806,9 @@ impl App {
         });
     }
 
-    /// Name one measurement ("Feeder to MCC-1"); an empty name clears it.
+    /// Name one measurement, a run or a shape ("Feeder to MCC-1"); an empty name clears it.
     pub fn name_run(&mut self, item: u64, run: u64, name: &str) {
-        self.edit(|job| job.name_run(item, run, name));
+        self.edit(|job| job.name_measurement(item, run, name));
     }
 
     /// Show sheets light-on-dark, or as drawn.
@@ -610,27 +834,33 @@ impl App {
     /// Choosing a tool also picks an item it can work on, if the active one can't.
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
+        self.moving = None;
         self.measure.clear();
         self.calibrate.clear();
-        let want_count = match tool {
-            Tool::Symbol | Tool::Count => Some(true),
-            Tool::Measure | Tool::Trace => Some(false),
+        let want = match tool {
+            Tool::Symbol | Tool::Count => Some(Kind::Count),
+            Tool::Measure => Some(self.mode.kind()),
+            Tool::Trace => Some(Kind::Length),
             _ => None,
         };
-        if let Some(count) = want_count
+        if let Some(kind) = want
             && !self
                 .active
                 .and_then(|id| self.job.item(id))
-                .is_some_and(|i| i.is_count() == count)
+                .is_some_and(|i| i.what() == kind)
         {
             self.active = self
                 .job
                 .items
                 .iter()
-                .find(|i| i.is_count() == count)
+                .find(|i| i.what() == kind)
                 .map(|i| i.id);
         }
-        self.say(tool.hint());
+        self.say(if tool == Tool::Measure {
+            self.mode.hint()
+        } else {
+            tool.hint()
+        });
     }
 
     // ---- counting ----
@@ -663,8 +893,8 @@ impl App {
             sheet,
             rect,
             template,
-            tolerance: 0.6,
-            min_score: 0.9,
+            tolerance: TOLERANCE,
+            min_score: MIN_SCORE,
             rotation: Rotation::Any,
             mirror: false,
             strokes_only: false,
@@ -761,18 +991,170 @@ impl App {
         self.say("Counting…");
     }
 
+    /// Whether the search for repeated symbols is running.
+    pub fn finding(&self) -> bool {
+        self.finding.is_some()
+    }
+
+    /// Look through every sheet for symbols that repeat, in the background. The user is then
+    /// offered the list to choose from.
+    pub fn find_symbols(&mut self) {
+        if self.job.sheets.is_empty() {
+            self.say("Add drawings first.");
+            return;
+        }
+        if self.finding.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.finding = Some(generation);
+        type Task = (u64, PathBuf, usize, Option<Arc<Page>>);
+        let tasks: Vec<Task> = self
+            .job
+            .sheets
+            .iter()
+            .map(|s| {
+                let cached = self.pages.get(&s.id).map(|l| l.page.clone());
+                (s.id, s.file.clone(), s.page, cached)
+            })
+            .collect();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = (|| -> takeoff::Result<Vec<FoundSymbol>> {
+                let mut open: HashMap<PathBuf, Document> = HashMap::new();
+                let mut pages: Vec<(u64, Arc<Page>)> = Vec::new();
+                for (sheet, file, index, cached) in tasks {
+                    let page = match cached {
+                        Some(p) => p,
+                        None => {
+                            if !open.contains_key(&file) {
+                                open.insert(file.clone(), takeoff::open(&file)?);
+                            }
+                            let doc = open
+                                .get(&file)
+                                .ok_or(takeoff::TakeoffError::NoSuchPage(index))?;
+                            Arc::new(takeoff::extract_page(doc, index)?)
+                        }
+                    };
+                    pages.push((sheet, page));
+                }
+                let refs: Vec<&Page> = pages.iter().map(|p| p.1.as_ref()).collect();
+                let options = MatchOptions {
+                    tolerance: TOLERANCE,
+                    min_score: MIN_SCORE,
+                    rotation: Rotation::Any,
+                    mirror: false,
+                    max_clutter: None,
+                };
+                Ok(discover(&refs, &options, FIND_LIMIT)
+                    .into_iter()
+                    .map(|d| FoundSymbol {
+                        sheet: pages[d.page].0,
+                        rect: d.rect,
+                        template: d.template,
+                        hits: pages.iter().map(|p| p.0).zip(d.hits).collect(),
+                        add: true,
+                    })
+                    .collect())
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Found { generation, result });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.say("Looking for repeated symbols…");
+    }
+
+    /// Add the ticked symbols of a finder result as count items, with their counts. One undo
+    /// step. Returns how many were added.
+    pub fn add_found(&mut self, list: Vec<FoundSymbol>) -> usize {
+        let picked: Vec<FoundSymbol> = list.into_iter().filter(|f| f.add).collect();
+        if picked.is_empty() {
+            return 0;
+        }
+        let mut first = None;
+        let added = self.edit(|job| {
+            let mut n = 1;
+            for f in &picked {
+                let name = loop {
+                    let name = format!("Symbol {n}");
+                    n += 1;
+                    if job.items.iter().all(|i| i.name != name) {
+                        break name;
+                    }
+                };
+                let item = job.add_count(&name);
+                first.get_or_insert(item);
+                let mut template = f.template.clone();
+                template.name = name;
+                job.set_symbol(
+                    item,
+                    Symbol {
+                        sheet: f.sheet,
+                        rect: f.rect,
+                        template,
+                        tolerance: TOLERANCE,
+                        min_score: MIN_SCORE,
+                        rotation: Rotation::Any,
+                        mirror: false,
+                        strokes_only: false,
+                    },
+                )?;
+                for (sheet, hits) in &f.hits {
+                    if job.sheet(*sheet).is_some() {
+                        job.merge_hits(item, *sheet, hits)?;
+                    }
+                }
+            }
+            Ok(picked.len())
+        });
+        let added = added.unwrap_or(0);
+        if added > 0 {
+            self.active = first.or(self.active);
+            self.say(format!(
+                "Added {added} count item(s). Rename them, and hide or delete the ones you don't need."
+            ));
+        }
+        added
+    }
+
+    /// Show or hide an item on the sheets. It stays in the quantities either way.
+    pub fn set_hidden(&mut self, item: u64, hidden: bool) {
+        if let Some(i) = self.job.item_mut(item)
+            && i.hidden != hidden
+        {
+            i.hidden = hidden;
+            self.dirty = true;
+            if hidden && self.selected.is_some_and(|s| s.0 == item) {
+                self.selected = None;
+            }
+        }
+    }
+
     /// A click with the Add / remove tool.
     pub fn click_count(&mut self, at: Point) {
-        let (Some(sheet), Some(item)) = (self.current, self.active_of(true)) else {
+        let (Some(sheet), Some(item)) = (self.current, self.active_of(Kind::Count)) else {
             return;
         };
         if let Some(edit) = self.edit(|job| job.toggle_mark(item, sheet, at)) {
             self.say(match edit {
-                MarkEdit::Added => "Added to the count",
-                MarkEdit::Removed => "Removed",
-                MarkEdit::Excluded => "No longer counted (click it again to restore)",
+                MarkEdit::Added => "Added to the count. Drag it to move it.",
+                MarkEdit::Removed => "Removed from the count",
+                MarkEdit::Excluded => "Removed from the count (click there again to put it back)",
                 MarkEdit::Restored => "Counted again",
             });
+        }
+    }
+
+    /// Drop a dragged mark of the active count item at `to`.
+    pub fn move_mark(&mut self, mark: u64, to: Point) {
+        let Some(item) = self.active else {
+            return;
+        };
+        if self.edit(|job| job.move_mark(item, mark, to)).is_some() {
+            self.say("Moved");
         }
     }
 
@@ -780,12 +1162,15 @@ impl App {
 
     /// Finish the measurement being drawn and add it to the active length item.
     pub fn finish_measure(&mut self) {
+        if self.mode != Mode::Line {
+            return;
+        }
         let mut points = std::mem::take(&mut self.measure);
         points.dedup_by(|a, b| takeoff_dist(*a, *b) < 0.05);
         if points.len() < 2 {
             return;
         }
-        let (Some(sheet), Some(item)) = (self.current, self.active_of(false)) else {
+        let (Some(sheet), Some(item)) = (self.current, self.active_of(Kind::Length)) else {
             return;
         };
         if self
@@ -820,7 +1205,16 @@ impl App {
         };
         let index = RunIndex::new(&loaded.page);
         let Some(seed) = index.pick(at, radius) else {
-            self.say("No stroked line there. Lines drawn as filled outlines can't be traced; use Measure.");
+            let any = loaded
+                .page
+                .segments
+                .iter()
+                .any(|s| loaded.page.style(s).is_some_and(|st| st.stroked()));
+            self.say(if any {
+                "No line to trace there. Click right on a line; lines drawn as filled shapes can't be traced, so use Measure for those."
+            } else {
+                "Trace can't be used on this sheet: its lines are drawn as filled shapes, not as lines. Use Measure and click along the run."
+            });
             return;
         };
         let ids = if self.trace_whole_style {
@@ -832,7 +1226,7 @@ impl App {
             .into_iter()
             .map(|l| l.to_vec())
             .collect();
-        let Some(item) = self.active_of(false) else {
+        let Some(item) = self.active_of(Kind::Length) else {
             return;
         };
         if self
@@ -843,10 +1237,67 @@ impl App {
         }
     }
 
+    /// The shape from `a` to `b` is drawn: add it as an area, or ask for a volume's height or
+    /// depth first.
+    pub fn finish_shape(&mut self, a: Point, b: Point) {
+        let Some(shape) = self.mode.shape() else {
+            return;
+        };
+        let outline = outline(shape, a, b);
+        if outline.area() < 1.0 {
+            self.say("That shape is too small. Click two points further apart.");
+            return;
+        }
+        if matches!(self.mode, Mode::Volume(_)) {
+            self.status.clear();
+            self.dialog = Some(Dialog::Depth {
+                outline,
+                text: self.depth_text.clone(),
+            });
+        } else {
+            self.add_shape(outline, None);
+        }
+    }
+
+    /// Add a drawn shape to the active area item, or with a height or depth to the active
+    /// volume item.
+    pub fn add_shape(&mut self, outline: Outline, depth: Option<&str>) -> bool {
+        if let Some(text) = depth
+            && let Err(e) = self.job.parse_depth(text)
+        {
+            self.say(e.to_string());
+            return false;
+        }
+        let kind = if depth.is_some() {
+            Kind::Volume
+        } else {
+            Kind::Area
+        };
+        let (Some(sheet), Some(item)) = (self.current, self.active_of(kind)) else {
+            return false;
+        };
+        let Some(id) = self.edit(|job| job.add_shape(item, sheet, outline, depth)) else {
+            return false;
+        };
+        if let Some(text) = depth {
+            self.depth_text = text.trim().to_string();
+        }
+        let found = self.job.item(item).and_then(|i| {
+            let shape = i.shapes()?.iter().find(|s| s.id == id)?;
+            Some(format!("{}: {}", i.name, self.fmt_shape(shape)))
+        });
+        if let Some(text) = found {
+            self.say(text);
+        }
+        true
+    }
+
     pub fn delete_selected(&mut self) {
         if let Some((item, run)) = self.selected.take() {
             self.edit(|job| {
-                job.remove_run(item, run);
+                if !job.remove_run(item, run) {
+                    job.remove_shape(item, run);
+                }
                 Ok(())
             });
             self.say("Measurement removed");
@@ -933,6 +1384,7 @@ impl App {
                 self.page_order.clear();
                 self.page_errors.clear();
                 self.counting.clear();
+                self.finding = None;
                 self.current = None;
                 self.rename = None;
                 self.active = self.job.items.first().map(|i| i.id);

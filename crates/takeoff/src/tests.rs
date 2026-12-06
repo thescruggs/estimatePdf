@@ -358,7 +358,7 @@ fn hostile_content_does_not_panic() {
 mod job {
     use crate::{
         extract::extract_page,
-        job::{ItemKind, Job, MarkEdit, ScaleSource, Symbol},
+        job::{ItemKind, Job, MarkEdit, Outline, ScaleSource, Symbol},
         runs::{RunIndex, TraceOptions, lines},
         scale::Unit,
         snap::{SnapKind, Snapper},
@@ -555,6 +555,183 @@ mod job {
         assert_eq!(job.run_at(sheet, [230.0, 100.0], 2.0), None);
         assert!(job.remove_run(pipe, run));
         assert!(job.summary().lengths.is_empty());
+    }
+
+    #[test]
+    fn hand_marks_take_the_symbols_size_and_marks_can_be_moved() {
+        let page = three();
+        let mut job = Job::new();
+        let (item, sheet) = counted(&mut job, &page);
+        let found = job.item(item).unwrap().count().unwrap().marks[0].clone();
+        let size = |r: crate::Rect| (r[2] - r[0], r[3] - r[1]);
+
+        // A mark added by hand is a box of the symbol's size around the click.
+        assert_eq!(
+            job.toggle_mark(item, sheet, [330.0, 150.0]).unwrap(),
+            MarkEdit::Added
+        );
+        let hand = job
+            .item(item)
+            .unwrap()
+            .count()
+            .unwrap()
+            .marks
+            .last()
+            .unwrap()
+            .clone();
+        let symbol = job
+            .item(item)
+            .unwrap()
+            .count()
+            .unwrap()
+            .symbol
+            .clone()
+            .unwrap();
+        let (w, h) = size(hand.rect.unwrap());
+        assert!(close(w, symbol.template.width) && close(h, symbol.template.height));
+        assert_eq!(job.mark_box(item, &hand), hand.rect.unwrap());
+
+        // Moving it takes its box along and keeps the count.
+        assert_eq!(
+            job.move_mark(item, hand.id, [340.0, 160.0]).unwrap(),
+            hand.id
+        );
+        let moved = job
+            .item(item)
+            .unwrap()
+            .count()
+            .unwrap()
+            .marks
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(moved.at, [340.0, 160.0]);
+        assert!(close(moved.rect.unwrap()[0], hand.rect.unwrap()[0] + 10.0));
+        assert_eq!(job.summary().count_total(item), 4);
+
+        // Moving a found hit far away: still one mark for it, and counting again changes nothing.
+        let to = [found.at[0] + 60.0, found.at[1] - 40.0];
+        let new = job.move_mark(item, found.id, to).unwrap();
+        assert_ne!(new, found.id);
+        assert_eq!(job.summary().count_total(item), 4);
+        let hits = find(&PageIndex::new(&page), &symbol.template, &symbol.options());
+        job.merge_hits(item, sheet, &hits).unwrap();
+        assert_eq!(job.summary().count_total(item), 4);
+        let at_new = job.mark_at(item, sheet, to, 2.0).unwrap();
+        assert!(!at_new.auto && at_new.counted());
+        assert_eq!(size(at_new.rect.unwrap()), size(found.rect.unwrap()));
+        // A removed mark can't be moved.
+        assert!(job.move_mark(item, found.id, [1.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn repeated_symbols_are_found_without_being_pointed_at() {
+        use crate::discover::{clusters, discover};
+        // Three copies of the symbol (one turned), joined by a long conductor, a second kind of
+        // symbol twice (a triangle), and a one-off shape.
+        let triangle = "0 0 m 12 0 l 6 10 l h S";
+        let at = |s: &str, x: f64, y: f64| format!("q 1 0 0 1 {x} {y} cm {s} Q\n");
+        let content = [
+            placed(SYMBOL, 50.0, 200.0, 0.0),
+            placed(SYMBOL, 150.0, 200.0, 90.0),
+            placed(SYMBOL, 250.0, 100.0, 0.0),
+            "20 60 m 380 60 l S\n".to_string(),
+            at(triangle, 100.0, 120.0),
+            at(triangle, 300.0, 220.0),
+            "330 30 m 350 30 l 350 44 l 338 50 l 330 30 l S\n".to_string(),
+        ]
+        .concat();
+        let page = extract_page(&pdf(400.0, 300.0, "", "", &content, &[]), 0).unwrap();
+        let pieces = clusters(&page);
+        assert_eq!(pieces.len(), 6, "{pieces:?}");
+
+        let options = crate::symbol::MatchOptions {
+            tolerance: 0.6,
+            min_score: 0.9,
+            rotation: Rotation::Any,
+            mirror: false,
+            max_clutter: None,
+        };
+        let blank = extract_page(&pdf(100.0, 100.0, "", "", "", &[]), 0).unwrap();
+        let found = discover(&[&blank, &page], &options, 40);
+        let counts: Vec<usize> = found.iter().map(|d| d.count()).collect();
+        // Three of the symbol, two triangles, and the one-off left out.
+        assert_eq!(counts, vec![3, 2], "{found:?}");
+        assert_eq!((found[0].page, found[0].hits[1].len()), (1, 3));
+        assert!(found[0].hits[0].is_empty());
+        // An empty page and no pages at all are fine.
+        assert!(discover(&[&blank], &options, 40).is_empty());
+        assert!(discover(&[], &options, 40).is_empty());
+    }
+
+    #[test]
+    fn areas_and_volumes() {
+        let mut job = Job::new();
+        let sheet = job.add_sheet(Path::new("s.pdf"), 0, "S-1");
+        let other = job.add_sheet(Path::new("s.pdf"), 1, "S-2");
+        let slab = job.add_area("Slab");
+        let pour = job.add_volume("Footing concrete");
+        // One inch on the sheet is ten feet.
+        job.set_scale(&[sheet], "1in=10ft").unwrap();
+
+        // A 2 in by 1 in rectangle is 20 ft by 10 ft.
+        let rect = Outline::Rect {
+            rect: [72.0, 72.0, 216.0, 144.0],
+        };
+        let a = job.add_shape(slab, sheet, rect, None).unwrap();
+        // A circle of 1 in radius is 10 ft radius.
+        let circle = Outline::Circle {
+            center: [300.0, 300.0],
+            radius: 72.0,
+        };
+        job.add_shape(slab, sheet, circle, None).unwrap();
+        let s = job.summary();
+        let want = 200.0 + std::f64::consts::PI * 100.0;
+        assert!(close(s.areas[0].quantity.unwrap(), want), "{:?}", s.areas);
+        assert_eq!(s.areas[0].shapes, 2);
+
+        // A volume needs a readable, positive height or depth.
+        assert!(job.add_shape(pour, sheet, rect, None).is_err());
+        assert!(job.add_shape(pour, sheet, rect, Some("deep")).is_err());
+        assert!(job.add_shape(pour, sheet, rect, Some("0")).is_err());
+        let v = job.add_shape(pour, sheet, rect, Some("18in")).unwrap();
+        // 200 sq ft, 1.5 ft deep.
+        assert!(close(job.summary().area_total(pour).0, 300.0));
+        // A bare number is in the job's unit.
+        job.add_shape(pour, other, rect, Some("2")).unwrap();
+        let (total, missing) = job.summary().area_total(pour);
+        assert!(close(total, 300.0) && missing == 1);
+        job.set_scale(&[other], "1in=10ft").unwrap();
+        assert!(close(job.summary().area_total(pour).0, 700.0));
+
+        // Shapes with no area, and shapes on the wrong kind of item, are refused.
+        let flat = Outline::Rect {
+            rect: [10.0, 10.0, 10.0, 50.0],
+        };
+        assert!(job.add_shape(slab, sheet, flat, None).is_err());
+        let emt = job.add_length("EMT");
+        assert!(job.add_shape(emt, sheet, rect, None).is_err());
+
+        // Picking takes the smallest shape under the point; names and the CSV.
+        assert_eq!(job.shape_at(sheet, [100.0, 100.0], 1.0), Some((slab, a)));
+        assert_eq!(job.shape_at(sheet, [500.0, 500.0], 1.0), None);
+        job.name_measurement(pour, v, "F1").unwrap();
+        let csv = job.csv();
+        assert!(csv.contains("Slab,area,S-1,514.16,sq ft"), "{csv}");
+        assert!(
+            csv.contains("Footing concrete,volume,TOTAL,700.00,cu ft"),
+            "{csv}"
+        );
+        assert!(
+            csv.contains("F1,Footing concrete,S-1,300.00,cu ft,18in high or deep"),
+            "{csv}"
+        );
+
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back, job);
+        assert!(job.remove_shape(slab, a));
+        job.remove_sheet(sheet);
+        assert!(job.item(slab).unwrap().shapes().unwrap().is_empty());
     }
 
     #[test]

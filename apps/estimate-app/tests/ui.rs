@@ -3,8 +3,9 @@
 
 use std::path::PathBuf;
 
-use egui_kittest::Harness;
-use estimate_app::{App, Dialog, Named, Scope, Tool};
+use egui_kittest::{Harness, kittest::Queryable};
+use estimate_app::{App, Dialog, Mode, Named, Scope, ShapeKind, Tool};
+use takeoff::job::Kind;
 
 /// One 400×300 page: three copies of a symbol (a box with a diagonal and a tail), an L-shaped
 /// run, and a 72-point dimension line.
@@ -175,6 +176,34 @@ fn count_correct_calibrate_and_measure() {
     assert_eq!(h.state().job.summary().count_total(item), 3);
     h.state_mut().undo();
     assert_eq!(h.state().job.summary().count_total(item), 4);
+    // Hand-added marks are boxes of the symbol's size, like found ones. Dragging one moves it.
+    let marks = |a: &App| a.job.item(item).unwrap().count().unwrap().marks.clone();
+    let added = marks(h.state())
+        .into_iter()
+        .find(|m| !m.auto && (m.at[0] - 330.0).abs() < 0.5)
+        .expect("the added mark");
+    assert!(added.rect.is_some());
+    let (from, to) = (screen(&h, [331.0, 201.0]), screen(&h, [301.0, 181.0]));
+    h.hover_at(from);
+    h.run_steps(1);
+    h.drag_at(from);
+    h.run_steps(1);
+    h.hover_at(to);
+    h.run_steps(2);
+    assert!(h.state().moving.is_some());
+    h.drop_at(to);
+    h.run_steps(2);
+    let moved = marks(h.state())
+        .into_iter()
+        .find(|m| m.id == added.id)
+        .unwrap();
+    assert!(
+        (moved.at[0] - added.at[0] + 30.0).abs() < 0.5
+            && (moved.at[1] - added.at[1] + 20.0).abs() < 0.5,
+        "{:?}",
+        moved.at
+    );
+    assert_eq!(h.state().job.summary().count_total(item), 4);
     shot(&mut h, "3-corrected");
 
     // Calibrate on the 72-point dimension line: clicks snap to its ends.
@@ -206,6 +235,16 @@ fn count_correct_calibrate_and_measure() {
         "{:?}",
         s.lengths[0]
     );
+
+    // Clicking the last point again finishes a run too.
+    click(&mut h, [41.0, 241.0]);
+    click(&mut h, [239.0, 239.0]);
+    assert_eq!(h.state().measure.len(), 2);
+    click(&mut h, [239.0, 239.0]);
+    assert!(h.state().measure.is_empty());
+    assert_eq!(h.state().job.summary().lengths[0].runs, 2);
+    h.state_mut().undo();
+    assert_eq!(h.state().job.summary().lengths[0].runs, 1);
 
     // Trace the same run from the linework: same length, added as a second run.
     h.state_mut().set_tool(Tool::Trace);
@@ -248,6 +287,101 @@ fn count_correct_calibrate_and_measure() {
     settle(&mut h, "the light sheet", |a| a.view.rendered());
     assert!(paper(&mut h)[0] > 240);
 
+    // The Measure entry is a menu: Line, Area and Volume, each shape under the last two.
+    h.get_by_label("Measure: line ⏷").click();
+    h.run_steps(3);
+    h.get_by_label("Area ⏵").click();
+    h.run_steps(3);
+    shot(&mut h, "8-menu");
+    h.get_by_label("Rectangle").click();
+    h.run_steps(3);
+    assert_eq!(h.state().mode, Mode::Area(ShapeKind::Rectangle));
+    assert_eq!(h.state().tool, Tool::Measure);
+
+    // An area: two corners. 80 by 40 points at 4 points to the foot is 20 ft by 10 ft.
+    click(&mut h, [280.0, 100.0]);
+    assert_eq!(h.state().measure.len(), 1);
+    click(&mut h, [360.0, 140.0]);
+    let area = h.state().active.unwrap();
+    assert_eq!(h.state().job.item(area).unwrap().what(), Kind::Area);
+    let total = h.state().job.summary().area_total(area).0;
+    assert!((total - 200.0).abs() < 0.2, "{total} {}", h.state().status);
+
+    // A volume: a circle from its centre to its edge, then the depth is asked for.
+    h.state_mut().set_mode(Mode::Volume(ShapeKind::Circle));
+    click(&mut h, [100.0, 150.0]);
+    click(&mut h, [100.0, 170.0]);
+    let outline = match &h.state().dialog {
+        Some(Dialog::Depth { outline, .. }) => *outline,
+        _ => panic!("the height or depth should be asked for"),
+    };
+    h.run_steps(2);
+    shot(&mut h, "9-depth");
+    // Something that isn't a length is refused and the prompt stays.
+    assert!(!h.state_mut().add_shape(outline, Some("deep")));
+    h.event(egui::Event::Text("2ft".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "{}", h.state().status);
+    let volume = h.state().active.unwrap();
+    assert_eq!(h.state().job.item(volume).unwrap().what(), Kind::Volume);
+    // Radius 5 ft, 2 ft deep.
+    let total = h.state().job.summary().area_total(volume).0;
+    let want = std::f64::consts::PI * 25.0 * 2.0;
+    assert!((total - want).abs() < 0.5, "{total} {}", h.state().status);
+    shot(&mut h, "9-shapes");
+
+    // A shape is selected by clicking inside it, and Delete removes it.
+    h.state_mut().set_tool(Tool::Select);
+    click(&mut h, [320.0, 120.0]);
+    assert_eq!(h.state().selected.map(|s| s.0), Some(area));
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert!(h.state().job.summary().area_total(area).0 == 0.0);
+    h.state_mut().undo();
+    h.state_mut().active = Some(length);
+    h.state_mut().mode = Mode::Line;
+
+    // Hiding an item takes it off the sheet (and out of reach of Select) but not out of the
+    // quantities; working on it again shows it.
+    h.state_mut().set_hidden(area, true);
+    h.run_steps(2);
+    shot(&mut h, "10-hidden");
+    assert!((h.state().job.summary().area_total(area).0 - 200.0).abs() < 0.2);
+    click(&mut h, [320.0, 120.0]);
+    assert_eq!(h.state().selected, None);
+    h.state_mut().active = Some(area);
+    h.state_mut().set_mode(Mode::Area(ShapeKind::Square));
+    click(&mut h, [20.0, 20.0]);
+    click(&mut h, [30.0, 28.0]);
+    assert!(!h.state().job.item(area).unwrap().hidden);
+    h.state_mut().undo();
+
+    // Find symbols: the three copies of the drawing's symbol are offered, and added with their
+    // count as one undo step.
+    let before = h.state().job.items.len();
+    h.state_mut().find_symbols();
+    settle(&mut h, "the symbol search", |a| !a.finding());
+    let found = match &h.state().dialog {
+        Some(Dialog::Found { list }) => list.iter().map(|f| f.count()).collect::<Vec<_>>(),
+        _ => panic!("the found symbols should be offered: {}", h.state().status),
+    };
+    assert_eq!(found, vec![3]);
+    h.run_steps(2);
+    shot(&mut h, "11-found");
+    h.get_by_label("Add 1 as counts").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().job.items.len(), before + 1);
+    let new = h.state().job.items.last().unwrap().id;
+    assert_eq!(h.state().job.summary().count_total(new), 3);
+    h.state_mut().undo();
+    assert_eq!(h.state().job.items.len(), before);
+    h.state_mut().set_tool(Tool::Select);
+    h.state_mut().active = Some(length);
+    h.state_mut().mode = Mode::Line;
+
     // Select the run and delete it.
     h.state_mut().set_tool(Tool::Select);
     click(&mut h, [100.0, 240.0]);
@@ -267,7 +401,7 @@ fn count_correct_calibrate_and_measure() {
 }
 
 /// A look at a real drawing set: `TAKEOFF_SAMPLE=<pdf> TAKEOFF_REGION=page,x0,y0,x1,y1
-/// TAKEOFF_SHOTS=<dir> [TAKEOFF_DARK=1]`. Does nothing when they are not set (drawings are never in the repo).
+/// TAKEOFF_SHOTS=<dir> [TAKEOFF_DARK=1] [TAKEOFF_FIND=1]`. Does nothing when they are not set (drawings are never in the repo).
 #[test]
 fn a_real_drawing() {
     let (Some(sample), Some(region)) = (
@@ -328,4 +462,11 @@ fn a_real_drawing() {
         shot(&mut h, &format!("real-sheet-{other}"));
     }
     assert!(h.state().job.summary().count_total(item) > 0);
+    // `TAKEOFF_FIND=1` also looks at what the symbol finder offers.
+    if std::env::var_os("TAKEOFF_FIND").is_some() {
+        h.state_mut().find_symbols();
+        settle(&mut h, "the symbol search", |a| !a.finding());
+        println!("{}", h.state().status);
+        shot(&mut h, "real-found");
+    }
 }

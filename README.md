@@ -7,7 +7,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.2. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.3. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Install
@@ -19,7 +19,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.2-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.3-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\Takeoff`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -28,15 +28,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\Takeoff\takeoff-0.1.0-alpha.2-windows-x64
+cd C:\Takeoff\takeoff-0.1.0-alpha.3-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.2-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.2-linux-x64
+tar -xzf takeoff-0.1.0-alpha.3-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.3-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -75,15 +75,29 @@ every PDF becomes a sheet in the list on the left; click a sheet to show it.
 If copies are missed, raise **Tolerance** and press **Count again**; if look-alikes are counted,
 lower it. Copies can be limited to upright or 90° turns, and mirror images can be included.
 
+**Find symbols for you.** **Find symbols…** looks through every sheet for shapes that repeat and
+lists them with a small picture and a count. Tick the ones that are symbols and choose **Add as
+counts**: each becomes a count item ("Symbol 1", "Symbol 2", …) with its count on every sheet,
+ready to rename. It is a suggestion list: lettering drawn as lines and other repeated linework
+can show up too, and a symbol that only appears once, or always with different lines attached, is
+not offered. Pick those yourself.
+
+**Show and hide.** The tick box at the start of each item shows or hides it on the sheets; **Hide
+all** / **Show all** does every item. A hidden item is still counted and exported. Working on a
+hidden item with a tool shows it again.
+
 ### 3. Correct the count by hand
 
 Choose **Add / remove** with the count item selected:
 
-- Click a **missed symbol** to add it. It is shown as a ring.
-- Click a **counted symbol** to stop counting it. It is struck out in grey; click again to restore.
-- Click a **ring** to remove it.
+- Click a **missed symbol** to add it. It is highlighted like the ones found for you: a box the
+  size of the symbol, in the item's colour.
+- Click a **highlight** to remove it from the count. The highlight disappears; click the same
+  spot again to put it back.
+- **Drag a highlight** to move it.
 
-Corrections are kept when you press **Count again**.
+Corrections are kept when you press **Count again**. The item's table shows how many were found,
+added and removed on each sheet.
 
 ### 4. Set the scale
 
@@ -96,17 +110,42 @@ Each sheet has its own scale. Either:
 Calibrating is the safer choice when a PDF may have been printed at a different size. A sheet
 without a scale shows lengths as inches on the sheet and is left out of totals, with a warning.
 
-### 5. Measure runs
+### 5. Measure runs, areas and volumes
+
+The **Measure** entry in the toolbar is a menu: **Line**, **Area** and **Volume**, with
+**Circle**, **Rectangle** and **Square** under the last two. Lines are covered first; areas and
+volumes follow below.
 
 Press **+ Length** for each size or type, type its name ("3/4 in EMT") and press Enter, then:
 
-- **Measure:** click along the run; double-click or press Enter to finish. Clicks snap to line
-  ends, crossings and lines. The run is highlighted in the item's colour with its length as you
+- **Measure:** you draw the run. Click along it; to finish, double-click, click the last point
+  again, press Enter or choose **Finish**. Clicks snap to line ends, crossings and lines. The run is highlighted in the item's colour with its length as you
   draw. Backspace undoes a point, Esc cancels, Shift keeps lines square, Alt turns snapping off.
-- **Trace run:** click a line to take the whole connected run it belongs to, or tick **Whole line
-  style on the sheet** to take every line drawn the same way.
+- **Trace run:** the program follows the run. Click a line to take the whole connected run it
+  belongs to, or tick **Whole line style on the sheet** to take every line drawn the same way.
+  It needs real lines in the PDF: where lines were turned into filled shapes (Word, Visio and
+  "Print to PDF" output often are) there is nothing to follow, and the status bar says so. Use
+  Measure there.
 - **Select:** click a measured run and press Delete to remove it. Pointing at a run or a counted
   symbol shows what it is.
+
+**Areas.** Press **+ Area** (or choose a shape under **Measure → Area**), then draw:
+
+- **Rectangle:** click one corner, then the opposite corner, or drag between them.
+- **Square:** click one corner, then click or drag to set its size.
+- **Circle:** click the centre, then the edge.
+
+The shape is shaded in the item's colour with its area; its size is shown as you draw. Clicks snap
+to the drawing as for lines.
+
+**Volumes.** Press **+ Volume** (or choose a shape under **Measure → Volume**) and draw the shape
+the same way. You are then asked for its **height or depth** (`8ft`, `6in`, `2.5m`; a bare number
+is in the reporting unit). The last value is offered again for the next one. Volume is the area
+times that height or depth, in cubic units of the reporting unit (cu ft, not cubic yards).
+
+With **Select**, click inside a shape to select it and press Delete to remove it. Rectangles and
+squares follow the sheet's edges; they can't be rotated, and a shape can't be resized after it is
+drawn (delete it and draw it again).
 
 Each measurement can also have a name of its own ("Feeder to MCC-1"): type it beside the
 measurement under **Measurements** in the right-hand panel. It is shown on the sheet with the
@@ -213,9 +252,14 @@ scale. A picked run follows touching ends and tees but not crossings.
   but have no stroke to measure: lengths need a centreline step that doesn't exist yet.
 - **Dashed lines exploded into separate dashes** measure as ink, not as the run. Needs collinear
   gap bridging.
+- **Areas are circles and upright rectangles only.** No rotated rectangles or free polygons yet,
+  and no cut-outs.
 - **One scale per sheet** in the viewer (one per command in the CLI). A detail drawn at another
   scale on the same sheet needs per-area scales.
-- **Manual marks are points.** They are counted, but not matched to linework.
+- **Find symbols is a heuristic.** It looks for small connected shapes (up to about 1.3 in on the
+  sheet, lines up to about 0.7 in) that repeat, and offers at most 60. It has only been tried on
+  one sample; expect it to need tuning on real drawing sets.
+- **Marks added by hand are not matched to linework.** They are counted where you put them.
 - **Whole PDFs are held in memory** while open, and each page is shown from one render of the
   visible area; very large sets and extreme zoom on E-size sheets are untested.
 - **Plan lengths only.** Drops, risers and stub-ups are not on the sheet.
