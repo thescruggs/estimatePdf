@@ -337,6 +337,10 @@ cargo build --release --target x86_64-pc-windows-gnu
 docker run --rm -v "$PWD":/w -w /w/estimatePdf rust:bookworm cargo build --release --locked
 ```
 
+An archive holds the two programs, a quick-start text, and a `licenses` folder: this
+repository's `licenses/` plus `LICENSE-MIT` and `LICENSE-APACHE`. When dependencies change,
+bring `licenses/THIRD-PARTY-CRATES.txt` and the notice up to date before packaging.
+
 ## Layout
 
 | Path | What |
@@ -408,7 +412,13 @@ scale. A picked run follows touching ends and tees but not crossings.
 3. Per-area scales, fittings counted from a run's corners, pricing and labour per item.
 4. Move the takeoff panel into the PdfCraft fork if its other tools (markup, compare) are wanted alongside.
 
-## Credits
+## License and credits
 
-Built on [PdfCraft](https://github.com/storytold/pdfcraft) (MIT or Apache-2.0); its licence and
-notice files ship in each release archive.
+Takeoff is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+It is built on [PdfCraft](https://github.com/storytold/pdfcraft) (MIT or Apache-2.0) and other
+open-source libraries, and its programs contain a few fonts and data files under their own open
+licences. [`licenses/NOTICE`](licenses/NOTICE) lists them; the licence texts are in
+[`licenses/`](licenses), and every Rust library built in is listed in
+[`licenses/THIRD-PARTY-CRATES.txt`](licenses/THIRD-PARTY-CRATES.txt). Each release archive
+carries the same folder. Takeoff does not use the ArtCraft name or logos, which are trademarks.

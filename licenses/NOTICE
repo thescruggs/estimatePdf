@@ -1,0 +1,36 @@
+Takeoff (estimatePdf)
+Copyright (c) 2026 the Takeoff (estimatePdf) contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+Takeoff is built on PdfCraft and on other open-source libraries, and its programs contain
+third-party material under the licences below. The files named are in this folder.
+
+PdfCraft (https://github.com/storytold/pdfcraft)
+  Copyright (c) 2026 ArtCraft Team and the PdfCraft contributors. MIT or Apache-2.0.
+  PdfCraft-LICENSE-MIT.txt, LICENSE-APACHE, and PdfCraft's own notice in PdfCraft-NOTICE.txt
+  (which also lists material PdfCraft's application bundles and Takeoff does not).
+  Takeoff uses PdfCraft's libraries only. It does not use the ArtCraft name, wordmark or logos,
+  which are trademarks of the ArtCraft Team and are not open source.
+
+Fonts and data built into the programs
+  Dancing Script typeface, Copyright 2016 The Dancing Script Project Authors.
+    SIL Open Font License 1.1 (Reserved Font Name "Dancing Script"). OFL-DancingScript.txt
+  Foxit standard-14 substitute fonts, Copyright 2014 PDFium Authors; original code
+    Copyright 2014 Foxit Software Inc. BSD-3-Clause. BSD-3-Clause-Foxit-fonts.txt
+  Adobe CMap resources, Copyright 1990-2023 Adobe. BSD-3-Clause.
+    BSD-3-Clause-Adobe-CMap-resources.txt. Neither the name of Adobe nor the names of its
+    contributors are used to endorse or promote this product.
+  CGATS001Compat-v2-micro colour profile (Clinton Ingram). CC0-1.0.
+    CC0-CGATS-colour-profile.txt
+  Fonts of the egui user interface library:
+    Ubuntu Light. Ubuntu Font Licence 1.0. UFL-Ubuntu-font.txt
+    Hack. MIT and Bitstream Vera licence. Hack-font-licence.txt
+    Noto Emoji. SIL Open Font License 1.1. OFL-NotoEmoji.txt
+    emoji-icon-font. MIT. MIT-emoji-icon-font.txt
+
+Rust libraries
+  Every library compiled into the programs is listed with its licence and source in
+  THIRD-PARTY-CRATES.txt. All are under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib,
+  Unicode, BSL-1.0 and similar); where a library offers a choice of licences, Takeoff takes the
+  MIT or Apache-2.0 one.
