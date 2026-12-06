@@ -1,16 +1,16 @@
-Takeoff (estimatePdf)
-Copyright (c) 2026 the Takeoff (estimatePdf) contributors.
+StubUp (estimatePdf)
+Copyright (c) 2026 the StubUp (estimatePdf) contributors.
 Licensed under the MIT License or the Apache License, Version 2.0, at your option
 (LICENSE-MIT, LICENSE-APACHE).
 
-Takeoff is built on PdfCraft and on other open-source libraries, and its programs contain
+StubUp is built on PdfCraft and on other open-source libraries, and its programs contain
 third-party material under the licences below. The files named are in this folder.
 
 PdfCraft (https://github.com/storytold/pdfcraft)
   Copyright (c) 2026 ArtCraft Team and the PdfCraft contributors. MIT or Apache-2.0.
   PdfCraft-LICENSE-MIT.txt, LICENSE-APACHE, and PdfCraft's own notice in PdfCraft-NOTICE.txt
-  (which also lists material PdfCraft's application bundles and Takeoff does not).
-  Takeoff uses PdfCraft's libraries only. It does not use the ArtCraft name, wordmark or logos,
+  (which also lists material PdfCraft's application bundles and StubUp does not).
+  StubUp uses PdfCraft's libraries only. It does not use the ArtCraft name, wordmark or logos,
   which are trademarks of the ArtCraft Team and are not open source.
 
 Fonts and data built into the programs
@@ -32,5 +32,5 @@ Fonts and data built into the programs
 Rust libraries
   Every library compiled into the programs is listed with its licence and source in
   THIRD-PARTY-CRATES.txt. All are under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib,
-  Unicode, BSL-1.0 and similar); where a library offers a choice of licences, Takeoff takes the
+  Unicode, BSL-1.0 and similar); where a library offers a choice of licences, StubUp takes the
   MIT or Apache-2.0 one.

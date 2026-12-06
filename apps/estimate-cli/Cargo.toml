@@ -1,6 +1,6 @@
 [package]
 name = "estimate-cli"
-description = "Command-line takeoff: inspect drawings, count symbols, total run lengths"
+description = "StubUp command line: inspect drawings, count symbols, total run lengths"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

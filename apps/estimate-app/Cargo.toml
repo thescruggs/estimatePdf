@@ -1,6 +1,6 @@
 [package]
 name = "estimate-app"
-description = "Takeoff viewer: count symbols and measure runs on PDF drawings"
+description = "StubUp, the takeoff viewer: count symbols and measure runs on PDF drawings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

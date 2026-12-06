@@ -1,4 +1,7 @@
-# estimatePdf (Takeoff)
+# StubUp
+
+*(Called Takeoff until now. The repository, the programs `estimate-app` and `estimate`, and the
+release files still carry the earlier names.)*
 
 Quantity takeoff from PDF drawings: pick a symbol and count it on every sheet, correct the count
 by hand, set each sheet's scale, and measure runs of conduit or pipe by size.
@@ -48,7 +51,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 ### Windows (64-bit, Windows 10 or later)
 
 1. Download `takeoff-0.1.0-alpha.4-windows-x64.zip`.
-2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\Takeoff`).
+2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
    **More info**, then **Run anyway**.
@@ -56,7 +59,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\Takeoff\takeoff-0.1.0-alpha.4-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.4-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
@@ -442,11 +445,11 @@ scale. A picked run follows touching ends and tees but not crossings.
 
 ## License and credits
 
-Takeoff is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+StubUp is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 It is built on [PdfCraft](https://github.com/storytold/pdfcraft) (MIT or Apache-2.0) and other
 open-source libraries, and its programs contain a few fonts and data files under their own open
 licences. [`licenses/NOTICE`](licenses/NOTICE) lists them; the licence texts are in
 [`licenses/`](licenses), and every Rust library built in is listed in
 [`licenses/THIRD-PARTY-CRATES.txt`](licenses/THIRD-PARTY-CRATES.txt). Each release archive
-carries the same folder. Takeoff does not use the ArtCraft name or logos, which are trademarks.
+carries the same folder. StubUp does not use the ArtCraft name or logos, which are trademarks.

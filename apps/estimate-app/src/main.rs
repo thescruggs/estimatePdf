@@ -1,4 +1,4 @@
-//! Takeoff viewer. Usage: `estimate-app [job.json] [drawings.pdf…]`
+//! The StubUp viewer. Usage: `estimate-app [job.json] [drawings.pdf…]`
 
 // Release builds on Windows are GUI programs, so no console window opens beside the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -9,7 +9,7 @@ use estimate_app::App;
 fn main() -> eframe::Result {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Takeoff")
+        .with_title("StubUp")
         .with_inner_size([1500.0, 950.0])
         .with_min_inner_size([900.0, 600.0]);
     let options = eframe::NativeOptions {

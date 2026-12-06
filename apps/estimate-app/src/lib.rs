@@ -2440,7 +2440,7 @@ impl App {
                 || "Untitled".to_string(),
                 |s| s.to_string_lossy().into_owned(),
             );
-        format!("{name}{} — Takeoff", if self.dirty { " *" } else { "" })
+        format!("{name}{} — StubUp", if self.dirty { " *" } else { "" })
     }
 }
 
