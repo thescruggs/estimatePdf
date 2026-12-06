@@ -105,6 +105,21 @@ pub enum Dialog {
     ConfirmClose,
 }
 
+/// What an inline name edit is renaming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    Item(u64),
+    Sheet(u64),
+}
+
+/// A name being typed in a list row.
+pub struct Rename {
+    pub what: Named,
+    pub text: String,
+    /// The field has yet to take the keyboard.
+    focus: bool,
+}
+
 /// A page ready for takeoff.
 #[derive(Clone)]
 pub struct Loaded {
@@ -133,6 +148,8 @@ enum Msg {
 /// Extracted pages kept in memory; large sheets hold millions of segments.
 const PAGE_CACHE: usize = 4;
 const UNDO_LIMIT: usize = 100;
+/// Where the dark-sheet preference is kept between runs.
+pub const DARK_KEY: &str = "dark-sheet";
 
 pub struct App {
     pub job: Job,
@@ -165,6 +182,10 @@ pub struct App {
     /// The selected run: `(item, run)`.
     pub selected: Option<(u64, u64)>,
     pub status: String,
+    /// The name being edited in the sheet or takeoff list, if any.
+    pub rename: Option<Rename>,
+    /// Show sheets light-on-dark.
+    pub dark: bool,
     scale_text: String,
     scale_text_for: Option<u64>,
     allow_close: bool,
@@ -229,6 +250,8 @@ impl App {
             dialog: None,
             selected: None,
             status: String::new(),
+            rename: None,
+            dark: false,
             scale_text: String::new(),
             scale_text_for: None,
             allow_close: false,
@@ -286,6 +309,7 @@ impl App {
     fn after_history(&mut self) {
         self.dirty = true;
         self.selected = None;
+        self.rename = None;
         // Searches in flight would write into the restored state.
         self.counting.clear();
         if self.current.is_some_and(|id| self.job.sheet(id).is_none()) {
@@ -529,6 +553,48 @@ impl App {
         }
     }
 
+    // ---- names ----
+
+    /// Start typing a new name for an item or a sheet, in its list row.
+    pub fn start_rename(&mut self, what: Named) {
+        let text = match what {
+            Named::Item(id) => self.job.item(id).map(|i| i.name.clone()),
+            Named::Sheet(id) => self.job.sheet(id).map(|s| s.name.clone()),
+        };
+        self.rename = text.map(|text| Rename {
+            what,
+            text,
+            focus: true,
+        });
+    }
+
+    /// Apply the name being typed. An empty name leaves the old one.
+    pub fn commit_rename(&mut self) {
+        let Some(r) = self.rename.take() else {
+            return;
+        };
+        if r.text.trim().is_empty() {
+            return;
+        }
+        self.edit(|job| match r.what {
+            Named::Item(id) => job.rename_item(id, &r.text),
+            Named::Sheet(id) => job.rename_sheet(id, &r.text),
+        });
+    }
+
+    /// Name one measurement ("Feeder to MCC-1"); an empty name clears it.
+    pub fn name_run(&mut self, item: u64, run: u64, name: &str) {
+        self.edit(|job| job.name_run(item, run, name));
+    }
+
+    /// Show sheets light-on-dark, or as drawn.
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.dark != dark {
+            self.dark = dark;
+            self.view.redraw();
+        }
+    }
+
     pub fn remove_item(&mut self, id: u64) {
         self.edit(|job| {
             job.remove_item(id);
@@ -611,6 +677,10 @@ impl App {
         if let Some(item) = item {
             self.active = Some(item);
             self.start_count(item);
+            if reuse.is_none() {
+                // A new item: its name is the next thing to type.
+                self.start_rename(Named::Item(item));
+            }
         }
     }
 
@@ -864,6 +934,7 @@ impl App {
                 self.page_errors.clear();
                 self.counting.clear();
                 self.current = None;
+                self.rename = None;
                 self.active = self.job.items.first().map(|i| i.id);
                 self.selected = None;
                 if let Some(first) = self.job.sheets.first().map(|s| s.id) {
@@ -928,6 +999,10 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
     }
 
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(DARK_KEY, self.dark.to_string());
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         panels::shortcuts(self, ui);
         panels::top(self, ui);
@@ -935,7 +1010,9 @@ impl eframe::App for App {
         panels::sheets(self, ui);
         panels::items(self, ui);
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_gray(70)))
+            .frame(
+                egui::Frame::NONE.fill(egui::Color32::from_gray(if self.dark { 44 } else { 70 })),
+            )
             .show(ui, |ui| canvas::show(self, ui));
         panels::dialogs(self, ui);
     }

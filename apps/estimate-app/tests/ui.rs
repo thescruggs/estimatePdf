@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use egui_kittest::Harness;
-use estimate_app::{App, Dialog, Scope, Tool};
+use estimate_app::{App, Dialog, Named, Scope, Tool};
 
 /// One 400×300 page: three copies of a symbol (a box with a diagonal and a tail), an L-shaped
 /// run, and a 72-point dimension line.
@@ -128,6 +128,30 @@ fn count_correct_calibrate_and_measure() {
         "{}",
         h.state().status
     );
+    // A new item asks for its name in its row: typing replaces the default, Enter applies it.
+    assert_eq!(
+        h.state().rename.as_ref().map(|r| r.what),
+        Some(Named::Item(item))
+    );
+    h.run_steps(2);
+    h.event(egui::Event::Text("Relay".into()));
+    h.run_steps(2);
+    shot(&mut h, "2-naming");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().rename.is_none());
+    assert_eq!(h.state().job.item(item).unwrap().name, "Relay");
+    // Sheets are renamed the same way; Undo covers it.
+    h.state_mut().start_rename(Named::Sheet(sheet));
+    h.run_steps(2);
+    h.event(egui::Event::Text("E-101 Power plan".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().job.sheet(sheet).unwrap().name, "E-101 Power plan");
+    h.state_mut().undo();
+    assert_eq!(h.state().job.sheet(sheet).unwrap().name, "E-101");
+    h.state_mut().redo();
     shot(&mut h, "2-counted");
 
     // Add / remove: click a hit to stop counting it, click empty paper to add one.
@@ -189,7 +213,40 @@ fn count_correct_calibrate_and_measure() {
     let s = h.state().job.summary();
     assert_eq!(s.lengths[0].runs, 2, "{}", h.state().status);
     assert!((s.lengths[0].length.unwrap() - 145.0).abs() < 1e-6);
+    // Give the first measurement a name of its own: it is on the sheet and in the export.
+    let length = h.state().active.unwrap();
+    let run = h.state().job.item(length).unwrap().length().unwrap().runs[0].id;
+    h.state_mut().name_run(length, run, "Feeder to MCC-1");
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .job
+            .csv()
+            .contains("Feeder to MCC-1,Length 1,E-101 Power plan,72.50,ft,"),
+        "{}",
+        h.state().job.csv()
+    );
     shot(&mut h, "6-measured");
+
+    // Dark sheet: the paper turns dark, and back.
+    let paper = |h: &mut Harness<'static, App>| {
+        h.run_steps(2);
+        let at = screen(h, [8.0, 8.0]);
+        let image = h.render().expect("renders");
+        let scale = image.width() as f32 / 1400.0;
+        image
+            .get_pixel((at.x * scale) as u32, (at.y * scale) as u32)
+            .0
+    };
+    assert!(paper(&mut h)[0] > 240);
+    h.state_mut().set_dark(true);
+    settle(&mut h, "the dark sheet", |a| a.view.rendered());
+    let px = paper(&mut h);
+    assert!(px[0] < 40 && px[1] < 40 && px[2] < 40, "{px:?}");
+    shot(&mut h, "7-dark");
+    h.state_mut().set_dark(false);
+    settle(&mut h, "the light sheet", |a| a.view.rendered());
+    assert!(paper(&mut h)[0] > 240);
 
     // Select the run and delete it.
     h.state_mut().set_tool(Tool::Select);
@@ -210,7 +267,7 @@ fn count_correct_calibrate_and_measure() {
 }
 
 /// A look at a real drawing set: `TAKEOFF_SAMPLE=<pdf> TAKEOFF_REGION=page,x0,y0,x1,y1
-/// TAKEOFF_SHOTS=<dir>`. Does nothing when they are not set (drawings are never in the repo).
+/// TAKEOFF_SHOTS=<dir> [TAKEOFF_DARK=1]`. Does nothing when they are not set (drawings are never in the repo).
 #[test]
 fn a_real_drawing() {
     let (Some(sample), Some(region)) = (
@@ -235,6 +292,9 @@ fn a_real_drawing() {
     settle(&mut h, "the first sheet", |a| {
         a.page().is_some() && a.view.rendered()
     });
+    // `TAKEOFF_DARK=1` looks at it as a dark sheet.
+    h.state_mut()
+        .set_dark(std::env::var_os("TAKEOFF_DARK").is_some());
     let sheet = h.state().job.sheets[n[0] as usize].id;
     h.state_mut().show_sheet(sheet);
     settle(&mut h, "the sheet", |a| {

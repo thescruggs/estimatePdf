@@ -7,7 +7,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.1. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.2. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Install
@@ -19,7 +19,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.1-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.2-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\Takeoff`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -28,15 +28,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\Takeoff\takeoff-0.1.0-alpha.1-windows-x64
+cd C:\Takeoff\takeoff-0.1.0-alpha.2-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.1-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.1-linux-x64
+tar -xzf takeoff-0.1.0-alpha.2-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.2-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -59,12 +59,18 @@ every PDF becomes a sheet in the list on the left; click a sheet to show it.
 
 - **Zoom:** scroll the mouse wheel. **Fit** shows the whole sheet.
 - **Pan:** drag with the middle or right mouse button, or hold Space and drag.
+- **Dark sheet:** tick it in the toolbar to show drawings as light lines on a dark background.
+  Colours keep their hue (a red line stays red). Only the view changes, never the PDF, and the
+  choice is remembered the next time you start.
+- **Rename a sheet:** double-click it in the list (or right-click, **Rename**), for example to its
+  drawing number. The name is used in the quantities and the CSV.
 
 ### 2. Count a symbol
 
 1. Choose **Pick symbol** and drag a tight box around one copy of the symbol.
 2. It is counted on every sheet. The item appears on the right with its count by sheet.
-3. Rename the item ("Duplex receptacle") and pick its colour in the right-hand panel.
+3. Its name is ready to type in the list on the right: type it ("Duplex receptacle") and press
+   Enter. To rename any item later, double-click it in the list. Pick its colour beside the name.
 
 If copies are missed, raise **Tolerance** and press **Count again**; if look-alikes are counted,
 lower it. Copies can be limited to upright or 90° turns, and mirror images can be included.
@@ -92,14 +98,19 @@ without a scale shows lengths as inches on the sheet and is left out of totals, 
 
 ### 5. Measure runs
 
-Press **+ Length** for each size or type ("3/4 in EMT") and select it, then:
+Press **+ Length** for each size or type, type its name ("3/4 in EMT") and press Enter, then:
 
 - **Measure:** click along the run; double-click or press Enter to finish. Clicks snap to line
   ends, crossings and lines. The run is highlighted in the item's colour with its length as you
   draw. Backspace undoes a point, Esc cancels, Shift keeps lines square, Alt turns snapping off.
 - **Trace run:** click a line to take the whole connected run it belongs to, or tick **Whole line
   style on the sheet** to take every line drawn the same way.
-- **Select:** click a measured run and press Delete to remove it.
+- **Select:** click a measured run and press Delete to remove it. Pointing at a run or a counted
+  symbol shows what it is.
+
+Each measurement can also have a name of its own ("Feeder to MCC-1"): type it beside the
+measurement under **Measurements** in the right-hand panel. It is shown on the sheet with the
+length, and named measurements are listed in a second table in the CSV.
 
 ### 6. Save and export
 

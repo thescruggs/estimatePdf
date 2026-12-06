@@ -558,6 +558,50 @@ mod job {
     }
 
     #[test]
+    fn items_sheets_and_measurements_can_be_named() {
+        let mut job = Job::new();
+        let sheet = job.add_sheet(Path::new("p.pdf"), 0, "p");
+        let emt = job.add_length("Length 1");
+        let run = job
+            .add_run(emt, sheet, vec![vec![[0.0, 0.0], [72.0, 0.0]]], false)
+            .unwrap();
+        job.add_run(emt, sheet, vec![vec![[0.0, 9.0], [36.0, 9.0]]], false)
+            .unwrap();
+        // Without named measurements the CSV is the one table.
+        assert!(!job.csv().contains("measurement,"));
+
+        job.rename_item(emt, "  3/4 in EMT ").unwrap();
+        job.rename_sheet(sheet, "E-101").unwrap();
+        job.name_run(emt, run, "Feeder to MCC-1").unwrap();
+        assert!(job.rename_item(emt, "  ").is_err());
+        assert!(job.rename_sheet(sheet, "").is_err());
+        assert!(job.name_run(emt, 999, "x").is_err());
+        assert_eq!(job.item(emt).unwrap().name, "3/4 in EMT");
+        assert_eq!(job.sheet(sheet).unwrap().name, "E-101");
+
+        job.set_scale(&[sheet], "1in=10ft").unwrap();
+        let csv = job.csv();
+        assert!(csv.contains("3/4 in EMT,length,E-101,15.00,ft"), "{csv}");
+        assert!(
+            csv.contains(
+                "\nmeasurement,item,drawing,quantity,unit,note\nFeeder to MCC-1,3/4 in EMT,E-101,10.00,ft,\n"
+            ),
+            "{csv}"
+        );
+
+        // The name is saved, and a file written before names existed still opens.
+        let text = serde_json::to_string(&job).unwrap();
+        let back: Job = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, job);
+        job.name_run(emt, run, "").unwrap();
+        assert!(
+            !serde_json::to_string(&job)
+                .unwrap()
+                .contains("\"name\":\"\"")
+        );
+    }
+
+    #[test]
     fn snapping_prefers_ends_then_crossings_then_lines() {
         let page = extract_page(
             &pdf(

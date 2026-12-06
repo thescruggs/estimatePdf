@@ -129,6 +129,9 @@ pub struct CountItem {
 pub struct Run {
     pub id: u64,
     pub sheet: u64,
+    /// What this measurement is ("Feeder to MCC-1"); empty when it has no name of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub paths: Vec<Vec<Point>>,
     /// Traced from the drawing's linework (`true`) or drawn by hand.
     #[serde(default)]
@@ -347,6 +350,20 @@ impl Job {
     }
 
     /// Remove a sheet and everything taken off it.
+    /// Rename a sheet (for example to its drawing number). A name can't be empty.
+    pub fn rename_sheet(&mut self, id: u64, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(TakeoffError::Invalid("a name can't be empty".into()));
+        }
+        self.sheets
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| TakeoffError::Invalid("no such sheet".into()))?
+            .name = name.to_string();
+        Ok(())
+    }
+
     pub fn remove_sheet(&mut self, id: u64) {
         self.sheets.retain(|s| s.id != id);
         for item in &mut self.items {
@@ -457,6 +474,18 @@ impl Job {
 
     pub fn item_mut(&mut self, id: u64) -> Option<&mut Item> {
         self.items.iter_mut().find(|i| i.id == id)
+    }
+
+    /// Rename an item. A name can't be empty.
+    pub fn rename_item(&mut self, id: u64, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(TakeoffError::Invalid("a name can't be empty".into()));
+        }
+        self.item_mut(id)
+            .ok_or_else(|| TakeoffError::Invalid("no such item".into()))?
+            .name = name.to_string();
+        Ok(())
     }
 
     pub fn remove_item(&mut self, id: u64) {
@@ -620,10 +649,23 @@ impl Job {
         self.length_mut(item)?.runs.push(Run {
             id,
             sheet,
+            name: String::new(),
             paths,
             traced,
         });
         Ok(id)
+    }
+
+    /// Name one measurement, or clear its name with an empty string.
+    pub fn name_run(&mut self, item: u64, run: u64, name: &str) -> Result<()> {
+        let l = self.length_mut(item)?;
+        let run = l
+            .runs
+            .iter_mut()
+            .find(|r| r.id == run)
+            .ok_or_else(|| TakeoffError::Invalid("no such measurement".into()))?;
+        run.name = name.trim().to_string();
+        Ok(())
     }
 
     pub fn remove_run(&mut self, item: u64, run: u64) -> bool {
@@ -704,7 +746,9 @@ impl Job {
         out
     }
 
-    /// The summary as CSV: one row per item and sheet, then one total row per item.
+    /// The summary as CSV: one row per item and sheet, then one total row per item. Measurements
+    /// that were given a name of their own follow in a second table; they are already part of
+    /// the totals above.
     pub fn csv(&self) -> String {
         let s = self.summary();
         let unit = self.unit.name();
@@ -751,6 +795,26 @@ impl Job {
                     csv_field(&note)
                 ));
             }
+        }
+        let mut named = String::new();
+        for item in &self.items {
+            let Some(l) = item.length() else { continue };
+            for run in l.runs.iter().filter(|r| !r.name.is_empty()) {
+                let (quantity, unit, note) = match self.real(run.sheet, run.length()) {
+                    Some(v) => (v, unit, ""),
+                    None => (run.length() / 72.0, "in on sheet", "sheet has no scale"),
+                };
+                named.push_str(&format!(
+                    "{},{},{},{quantity:.2},{unit},{note}\n",
+                    csv_field(&run.name),
+                    csv_field(&item.name),
+                    csv_field(&sheet_name(run.sheet)),
+                ));
+            }
+        }
+        if !named.is_empty() {
+            out.push_str("\nmeasurement,item,drawing,quantity,unit,note\n");
+            out.push_str(&named);
         }
         out
     }

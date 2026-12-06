@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use egui::{Align, Align2, Color32, Key, Layout, Modifiers, RichText};
 use takeoff::{scale::Unit, symbol::Rotation};
 
-use crate::{App, Dialog, Scope, Tool, fmt_length};
+use crate::{App, Dialog, Named, Scope, Tool, fmt_length};
 
 fn pick_pdfs() -> Option<Vec<PathBuf>> {
     rfd::FileDialog::new()
@@ -48,6 +48,35 @@ fn export(app: &mut App) {
         .save_file()
     {
         app.export_csv(&path);
+    }
+}
+
+/// The name being typed, in place of its row's label. Enter or a click elsewhere applies it;
+/// Esc leaves the old name.
+fn rename_field(app: &mut App, ui: &mut egui::Ui) {
+    let Some(r) = app.rename.as_mut() else {
+        return;
+    };
+    let field = ui.add(egui::TextEdit::singleline(&mut r.text).desired_width(130.0));
+    if r.focus {
+        r.focus = false;
+        field.request_focus();
+        // Select the old name, so typing replaces it.
+        let mut state = egui::TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+        let end = egui::text::CCursor::new(r.text.chars().count());
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                end,
+            )));
+        state.store(ui.ctx(), field.id);
+    } else if !field.has_focus() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            app.rename = None;
+        } else {
+            app.commit_rename();
+        }
     }
 }
 
@@ -148,6 +177,14 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
             ui.separator();
             if ui.button("Fit").clicked() {
                 app.view.fit();
+            }
+            let mut dark = app.dark;
+            if ui
+                .checkbox(&mut dark, "Dark sheet")
+                .on_hover_text("Show the drawing as light lines on a dark background. Colours keep their hue. Only the view changes, not the PDF.")
+                .changed()
+            {
+                app.set_dark(dark);
             }
         });
         ui.horizontal(|ui| {
@@ -264,28 +301,55 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
             ui.separator();
             let mut show = None;
             let mut remove = None;
+            let mut rename = None;
+            let rows: Vec<(u64, String, String)> = app
+                .job
+                .sheets
+                .iter()
+                .map(|s| {
+                    let scale = s
+                        .scale
+                        .as_ref()
+                        .map_or_else(|| "no scale".to_string(), |x| x.label());
+                    (s.id, s.name.clone(), scale)
+                })
+                .collect();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for s in &app.job.sheets {
-                        let row = ui.selectable_label(app.current == Some(s.id), &s.name);
-                        if row.clicked() {
-                            show = Some(s.id);
-                        }
-                        row.context_menu(|ui| {
-                            if ui.button("Remove sheet").clicked() {
-                                remove = Some(s.id);
-                            }
-                        });
-                        let scale = s
-                            .scale
+                    for (id, name, scale) in rows {
+                        if app
+                            .rename
                             .as_ref()
-                            .map_or_else(|| "no scale".to_string(), |x| x.label());
+                            .is_some_and(|r| r.what == Named::Sheet(id))
+                        {
+                            rename_field(app, ui);
+                        } else {
+                            let row = ui
+                                .selectable_label(app.current == Some(id), &name)
+                                .on_hover_text("Double-click to rename");
+                            if row.double_clicked() {
+                                rename = Some(id);
+                            } else if row.clicked() {
+                                show = Some(id);
+                            }
+                            row.context_menu(|ui| {
+                                if ui.button("Rename").clicked() {
+                                    rename = Some(id);
+                                }
+                                if ui.button("Remove sheet").clicked() {
+                                    remove = Some(id);
+                                }
+                            });
+                        }
                         ui.label(RichText::new(format!("   {scale}")).small().weak());
                     }
                 });
             if let Some(id) = show {
                 app.show_sheet(id);
+            }
+            if let Some(id) = rename {
+                app.start_rename(Named::Sheet(id));
             }
             if let Some(id) = remove {
                 app.edit(|job| {
@@ -308,6 +372,10 @@ enum Act {
     Delete(u64),
     Recount(u64),
     Show(u64),
+    Rename(u64),
+    /// Select a measurement: `(item, run, sheet)`.
+    Select(u64, u64, u64),
+    RemoveRun(u64, u64),
 }
 
 pub fn items(app: &mut App, ui: &mut egui::Ui) {
@@ -317,12 +385,18 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("+ Count").on_hover_text("A new symbol to count").clicked() {
-                app.new_count();
+                let id = app.new_count();
                 app.set_tool(Tool::Symbol);
+                if let Some(id) = id {
+                    app.start_rename(Named::Item(id));
+                }
             }
             if ui.button("+ Length").on_hover_text("A new size or type of run to measure").clicked() {
-                app.new_length();
+                let id = app.new_length();
                 app.set_tool(Tool::Measure);
+                if let Some(id) = id {
+                    app.start_rename(Named::Item(id));
+                }
             }
         });
         ui.add_space(4.0);
@@ -347,8 +421,25 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
                         app.job.items[i].color = color;
                         app.dirty = true;
                     }
-                    if ui.selectable_label(app.active == Some(id), &name).clicked() {
-                        acts.push(Act::Activate(id));
+                    if app.rename.as_ref().is_some_and(|r| r.what == Named::Item(id)) {
+                        rename_field(app, ui);
+                    } else {
+                        let row = ui
+                            .selectable_label(app.active == Some(id), &name)
+                            .on_hover_text("Double-click to rename");
+                        if row.double_clicked() {
+                            acts.push(Act::Rename(id));
+                        } else if row.clicked() {
+                            acts.push(Act::Activate(id));
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Rename").clicked() {
+                                acts.push(Act::Rename(id));
+                            }
+                            if ui.button("Delete item").clicked() {
+                                acts.push(Act::Delete(id));
+                            }
+                        });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if app.counting(id) {
@@ -383,6 +474,17 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
                 Act::Delete(id) => app.remove_item(id),
                 Act::Recount(id) => app.start_count(id),
                 Act::Show(id) => app.show_sheet(id),
+                Act::Rename(id) => app.start_rename(Named::Item(id)),
+                Act::Select(item, run, sheet) => {
+                    if app.current != Some(sheet) {
+                        app.show_sheet(sheet);
+                    }
+                    app.selected = Some((item, run));
+                }
+                Act::RemoveRun(item, run) => {
+                    app.selected = Some((item, run));
+                    app.delete_selected();
+                }
             }
         }
     });
@@ -527,6 +629,7 @@ fn details(
                     .color(Color32::from_rgb(200, 120, 0)),
             );
         }
+        measurements(app, ui, index, &sheet_name, acts);
     }
     if changed {
         app.dirty = true;
@@ -534,6 +637,69 @@ fn details(
     ui.add_space(8.0);
     if ui.button("Delete item").clicked() {
         acts.push(Act::Delete(id));
+    }
+}
+
+/// A length item's measurements, each with a name of its own if wanted.
+fn measurements(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    index: usize,
+    sheet_name: &dyn Fn(u64) -> String,
+    acts: &mut Vec<Act>,
+) {
+    let item = &app.job.items[index];
+    let id = item.id;
+    let runs: Vec<(u64, u64, String, f64)> = item.length().map_or_else(Vec::new, |l| {
+        l.runs
+            .iter()
+            .map(|r| (r.id, r.sheet, r.name.clone(), r.length()))
+            .collect()
+    });
+    if runs.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new("Measurements").small().strong());
+    for (run, sheet, name, points) in runs {
+        ui.push_id(run, |ui| {
+            ui.horizontal(|ui| {
+                let mut text = name;
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .hint_text("name (optional)")
+                        .desired_width(120.0),
+                );
+                if field.changed()
+                    && let Some(takeoff::job::ItemKind::Length(l)) =
+                        app.job.item_mut(id).map(|i| &mut i.kind)
+                    && let Some(r) = l.runs.iter_mut().find(|r| r.id == run)
+                {
+                    r.name = text.trim_start().to_string();
+                    app.dirty = true;
+                }
+                if field.gained_focus() && app.current == Some(sheet) {
+                    app.selected = Some((id, run));
+                }
+                if ui
+                    .selectable_label(
+                        app.selected == Some((id, run)),
+                        app.fmt_points(sheet, points),
+                    )
+                    .on_hover_text(format!("On {}. Click to show it.", sheet_name(sheet)))
+                    .clicked()
+                {
+                    acts.push(Act::Select(id, run, sheet));
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Remove this measurement")
+                    .clicked()
+                {
+                    acts.push(Act::RemoveRun(id, run));
+                }
+            });
+        });
     }
 }
 

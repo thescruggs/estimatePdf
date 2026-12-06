@@ -22,6 +22,10 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = App::new();
             app.set_context(&cc.egui_ctx);
+            let dark = cc
+                .storage
+                .and_then(|s| s.get_string(estimate_app::DARK_KEY));
+            app.set_dark(dark.as_deref() == Some("true"));
             let (jobs, drawings): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|p| {
                 p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))

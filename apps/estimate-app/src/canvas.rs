@@ -74,6 +74,11 @@ impl View {
         self.hover = None;
     }
 
+    /// Draw the page again (its look changed), keeping the zoom and position.
+    pub fn redraw(&mut self) {
+        self.raster = Raster::default();
+    }
+
     /// Fit the page to the window on the next frame.
     pub fn fit(&mut self) {
         self.fit = true;
@@ -115,6 +120,35 @@ fn rgb(c: [u8; 3]) -> Color32 {
 
 fn rgba(c: [u8; 3], a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+}
+
+/// The darkest a dark sheet gets: its background.
+const DARK_PAPER: u8 = 18;
+
+/// Turn a white sheet with dark linework into a dark sheet with light linework. Lightness is
+/// flipped and hue kept, so a red line stays red. Pixels are premultiplied RGBA.
+fn darken(rgba: &mut [u8]) {
+    let lift = u32::from(255 - DARK_PAPER);
+    for px in rgba.chunks_exact_mut(4) {
+        // What is seen where the page is not fully opaque is white paper.
+        let bare = 255 - u32::from(px[3]);
+        let c = [px[0], px[1], px[2]].map(|v| (u32::from(v) + bare).min(255));
+        let both = c[0].max(c[1]).max(c[2]) + c[0].min(c[1]).min(c[2]);
+        for (out, v) in px.iter_mut().zip(c) {
+            let flipped = 255 + v - both;
+            *out = (u32::from(DARK_PAPER) + flipped * lift / 255) as u8;
+        }
+        px[3] = 255;
+    }
+}
+
+/// The colour of tool guides: readable on white paper and on a dark sheet.
+fn accent(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(90, 160, 255)
+    } else {
+        Color32::from_rgb(0, 90, 255)
+    }
 }
 
 fn message(painter: &egui::Painter, rect: egui::Rect, text: &str) {
@@ -234,7 +268,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // ---- the page ----
     raster(app, ui, sheet, size);
     let page_rect = egui::Rect::from_min_size(rect.min + app.view.offset, size * app.view.zoom);
-    painter.rect_filled(page_rect, 0.0, Color32::WHITE);
+    let paper = if app.dark {
+        Color32::from_gray(DARK_PAPER)
+    } else {
+        Color32::WHITE
+    };
+    painter.rect_filled(page_rect, 0.0, paper);
     let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if let Some(tex) = &app.view.raster.base {
         painter.image(tex.id(), page_rect, uv, Color32::WHITE);
@@ -294,6 +333,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.selected = app.job.run_at(sheet, at, 6.0 / f64::from(app.view.zoom));
                 if let Some((item, _)) = app.selected {
                     app.active = Some(item);
+                    app.status =
+                        "Measurement selected. Name it in the list on the right; Delete removes it."
+                            .into();
                 }
             }
         }
@@ -358,6 +400,7 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
     let Some(doc) = app.docs.get(&file) else {
         return;
     };
+    let dark = app.dark;
     let view = &mut app.view;
     let ctx = ui.ctx();
     while let Some(r) = doc.pool.try_recv() {
@@ -382,7 +425,13 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
         if w == 0 || h == 0 || w > limit || h > limit || r.rgba.len() != w * h * 4 {
             continue;
         }
-        let image = egui::ColorImage::from_rgba_premultiplied([w, h], &r.rgba);
+        let image = if dark {
+            let mut pixels = r.rgba.to_vec();
+            darken(&mut pixels);
+            egui::ColorImage::from_rgba_premultiplied([w, h], &pixels)
+        } else {
+            egui::ColorImage::from_rgba_premultiplied([w, h], &r.rgba)
+        };
         if is_base {
             view.raster.base = Some(ctx.load_texture("sheet", image, TextureOptions::LINEAR));
         } else if let Some(t) = r.request.tile {
@@ -464,11 +513,36 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
     }
 }
 
+/// The name of the measurement or counted symbol at a point on the sheet, and its colour.
+fn name_at(app: &App, sheet: u64, at: Point) -> Option<(String, [u8; 3])> {
+    let reach = 6.0 / f64::from(app.view.zoom);
+    if let Some((item, run)) = app.job.run_at(sheet, at, reach) {
+        let item = app.job.item(item)?;
+        let run = item.length()?.runs.iter().find(|r| r.id == run)?;
+        let text = if run.name.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{}: {}", item.name, run.name)
+        };
+        return Some((text, item.color));
+    }
+    app.job.items.iter().find_map(|item| {
+        let radius = app.job.mark_radius(item.id).max(reach);
+        let mark = app.job.mark_at(item.id, sheet, at, radius)?;
+        let text = if mark.excluded {
+            format!("{} (not counted)", item.name)
+        } else {
+            item.name.clone()
+        };
+        Some((text, item.color))
+    })
+}
+
 /// Everything taken off the current sheet, and whatever a tool is in the middle of.
 fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
     let view = &app.view;
     let to = |p: Point| view.to_screen(p);
-    let grey = Color32::from_gray(110);
+    let grey = Color32::from_gray(if app.dark { 175 } else { 110 });
 
     for item in &app.job.items {
         let color = item.color;
@@ -491,7 +565,7 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                     ];
                     painter.extend(Shape::dashed_line(
                         &edge,
-                        Stroke::new(1.0, Color32::from_rgb(0, 90, 255)),
+                        Stroke::new(1.0, accent(app.dark)),
                         4.0,
                         3.0,
                     ));
@@ -555,7 +629,14 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                         if selected {
                             painter.add(Shape::line(
                                 points.clone(),
-                                Stroke::new(width + 3.0, Color32::from_black_alpha(160)),
+                                Stroke::new(
+                                    width + 3.0,
+                                    if app.dark {
+                                        Color32::from_white_alpha(170)
+                                    } else {
+                                        Color32::from_black_alpha(160)
+                                    },
+                                ),
                             ));
                         }
                         painter.add(Shape::line(
@@ -573,19 +654,20 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                             .total_cmp(&path_length(std::slice::from_ref(b)))
                     });
                     if let Some(mid) = longest.and_then(|p| halfway(p)) {
-                        tag(
-                            painter,
-                            to(mid) + vec2(0.0, -12.0),
-                            &app.fmt_points(sheet, run.length()),
-                            rgb(color),
-                        );
+                        let length = app.fmt_points(sheet, run.length());
+                        let text = if run.name.is_empty() {
+                            length
+                        } else {
+                            format!("{}  {length}", run.name)
+                        };
+                        tag(painter, to(mid) + vec2(0.0, -12.0), &text, rgb(color));
                     }
                 }
             }
         }
     }
 
-    let blue = Color32::from_rgb(0, 90, 255);
+    let blue = accent(app.dark);
     let hover = view.hover;
     match app.tool {
         Tool::Calibrate => {
@@ -654,6 +736,13 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
             }
         }
         _ => {}
+    }
+    // What is under the pointer, by name.
+    if app.tool == Tool::Select
+        && let Some(h) = hover
+        && let Some((text, color)) = name_at(app, sheet, h.point)
+    {
+        tag(painter, to(h.point) + vec2(0.0, -26.0), &text, rgb(color));
     }
     // What the next click will land on.
     if let Some(h) = hover {
