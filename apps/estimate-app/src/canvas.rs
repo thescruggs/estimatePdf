@@ -1083,12 +1083,19 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                     .filter(|m| m.sheet == sheet && app.job.counts(m))
                 {
                     let r = app.job.mark_box(item.id, m);
+                    // Counted text is marked like a highlighter over the lettering: close
+                    // to it, so tags on neighbouring lines keep their own boxes.
+                    let (pad, least) = if c.text.is_some() {
+                        (1.5, 7.0)
+                    } else {
+                        (2.5, 12.0)
+                    };
                     let mut shape =
-                        egui::Rect::from_min_max(to([r[0], r[1]]), to([r[2], r[3]])).expand(2.5);
-                    if shape.width().min(shape.height()) < 12.0 {
+                        egui::Rect::from_min_max(to([r[0], r[1]]), to([r[2], r[3]])).expand(pad);
+                    if shape.width().min(shape.height()) < least {
                         shape = egui::Rect::from_center_size(
                             shape.center(),
-                            shape.size().max(Vec2::splat(12.0)),
+                            shape.size().max(Vec2::splat(least)),
                         );
                     }
                     let mut lifted = false;
@@ -1100,11 +1107,11 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                         shape = shape.translate(to(at) - to(m.at));
                         lifted = true;
                     }
-                    painter.rect_filled(shape, 2.0, rgba(color, if lifted { 80 } else { 45 }));
+                    painter.rect_filled(shape, 2.0, rgba(color, if lifted { 120 } else { 80 }));
                     painter.rect_stroke(
                         shape,
                         2.0,
-                        Stroke::new(weight, rgb(color)),
+                        Stroke::new(weight, rgba(color, 210)),
                         StrokeKind::Outside,
                     );
                 }

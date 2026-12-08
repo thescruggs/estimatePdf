@@ -649,6 +649,62 @@ fn sharp_tiles_are_kept_while_panning() {
 }
 
 #[test]
+fn tags_are_found_and_counted_from_one_button() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ui-tags-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("set.pdf");
+    std::fs::write(&pdf, lettered(false)).unwrap();
+    let file = pdf.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&[file]);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    // The button offers the tags written on the sheet: not the sheet number, not the scale.
+    h.get_by_label("Find tags…").click();
+    h.run_steps(2);
+    settle(&mut h, "the tags", |a| !a.tagging());
+    let offered: Vec<(String, usize)> = match &h.state().dialog {
+        Some(Dialog::Tags { list }) => list.iter().map(|t| (t.text.clone(), t.count)).collect(),
+        _ => panic!("no tags offered: {}", h.state().status),
+    };
+    assert_eq!(
+        offered,
+        vec![("LP-1".to_string(), 2), ("LP-12".to_string(), 1)]
+    );
+    shot(&mut h, "tags-1-offered");
+    // Adding them counts each on every sheet, as one step that Undo takes back.
+    h.get_by_label("Add 2 as counts").click();
+    h.run_steps(2);
+    settle(&mut h, "the counts", |a| !a.busy());
+    assert!(h.state().dialog.is_none());
+    let totals: Vec<(String, usize)> = h
+        .state()
+        .job
+        .items
+        .iter()
+        .map(|i| (i.name.clone(), h.state().job.summary().count_total(i.id)))
+        .collect();
+    assert_eq!(totals, offered);
+    shot(&mut h, "tags-2-counted");
+    // What is counted already is not offered again.
+    h.state_mut().find_tags();
+    settle(&mut h, "the tags again", |a| !a.tagging());
+    assert!(h.state().dialog.is_none(), "{}", h.state().status);
+    assert!(h.state().status.starts_with("No tags found"));
+    h.state_mut().undo();
+    settle(&mut h, "the undo", |a| !a.busy());
+    assert!(h.state().job.items.is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn polygons_regions_text_and_revisions() {
     let dir = std::env::temp_dir().join(format!("takeoff-ui2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

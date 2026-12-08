@@ -718,7 +718,7 @@ fn items_panel(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!app.finding(), egui::Button::new("Find symbols…"))
                 .on_hover_text("Look through every sheet for shapes that repeat, and choose which to add as counts")
@@ -727,6 +727,16 @@ fn items_panel(app: &mut App, ui: &mut egui::Ui) {
                 app.find_symbols();
             }
             if app.finding() {
+                ui.spinner();
+            }
+            if ui
+                .add_enabled(!app.tagging(), egui::Button::new("Find tags…"))
+                .on_hover_text("Look through every sheet for tags written on it, such as LP-1 or EF-3, and choose which to count")
+                .clicked()
+            {
+                app.find_tags();
+            }
+            if app.tagging() {
                 ui.spinner();
             }
             if ui
@@ -1684,6 +1694,62 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                         ui.label(RichText::new(&app.status).small().weak());
                     }
                 });
+        }
+        Dialog::Tags { list } => {
+            let mut add = false;
+            egui::Window::new("Tags on the sheets")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(380.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label("These read as tags. Tick the ones to count on every sheet.");
+                    ui.label(
+                        RichText::new("Capitals with a number, written on their own. Ratings such as 120V are left out, and so are tags without a number (GFI, WP): count those with Count text. Lettering drawn as lines can't be found.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        egui::Grid::new("tags").striped(true).num_columns(3).show(ui, |ui| {
+                            for t in list.iter_mut() {
+                                ui.checkbox(&mut t.add, RichText::new(&t.text).strong());
+                                ui.label(format!("{} found", t.count));
+                                ui.label(
+                                    RichText::new(format!("on {} sheet(s)", t.sheets))
+                                        .small()
+                                        .weak(),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let ticked = list.iter().filter(|t| t.add).count();
+                        if ui
+                            .add_enabled(ticked > 0, egui::Button::new(format!("Add {ticked} as counts")))
+                            .clicked()
+                        {
+                            add = true;
+                        }
+                        if ui.button("Tick all").clicked() {
+                            list.iter_mut().for_each(|t| t.add = true);
+                        }
+                        if ui.button("Untick all").clicked() {
+                            list.iter_mut().for_each(|t| t.add = false);
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                });
+            if add {
+                app.add_tags(list);
+                keep = false;
+            }
         }
         Dialog::Names { list } => {
             let mut apply = false;

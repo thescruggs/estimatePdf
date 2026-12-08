@@ -358,10 +358,23 @@ pub enum Dialog {
     /// Parts of sheets drawn on two sheets were found from the column lines; waiting for which
     /// to leave out of the count.
     Overlaps { list: Vec<OverlapOffer> },
+    /// Tags were found written on the sheets; waiting for which to count.
+    Tags { list: Vec<TagOffer> },
     /// The window was asked to close with unsaved changes.
     ConfirmClose,
     /// Another takeoff is to be opened over unsaved changes.
     ConfirmOpen { path: PathBuf },
+}
+
+/// A tag found written on the sheets, offered as a count.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagOffer {
+    pub text: String,
+    /// How many times it is written, and on how many sheets.
+    pub count: usize,
+    pub sheets: usize,
+    /// Ticked to be added as a count item.
+    pub add: bool,
 }
 
 /// What a zone name being typed is for.
@@ -457,6 +470,8 @@ impl FoundSymbol {
 /// How symbols are matched unless the user changes it on the item.
 const TOLERANCE: f64 = 0.6;
 const MIN_SCORE: f64 = 0.9;
+/// The most tags the tag finder suggests at once.
+const TAG_LIMIT: usize = 300;
 /// The most symbols the finder suggests at once.
 const FIND_LIMIT: usize = 60;
 
@@ -526,6 +541,11 @@ enum Msg {
         generation: u64,
         skipped: usize,
         result: Result<Vec<SheetName>, String>,
+    },
+    Tags {
+        generation: u64,
+        skipped: usize,
+        found: Vec<takeoff::text::Tag>,
     },
     Overlaps {
         generation: u64,
@@ -620,6 +640,8 @@ pub struct App {
     naming: Option<u64>,
     /// The search for parts drawn on two sheets that is running, by generation.
     overlapping: Option<u64>,
+    /// The search for tags that is running, by its generation.
+    tagging: Option<u64>,
     /// What the Regions tool draws.
     pub region: RegionDraw,
     /// The region selected with Select.
@@ -707,6 +729,7 @@ impl App {
             finding: None,
             naming: None,
             overlapping: None,
+            tagging: None,
             region: RegionDraw::Zone,
             selected_region: None,
             diffs: HashMap::new(),
@@ -849,6 +872,7 @@ impl App {
         self.finding = None;
         self.naming = None;
         self.overlapping = None;
+        self.tagging = None;
         self.tweaking = false;
         self.diff_failed.clear();
         self.sync_pages();
@@ -1107,6 +1131,50 @@ impl App {
                         Err(e) => self.say(format!("Couldn't read the sheets: {e}")),
                     }
                 }
+                Msg::Tags {
+                    generation,
+                    skipped,
+                    found,
+                } => {
+                    if self.tagging != Some(generation) {
+                        continue;
+                    }
+                    self.tagging = None;
+                    let unread = if skipped > 0 {
+                        format!(" {skipped} sheet(s) could not be read and were NOT searched.")
+                    } else {
+                        String::new()
+                    };
+                    // What is already counted as text need not be offered again.
+                    let counted: Vec<String> = self
+                        .job
+                        .items
+                        .iter()
+                        .filter_map(|i| i.count()?.text.as_ref())
+                        .map(|q| q.text.to_uppercase())
+                        .collect();
+                    let list: Vec<TagOffer> = found
+                        .into_iter()
+                        .filter(|t| !counted.contains(&t.text.to_uppercase()))
+                        .map(|t| TagOffer {
+                            count: t.count(),
+                            sheets: t.pages(),
+                            text: t.text,
+                            add: true,
+                        })
+                        .collect();
+                    if list.is_empty() {
+                        self.say(format!(
+                            "No tags found that are not counted already. Use Count text to count one by name.{unread}"
+                        ));
+                    } else {
+                        self.say(format!(
+                            "{} tag(s) found. Choose which to count.{unread}",
+                            list.len()
+                        ));
+                        self.offer(Dialog::Tags { list });
+                    }
+                }
                 Msg::Overlaps {
                     generation,
                     skipped,
@@ -1286,6 +1354,7 @@ impl App {
             || self.finding.is_some()
             || self.naming.is_some()
             || self.overlapping.is_some()
+            || self.tagging.is_some()
             || !self.diffing.is_empty()
     }
 
@@ -2114,6 +2183,100 @@ impl App {
         true
     }
 
+    /// Whether the sheets are being searched for tags.
+    pub fn tagging(&self) -> bool {
+        self.tagging.is_some()
+    }
+
+    /// Look through every sheet for text that reads as a tag (`LP-1`, `EF-3`), in the
+    /// background. The user is then offered the list to choose from.
+    pub fn find_tags(&mut self) {
+        if self.job.sheets.is_empty() {
+            self.say("Add drawings first.");
+            return;
+        }
+        if self.tagging.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.tagging = Some(generation);
+        type Task = (PathBuf, usize, Option<Arc<Page>>);
+        let tasks: Vec<Task> = self
+            .job
+            .sheets
+            .iter()
+            .map(|s| {
+                let cached = self.pages.get(&s.id).map(|l| l.page.clone());
+                (s.file.clone(), s.page, cached)
+            })
+            .collect();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut open: HashMap<PathBuf, Option<Document>> = HashMap::new();
+            let mut pages: Vec<Arc<Page>> = Vec::new();
+            let mut skipped = 0;
+            for (file, index, cached) in tasks {
+                let page = cached.or_else(|| {
+                    let doc = open
+                        .entry(file.clone())
+                        .or_insert_with(|| takeoff::open(&file).ok());
+                    let page = takeoff::extract_page(doc.as_ref()?, index).ok()?;
+                    Some(Arc::new(page))
+                });
+                match page {
+                    Some(page) => pages.push(page),
+                    None => skipped += 1,
+                }
+            }
+            let refs: Vec<&Page> = pages.iter().map(AsRef::as_ref).collect();
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                takeoff::text::tags(&refs, TAG_LIMIT)
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(Msg::Tags {
+                generation,
+                skipped,
+                found,
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.say("Looking for tags…");
+    }
+
+    /// Add the ticked tags as count items and count them on every sheet. One undo step.
+    /// Returns how many were added.
+    pub fn add_tags(&mut self, list: &[TagOffer]) -> usize {
+        let picked: Vec<&TagOffer> = list.iter().filter(|t| t.add).collect();
+        if picked.is_empty() {
+            return 0;
+        }
+        let items = self.edit(|job| {
+            let mut items = Vec::new();
+            for t in &picked {
+                let item = job.add_count(&t.text);
+                job.set_text(
+                    item,
+                    TextQuery {
+                        text: t.text.clone(),
+                        whole_word: true,
+                    },
+                )?;
+                items.push(item);
+            }
+            Ok(items)
+        });
+        let Some(items) = items else {
+            return 0;
+        };
+        self.active = items.first().copied();
+        self.start_counts(&items, None);
+        self.say(format!("Counting {} tag(s)…", items.len()));
+        items.len()
+    }
+
     /// Whether sheet numbers are being read.
     pub fn naming(&self) -> bool {
         self.naming.is_some()
@@ -2586,6 +2749,7 @@ impl App {
                 self.finding = None;
                 self.naming = None;
                 self.overlapping = None;
+                self.tagging = None;
                 self.diffs.clear();
                 self.diff_failed.clear();
                 self.tweaking = false;

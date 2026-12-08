@@ -73,6 +73,68 @@ fn occurrences(hay: &[char], needle: &[char], whole_word: bool) -> Vec<(usize, u
     out
 }
 
+/// How far along a line each character starts, as fractions of the line's length: `n + 1`
+/// values from 0 to 1. The line's own font is not known here, so the letters are given the
+/// widths of an ordinary sans-serif, which puts a tag inside a longer line far closer to
+/// where it is than taking every character to be equally wide.
+fn stops(hay: &[char]) -> Vec<f64> {
+    let mut at = Vec::with_capacity(hay.len() + 1);
+    let mut x = 0.0;
+    at.push(x);
+    let mut buf = [0u8; 4];
+    for c in hay {
+        x += pdfcraft_fonts::helvetica_width(c.encode_utf8(&mut buf), 1.0).max(0.1);
+        at.push(x);
+    }
+    let total = x.max(f64::EPSILON);
+    at.iter().map(|v| v / total).collect()
+}
+
+/// The share of a line's box below the baseline and above the capitals. The box runs from the
+/// font's descent to its ascent, which is taller than the lettering of a tag.
+const BELOW: f64 = 0.17;
+const ABOVE: f64 = 0.09;
+/// How much bigger than its lettering a hit's box is, about the lettering's centre.
+const GROW: f64 = 1.1;
+
+/// The part of a line's box that characters `from..to` of it take up, closed in on the
+/// letters: without the room for descenders when there are none, and without the room above
+/// the capitals. Text runs along the longer side of its box; upright text reads left to right
+/// and text on its side reads upwards, as drawings letter it.
+fn part(r: Rect, stops: &[f64], from: usize, to: usize, shown: &[char]) -> Rect {
+    let (a, b) = (stops[from], stops[to]);
+    let hangs = shown.iter().any(|c| {
+        matches!(
+            c,
+            'g' | 'j' | 'p' | 'q' | 'y' | ',' | ';' | '(' | ')' | '[' | ']'
+        )
+    });
+    let below = if hangs { 0.0 } else { BELOW };
+    let (w, h) = (r[2] - r[0], r[3] - r[1]);
+    let tight = if w >= h {
+        [
+            r[0] + w * a,
+            r[1] + h * ABOVE,
+            r[0] + w * b,
+            r[3] - h * below,
+        ]
+    } else {
+        [
+            r[0] + w * ABOVE,
+            r[3] - h * b,
+            r[2] - w * below,
+            r[3] - h * a,
+        ]
+    };
+    // A little room all round, the same on every side, so the box stays centred on the
+    // lettering.
+    let (gx, gy) = (
+        (tight[2] - tight[0]) * (GROW - 1.0) / 2.0,
+        (tight[3] - tight[1]) * (GROW - 1.0) / 2.0,
+    );
+    [tight[0] - gx, tight[1] - gy, tight[2] + gx, tight[3] + gy]
+}
+
 /// Every place the text is written on the page, as hits a count item can hold. Where it is
 /// part of a longer line, the hit is the part of the line's box it takes up.
 pub fn find_text(page: &Page, query: &TextQuery) -> Vec<Hit> {
@@ -80,18 +142,13 @@ pub fn find_text(page: &Page, query: &TextQuery) -> Vec<Hit> {
     let mut out = Vec::new();
     for line in &page.texts {
         let hay: Vec<char> = line.text.chars().collect();
-        for (from, to) in occurrences(&hay, &needle, query.whole_word) {
-            let r = line.rect;
-            let n = hay.len().max(1) as f64;
-            let (a, b) = (from as f64 / n, to as f64 / n);
-            // Text runs along the longer side of its box.
-            let rect = if r[2] - r[0] >= r[3] - r[1] {
-                let w = r[2] - r[0];
-                [r[0] + w * a, r[1], r[0] + w * b, r[3]]
-            } else {
-                let h = r[3] - r[1];
-                [r[0], r[1] + h * a, r[2], r[1] + h * b]
-            };
+        let found = occurrences(&hay, &needle, query.whole_word);
+        if found.is_empty() {
+            continue;
+        }
+        let stops = stops(&hay);
+        for (from, to) in found {
+            let rect = part(line.rect, &stops, from, to, &hay[from..to]);
             out.push(Hit {
                 center: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
                 rect,
@@ -102,6 +159,145 @@ pub fn find_text(page: &Page, query: &TextQuery) -> Vec<Hit> {
             });
         }
     }
+    out
+}
+
+/// A tag written on the drawings, and how often.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Tag {
+    pub text: String,
+    /// How many times it is written on each page given, as counting it would find.
+    pub counts: Vec<usize>,
+}
+
+impl Tag {
+    pub fn count(&self) -> usize {
+        self.counts.iter().sum()
+    }
+
+    /// How many of the pages it is written on.
+    pub fn pages(&self) -> usize {
+        self.counts.iter().filter(|n| **n > 0).count()
+    }
+}
+
+/// What follows a number in a rating or a size rather than in a tag: `120V`, `20A`, `3P`.
+const UNITS: &[&str] = &[
+    "V", "KV", "A", "KA", "MA", "W", "KW", "MW", "VA", "KVA", "MVA", "HP", "HZ", "P", "PH", "AF",
+    "AT", "AWG", "KCMIL", "MCM", "C", "MM", "CM", "M", "FT", "IN", "X", "D", "ST", "ND", "RD",
+    "TH", "AM", "PM", "LB", "LBS", "PSI", "CFM", "GPM", "F",
+];
+
+/// A word with the punctuation around it taken off.
+fn bare(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// Whether a word reads as a tag: capitals and digits, with both, such as `LP-1`, `EF3`,
+/// `81O` or `P-101A`. Ratings and sizes (`120V`, `20A`, `2X4`) are not tags.
+pub fn tag_like(word: &str) -> bool {
+    let c: Vec<char> = word.chars().collect();
+    if !(2..=12).contains(&c.len()) {
+        return false;
+    }
+    let part = |ch: &char| ch.is_ascii_uppercase() || ch.is_ascii_digit();
+    if !c
+        .iter()
+        .all(|ch| part(ch) || matches!(ch, '-' | '.' | '/' | '_'))
+    {
+        return false;
+    }
+    if !c.first().is_some_and(part) || !c.last().is_some_and(part) {
+        return false;
+    }
+    if !c.iter().any(char::is_ascii_uppercase) || !c.iter().any(char::is_ascii_digit) {
+        return false;
+    }
+    // A number, then a unit: a rating. A number, `X`, a number: a size.
+    let number = |ch: &char| ch.is_ascii_digit() || matches!(ch, '.' | '/' | '-');
+    let digits = c.iter().take_while(|ch| number(ch)).count();
+    if digits > 0 {
+        let rest: String = c[digits..].iter().collect();
+        if UNITS.contains(&rest.as_str()) {
+            return false;
+        }
+        if let Some(after) = rest.strip_prefix('X')
+            && !after.is_empty()
+            && after.chars().all(|ch| number(&ch))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// A key that sorts tags as a reader would: `LP-2` before `LP-10`.
+fn natural(s: &str) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let mut letters = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(d) = c.to_digit(10) {
+            let mut n = u64::from(d);
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                n = n.saturating_mul(10).saturating_add(u64::from(d));
+                chars.next();
+            }
+            out.push((std::mem::take(&mut letters), n));
+        } else {
+            letters.push(c);
+        }
+    }
+    if !letters.is_empty() {
+        out.push((letters, 0));
+    }
+    out
+}
+
+/// The tags written on the pages: words that read as tags ([`tag_like`]) and are written on
+/// their own or with a word or two, not in a sentence of notes. At most `limit` of them, the
+/// most frequent, in the order a reader would list them; each with the count that counting it
+/// as whole-tag text gives. A page's own sheet number is not a tag. A suggestion list: what
+/// reads as a tag is a guess.
+pub fn tags(pages: &[&Page], limit: usize) -> Vec<Tag> {
+    /// A line with more words than this is a note, and tags are not looked for in it.
+    const WORDS: usize = 3;
+    let numbers: Vec<String> = pages.iter().filter_map(|p| sheet_number(p)).collect();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for page in pages {
+        for line in &page.texts {
+            if line.text.split(' ').count() > WORDS {
+                continue;
+            }
+            for word in line.text.split(' ').map(bare) {
+                if tag_like(word) && !numbers.iter().any(|n| n == word) {
+                    *seen.entry(word).or_default() += 1;
+                }
+            }
+        }
+    }
+    let mut words: Vec<(&str, usize)> = seen.into_iter().collect();
+    words.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    words.truncate(limit);
+    let mut out: Vec<Tag> = words
+        .into_iter()
+        .map(|(word, _)| {
+            let query = TextQuery {
+                text: word.to_string(),
+                whole_word: true,
+            };
+            Tag {
+                text: word.to_string(),
+                counts: pages.iter().map(|p| find_text(p, &query).len()).collect(),
+            }
+        })
+        .filter(|t| t.count() > 0)
+        .collect();
+    out.sort_by(|a, b| {
+        natural(&a.text)
+            .cmp(&natural(&b.text))
+            .then(a.text.cmp(&b.text))
+    });
     out
 }
 

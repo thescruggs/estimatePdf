@@ -1093,7 +1093,7 @@ mod job {
         // A hit inside a longer line is the part of the line it takes up.
         let part = hits[1].rect;
         let line = page.texts[1].rect;
-        assert!(part[0] == line[0] && part[2] < line[0] + (line[2] - line[0]) / 2.0);
+        assert!((part[0] - line[0]).abs() < 1.5 && part[2] < line[0] + (line[2] - line[0]) / 2.0);
 
         // As a count item.
         let mut job = Job::new();
@@ -1124,6 +1124,83 @@ mod job {
         let bare = three();
         assert_eq!(sheet_number(&bare), None);
         assert!(scale_notes(&bare, Unit::Ft).is_empty());
+    }
+
+    #[test]
+    fn a_text_hit_sits_on_its_letters() {
+        use crate::{job::TextQuery, text::find_text};
+        let page = lettered("");
+        let query = |text: &str| TextQuery {
+            text: text.into(),
+            whole_word: true,
+        };
+        // 8-point capitals on a baseline 250 up a 300-high page: from the baseline (50 down)
+        // to the top of the capitals (about 5.7 above it), not the font's whole height.
+        let own = find_text(&page, &query("LP-1"))[0].rect;
+        // The box is a tenth bigger than the letters and centred on them: they are 18 wide
+        // from 50 across, and their middle is 47.1 down.
+        assert!((50.0..=51.2).contains(&own[3]), "{own:?}");
+        assert!((42.5..=44.3).contains(&own[1]), "{own:?}");
+        assert!(((own[0] + own[2]) / 2.0 - 59.0).abs() < 0.3, "{own:?}");
+        assert!(((own[1] + own[3]) / 2.0 - 47.1).abs() < 0.5, "{own:?}");
+        assert!(((own[2] - own[0]) - 18.0 * 1.1).abs() < 0.3, "{own:?}");
+        // Inside a longer line the box is where the word is, going by letter widths: `AND`
+        // of `LP-1 AND LP-12` starts 19.1 along and ends 36.0 along.
+        let and = find_text(&page, &query("AND"))[0].rect;
+        assert!((and[0] - 169.1).abs() < 1.0, "{and:?}");
+        assert!((and[2] - 186.0).abs() < 1.5, "{and:?}");
+    }
+
+    #[test]
+    fn tags_are_found_without_being_named() {
+        use crate::text::{tag_like, tags};
+        for yes in ["LP-1", "EF3", "81O", "P-101A", "RTU-12", "MH-1.2", "A1"] {
+            assert!(tag_like(yes), "{yes}");
+        }
+        for no in [
+            "LP",
+            "101",
+            "120V",
+            "20A",
+            "3P",
+            "2X4",
+            "1/2",
+            "10kW",
+            "Lp-1",
+            "-A1",
+            "A",
+            "3/4C",
+            "AVERYLONGTAG-12345",
+        ] {
+            assert!(!tag_like(no), "{no}");
+        }
+        // A note is not searched for tags; what it mentions is still counted with the tag.
+        let page = lettered(
+            "BT /F1 6 Tf 1 0 0 1 50 200 Tm (FEED M-2 AND X-9 FROM THE PANEL) Tj ET\n\
+             BT /F1 6 Tf 1 0 0 1 50 190 Tm (120V) Tj ET\n\
+             BT /F1 6 Tf 1 0 0 1 90 190 Tm ((LP-2),) Tj ET\n\
+             BT /F1 6 Tf 1 0 0 1 150 190 Tm (LP-10) Tj ET\n",
+        );
+        let found = tags(&[&page, &page], 50);
+        let list: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|t| (t.text.as_str(), t.count(), t.pages()))
+            .collect();
+        // The sheet number E-101 is not a tag, nor is the rating; LP-2 sorts before LP-10.
+        assert_eq!(
+            list,
+            vec![
+                ("LP-1", 6, 2),
+                ("LP-2", 2, 2),
+                ("LP-10", 2, 2),
+                ("LP-12", 2, 2),
+                ("M-2", 4, 2),
+            ]
+        );
+        // Only the most frequent are kept when there are too many.
+        let few = tags(&[&page], 1);
+        let names: Vec<&str> = few.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(names, vec!["LP-1"]);
     }
 
     #[test]
