@@ -23,6 +23,7 @@ pub mod columns;
 pub mod discover;
 pub mod extract;
 pub mod grid;
+mod ink;
 pub mod job;
 pub mod markup;
 pub mod revise;

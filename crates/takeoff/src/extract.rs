@@ -905,7 +905,7 @@ pub fn extract_page(doc: &Document, index: usize) -> Result<Page> {
         };
         walker.contents(contents, resources, gs, 0);
     }
-    walker.page.texts = crate::text::lines(doc, index, &base);
+    walker.page.texts = crate::text::lines(doc, index, &base, w * unit, h * unit);
     let mut page = walker.page;
     // What the sheet doesn't show is not taken off: linework wholly outside the page (cropped
     // away), and layers the drawing has switched off.

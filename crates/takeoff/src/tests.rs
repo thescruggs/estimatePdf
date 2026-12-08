@@ -1134,21 +1134,37 @@ mod job {
             text: text.into(),
             whole_word: true,
         };
-        // 8-point capitals on a baseline 250 up a 300-high page: from the baseline (50 down)
-        // to the top of the capitals (about 5.7 above it), not the font's whole height.
+        // 8-point capitals on a baseline 250 up a 300-high page: the box is the ink of the
+        // letters as drawn, from the baseline (50 down) to the top of the capitals (5.74
+        // above it), and from the stem of the L to the end of the 1.
         let own = find_text(&page, &query("LP-1"))[0].rect;
-        // The box is a tenth bigger than the letters and centred on them: they are 18 wide
-        // from 50 across, and their middle is 47.1 down.
-        assert!((50.0..=51.2).contains(&own[3]), "{own:?}");
-        assert!((42.5..=44.3).contains(&own[1]), "{own:?}");
-        assert!(((own[0] + own[2]) / 2.0 - 59.0).abs() < 0.3, "{own:?}");
-        assert!(((own[1] + own[3]) / 2.0 - 47.1).abs() < 0.5, "{own:?}");
-        assert!(((own[2] - own[0]) - 18.0 * 1.1).abs() < 0.3, "{own:?}");
-        // Inside a longer line the box is where the word is, going by letter widths: `AND`
-        // of `LP-1 AND LP-12` starts 19.1 along and ends 36.0 along.
+        assert!((own[3] - 50.0).abs() < 0.1, "{own:?}");
+        assert!((own[1] - 44.26).abs() < 0.1, "{own:?}");
+        assert!((50.0..=51.0).contains(&own[0]), "{own:?}");
+        assert!((64.5..=66.5).contains(&own[2]), "{own:?}");
+        // Inside a longer line the box is the ink of that word alone: `AND` of
+        // `LP-1 AND LP-12` starts 19.1 along and is 16.9 wide.
         let and = find_text(&page, &query("AND"))[0].rect;
-        assert!((and[0] - 169.1).abs() < 1.0, "{and:?}");
-        assert!((and[2] - 186.0).abs() < 1.5, "{and:?}");
+        assert!((and[0] - 169.1).abs() < 0.5, "{and:?}");
+        assert!((and[2] - 186.0).abs() < 0.5, "{and:?}");
+        assert!((and[1] - 44.26).abs() < 0.1 && (and[3] - 50.0).abs() < 0.1);
+
+        // A font that says its letters are far wider than they are drawn gives a line box
+        // that is far too long. The highlight is still the ink.
+        let mut long = page.clone();
+        long.texts[0].rect[2] += 80.0;
+        long.texts[0].rect[1] -= 6.0;
+        assert_eq!(find_text(&long, &query("LP-1"))[0].rect, own);
+        // Where the ink could not be read, the box is worked out from the line's: closed in
+        // on the capitals, and centred on them.
+        let mut blind = page.clone();
+        blind.texts[0].ink.clear();
+        let guess = find_text(&blind, &query("LP-1"))[0].rect;
+        assert!(
+            ((guess[1] + guess[3]) / 2.0 - 47.1).abs() < 0.5,
+            "{guess:?}"
+        );
+        assert!(guess[3] - guess[1] < 8.0, "{guess:?}");
     }
 
     #[test]

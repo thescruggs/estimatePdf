@@ -24,23 +24,78 @@ const MAX_LINES: usize = 200_000;
 pub struct Text {
     pub text: String,
     pub rect: Rect,
+    /// The box of the ink of each character of `text` that is not a space, in order, read
+    /// from the letters' outlines. Empty when they could not be told (see [`crate::ink`]).
+    #[serde(skip)]
+    pub ink: Vec<[f32; 4]>,
 }
 
 /// The lines of text on a page, in display space. A page whose text can't be read has none.
-pub(crate) fn lines(doc: &Document, index: usize, base: &Matrix) -> Vec<Text> {
+pub(crate) fn lines(
+    doc: &Document,
+    index: usize,
+    base: &Matrix,
+    width: f64,
+    height: f64,
+) -> Vec<Text> {
     let Ok(lines) = pdfcraft_edit::text::text_lines(doc, index) else {
         return Vec::new();
     };
-    lines
+    let mut lines: Vec<Text> = lines
         .into_iter()
         .filter(|l| l.rect.iter().all(|v| v.is_finite()))
         .take(MAX_LINES)
         .map(|l| Text {
             text: l.text.split_whitespace().collect::<Vec<_>>().join(" "),
             rect: base.bbox(l.rect),
+            ink: Vec::new(),
         })
         .filter(|t| !t.text.is_empty())
-        .collect()
+        .collect();
+    if !lines.is_empty() {
+        inked(&mut lines, &crate::ink::letters(doc, index, width, height));
+    }
+    lines
+}
+
+/// Give each line the ink of its letters. Lines and letters are both in the order the page
+/// draws them, so each line's letters are looked for after the line before's: the next run of
+/// letters that spells it and lies where the line is. A line whose letters aren't found (drawn
+/// in a font without outlines, or read differently by the two readers) keeps none.
+fn inked(lines: &mut [Text], letters: &[crate::ink::Letter]) {
+    /// How many letters may be looked at in all: a page where nothing matches is given up on.
+    const BUDGET: usize = 20_000_000;
+    let mut spent = 0;
+    let mut from = 0;
+    for line in lines.iter_mut() {
+        let want: Vec<char> = line.text.chars().filter(|c| !c.is_whitespace()).collect();
+        if want.is_empty() || want.len() > letters.len() {
+            continue;
+        }
+        let r = line.rect;
+        let near = |l: &crate::ink::Letter| {
+            let (x, y) = (
+                f64::from(l.rect[0] + l.rect[2]) / 2.0,
+                f64::from(l.rect[1] + l.rect[3]) / 2.0,
+            );
+            crate::in_rect([x, y], r, 2.0)
+        };
+        let mut at = from;
+        while at + want.len() <= letters.len() && spent < BUDGET {
+            spent += 1;
+            let run = &letters[at..at + want.len()];
+            // The first letter is where the line starts, whatever the font says of the rest.
+            if run[0].ch == want[0]
+                && near(&run[0])
+                && run.iter().zip(&want).all(|(l, c)| l.ch == *c)
+            {
+                line.ink = run.iter().map(|l| l.rect).collect();
+                from = at + want.len();
+                break;
+            }
+            at += 1;
+        }
+    }
 }
 
 fn word_char(c: char) -> bool {
@@ -101,7 +156,21 @@ const GROW: f64 = 1.1;
 /// letters: without the room for descenders when there are none, and without the room above
 /// the capitals. Text runs along the longer side of its box; upright text reads left to right
 /// and text on its side reads upwards, as drawings letter it.
-fn part(r: Rect, stops: &[f64], from: usize, to: usize, shown: &[char]) -> Rect {
+fn part(line: &Text, hay: &[char], stops: &[f64], from: usize, to: usize) -> Rect {
+    // The ink of those characters, where the page's letters were read: the box is then what
+    // is drawn, whatever the font says of its size.
+    let solid = |upto: usize| hay[..upto].iter().filter(|c| !c.is_whitespace()).count();
+    if line.ink.len() == solid(hay.len())
+        && let Some(r) = crate::rect_of(line.ink[solid(from)..solid(to)].iter().flat_map(|r| {
+            [
+                [f64::from(r[0]), f64::from(r[1])],
+                [f64::from(r[2]), f64::from(r[3])],
+            ]
+        }))
+    {
+        return r;
+    }
+    let (r, shown) = (line.rect, &hay[from..to]);
     let (a, b) = (stops[from], stops[to]);
     let hangs = shown.iter().any(|c| {
         matches!(
@@ -148,7 +217,7 @@ pub fn find_text(page: &Page, query: &TextQuery) -> Vec<Hit> {
         }
         let stops = stops(&hay);
         for (from, to) in found {
-            let rect = part(line.rect, &stops, from, to, &hay[from..to]);
+            let rect = part(line, &hay, &stops, from, to);
             out.push(Hit {
                 center: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
                 rect,
@@ -381,6 +450,7 @@ pub fn scale_notes(page: &Page, unit: Unit) -> Vec<String> {
         let t = &Text {
             text: plain,
             rect: t.rect,
+            ink: Vec::new(),
         };
         let upper = t.text.to_uppercase();
         let candidate = match upper.find("SCALE") {

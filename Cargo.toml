@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -15,6 +15,10 @@ pdfcraft-content = { path = "../storytold/pdfcraft/crates/content" }
 pdfcraft-model = { path = "../storytold/pdfcraft/crates/model" }
 pdfcraft-edit = { path = "../storytold/pdfcraft/crates/edit" }
 pdfcraft-fonts = { path = "../storytold/pdfcraft/crates/fonts" }
+# The interpreter PdfCraft renders with (its patched copy, see [patch] below): the takeoff
+# reads the outlines of lettering through it, to box a counted tag on its ink.
+hayro = "0.7.1"
+kurbo = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
