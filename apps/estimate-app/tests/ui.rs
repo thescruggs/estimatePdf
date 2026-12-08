@@ -444,6 +444,58 @@ fn count_correct_calibrate_and_measure() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Zoomed in, the sheet is drawn sharply from tiles that stay while it is panned.
+#[test]
+fn sharp_tiles_are_kept_while_panning() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ui-tiles-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("E-101.pdf");
+    std::fs::write(&pdf, drawing()).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&[pdf]);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    // Fitted to the window, the whole-page render is enough.
+    assert!(!h.state().view.sharp());
+    assert_eq!(h.state().view.tiles().0, 0);
+
+    // Zoomed in: the view, and a tile further each way, are rendered at that zoom.
+    let centre = h.state().view.rect.center();
+    h.state_mut().view.zoom_about(centre, 8.0);
+    settle(&mut h, "the sharp tiles", |a| {
+        a.view.sharp() && !a.view.tiles().1
+    });
+    let held = h.state().view.tiles().0;
+    assert!(held >= 4, "{held}");
+
+    // Panning shows what is already there: sharp on the very next frame, nothing rendered again.
+    for _ in 0..10 {
+        h.state_mut().view.offset += egui::vec2(-45.0, -30.0);
+        h.run_steps(1);
+        assert!(h.state().view.sharp());
+    }
+    settle(&mut h, "the tiles ahead", |a| !a.view.tiles().1);
+    assert!(h.state().view.tiles().0 >= held);
+
+    // A dark sheet is drawn again, and comes back sharp.
+    h.state_mut().set_dark(true);
+    h.run_steps(1);
+    assert!(!h.state().view.sharp());
+    settle(&mut h, "the dark tiles", |a| a.view.sharp());
+
+    // Zoomed back out, the tiles are let go.
+    h.state_mut().view.fit();
+    settle(&mut h, "the fitted sheet", |a| a.view.tiles().0 == 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn polygons_regions_text_and_revisions() {
     let dir = std::env::temp_dir().join(format!("takeoff-ui2-{}", std::process::id()));

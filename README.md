@@ -10,7 +10,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.4. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.5. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -50,7 +50,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.4-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.5-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -59,15 +59,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\StubUp\takeoff-0.1.0-alpha.4-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.5-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.4-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.4-linux-x64
+tar -xzf takeoff-0.1.0-alpha.5-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.5-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -428,8 +428,9 @@ scale. A picked run follows touching ends and tees but not crossings.
   sheet, lines up to about 0.7 in) that repeat, and offers at most 60. It has only been tried on
   one sample; expect it to need tuning on real drawing sets.
 - **Marks added by hand are not matched to linework.** They are counted where you put them.
-- **Whole PDFs are held in memory** while open, and each page is shown from one render of the
-  visible area; very large sets and extreme zoom on E-size sheets are untested.
+- **Whole PDFs are held in memory** while open. A zoomed-in sheet is drawn from sharp tiles
+  that are kept while you pan (up to about 250 MB of them); very large sets and extreme zoom on
+  E-size sheets are untested.
 - **Drops and risers are allowances you type**, per run or per counted symbol, not read from
   the drawing.
 - **Conduit size from text tags** (`3/4"C`) is not read; sizes are told apart by style or layer.

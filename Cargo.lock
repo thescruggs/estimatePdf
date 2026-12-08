@@ -1320,7 +1320,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "estimate-app"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "eframe",
  "egui",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-cli"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "clap",
  "serde",
@@ -3663,7 +3663,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "pdfcraft-content",
  "pdfcraft-cos",

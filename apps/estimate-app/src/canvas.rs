@@ -4,35 +4,57 @@ use egui::{
     Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Sense, Shape, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
-use pdfcraft_render::{RenderRequest, RequestKind, Tile};
+use std::collections::{HashMap, HashSet};
+
+use pdfcraft_render::{RenderConfig, RenderPool, RenderRequest, RequestKind, Tile};
 use takeoff::{
     Point,
     job::{ItemKind, Outline, RegionKind, path_length},
     snap::{Snap, SnapKind},
 };
 
-use crate::{App, Mode, Tool, fmt_length, fmt_quantity, outline};
+use crate::{App, Lane, Mode, Tool, fmt_length, fmt_quantity, outline};
 
 /// The whole page at a modest resolution; shown at once and under the sharp detail.
 const BASE_TAG: u64 = 1;
 /// The base raster's longer side, in pixels.
 const BASE_SIDE: f32 = 2600.0;
-/// How long the view must rest before the visible part is rendered sharply.
+/// How long the zoom must rest before the sheet is rendered sharply at it.
 const SETTLE: f64 = 0.12;
+/// The side of a sharp tile, in pixels. A render costs much the same whatever its size (reading
+/// the page is most of it), so tiles are large: few renders cover the view.
+const TILE: u32 = 1536;
+/// Sharp tiles kept per sheet, at most (four bytes a pixel: about 250 MB of textures).
+const TILE_LIMIT: usize = 27;
+/// Tiles taken in per frame, so a burst of finished ones doesn't make a frame late.
+const TILES_PER_FRAME: usize = 3;
+
+/// The sheet rendered sharply at one zoom, as a grid of tiles kept while the view moves.
+struct Level {
+    /// The tag of this level's render requests.
+    tag: u64,
+    /// Pixels per PDF point.
+    scale: f32,
+    /// By (column, row): the tile and the part of the page it covers (page points).
+    tiles: HashMap<(u32, u32), (TextureHandle, egui::Rect)>,
+    /// Tiles that could not be rendered, and are not asked for again.
+    failed: HashSet<(u32, u32)>,
+}
 
 #[derive(Default)]
 struct Raster {
     base: Option<TextureHandle>,
     base_asked: bool,
-    /// The sharp render of part of the page, and the part it covers (page points).
-    detail: Option<(TextureHandle, egui::Rect)>,
-    /// Counts the detail requests; the newest one's tag is `BASE_TAG + detail_tag`.
-    detail_tag: u64,
-    detail_pending: bool,
-    /// The view the detail was last asked for.
-    detail_for: Option<(f32, Vec2, Vec2)>,
-    last_view: Option<(f32, Vec2, Vec2)>,
-    moved_at: f64,
+    /// The sharp tiles at the zoom the view last rested at.
+    level: Option<Level>,
+    /// The level before, shown under the current one until that covers the view.
+    stale: Option<Level>,
+    /// Every tile in view is drawn at the current zoom.
+    sharp: bool,
+    /// Tiles are being rendered or taken in.
+    waiting: bool,
+    zoom_seen: Option<f32>,
+    zoomed_at: f64,
     error: Option<String>,
 }
 
@@ -46,6 +68,8 @@ pub struct View {
     pub rect: egui::Rect,
     fit: bool,
     raster: Raster,
+    /// The tag of the newest level of sharp tiles; never reused, so late renders are told apart.
+    level_tag: u64,
     drag_from: Option<Point>,
     /// Where the pointer is on the page, after snapping.
     pub hover: Option<Snap>,
@@ -61,6 +85,7 @@ impl Default for View {
             rect: egui::Rect::ZERO,
             fit: true,
             raster: Raster::default(),
+            level_tag: BASE_TAG,
             drag_from: None,
             hover: None,
             pressed: false,
@@ -113,7 +138,13 @@ impl View {
 
     /// Whether the visible part has been rendered at the current zoom.
     pub fn sharp(&self) -> bool {
-        self.raster.detail.is_some() && !self.raster.detail_pending
+        self.raster.sharp
+    }
+
+    /// How many sharp tiles are held, and whether more are being rendered.
+    pub fn tiles(&self) -> (usize, bool) {
+        let held = self.raster.level.as_ref().map_or(0, |l| l.tiles.len());
+        (held, self.raster.waiting)
     }
 }
 
@@ -401,14 +432,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     } else if let Some(e) = &app.view.raster.error {
         message(&painter, rect, &format!("Couldn't draw this sheet: {e}"));
     }
-    if let Some((tex, part)) = &app.view.raster.detail {
-        let on_screen = egui::Rect::from_min_max(
-            app.view
-                .to_screen([f64::from(part.min.x), f64::from(part.min.y)]),
-            app.view
-                .to_screen([f64::from(part.max.x), f64::from(part.max.y)]),
-        );
-        painter.image(tex.id(), on_screen, uv, Color32::WHITE);
+    // Sharp tiles over it. At their own zoom they are set on whole pixels, so they show exactly
+    // as rendered and meet without a seam.
+    let ppp = ui.ctx().pixels_per_point();
+    let whole = ((page_rect.min.to_vec2() * ppp).round() / ppp).to_pos2();
+    for level in [&app.view.raster.stale, &app.view.raster.level]
+        .into_iter()
+        .flatten()
+    {
+        let scale = app.view.zoom * ppp;
+        let exact = (level.scale - scale).abs() <= level.scale * 1e-5;
+        let origin = if exact { whole } else { page_rect.min };
+        for (tex, part) in level.tiles.values() {
+            let on_screen = egui::Rect::from_min_max(
+                origin + part.min.to_vec2() * app.view.zoom,
+                origin + part.max.to_vec2() * app.view.zoom,
+            );
+            if on_screen.intersects(rect) {
+                painter.image(tex.id(), on_screen, uv, Color32::WHITE);
+            }
+        }
     }
 
     // ---- pointer ----
@@ -649,119 +692,224 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
     let Some((file, index)) = app.job.sheet(sheet).map(|s| (s.file.clone(), s.page)) else {
         return;
     };
-    let Some(doc) = app.docs.get(&file) else {
+    // Only the drawing on screen keeps tile renderers.
+    for (other, doc) in &mut app.docs {
+        if *other != file {
+            doc.lanes.clear();
+        }
+    }
+    let Some(doc) = app.docs.get_mut(&file) else {
         return;
     };
     let dark = app.dark;
     let view = &mut app.view;
     let ctx = ui.ctx();
-    while let Some(r) = doc.pool.try_recv() {
-        if r.request.page != index {
-            continue;
-        }
-        let is_base = r.request.tag == BASE_TAG;
-        if !is_base && r.request.tag != BASE_TAG + view.raster.detail_tag {
-            continue;
-        }
-        if !is_base {
-            view.raster.detail_pending = false;
-        }
-        if let Some(e) = r.error {
-            if is_base {
-                view.raster.error = Some(e);
-            }
-            continue;
-        }
+    let limit = ctx.input(|i| i.max_texture_side);
+    let texture = |r: &pdfcraft_render::RenderedPage, name: &str| -> Option<TextureHandle> {
         let (w, h) = (r.width as usize, r.height as usize);
-        let limit = ctx.input(|i| i.max_texture_side);
         if w == 0 || h == 0 || w > limit || h > limit || r.rgba.len() != w * h * 4 {
-            continue;
+            return None;
         }
         let image = if dark {
-            let mut pixels = r.rgba.to_vec();
+            let mut pixels = r.rgba.clone();
             darken(&mut pixels);
             egui::ColorImage::from_rgba_premultiplied([w, h], &pixels)
         } else {
             egui::ColorImage::from_rgba_premultiplied([w, h], &r.rgba)
         };
-        if is_base {
-            view.raster.base = Some(ctx.load_texture("sheet", image, TextureOptions::LINEAR));
-        } else if let Some(t) = r.request.tile {
-            let s = r.request.scale;
-            let min = pos2(t.x as f32 / s, t.y as f32 / s);
-            let part = egui::Rect::from_min_size(min, vec2(w as f32, h as f32) / s);
-            view.raster.detail = Some((
-                ctx.load_texture("sheet-detail", image, TextureOptions::LINEAR),
-                part,
-            ));
+        Some(ctx.load_texture(name, image, TextureOptions::LINEAR))
+    };
+
+    // ---- the whole page, modestly ----
+    while let Some(r) = doc.pool.try_recv() {
+        if r.request.page != index || r.request.tag != BASE_TAG {
+            continue;
+        }
+        if let Some(e) = r.error {
+            view.raster.error = Some(e);
+        } else if let Some(t) = texture(&r, "sheet") {
+            view.raster.base = Some(t);
+        }
+    }
+    // A texture larger than the graphics card allows can't be shown at all.
+    let max_side = limit.clamp(256, 4096) as u32;
+    let base_scale = ((BASE_SIDE.min(max_side as f32) - 1.0) / size.x.max(size.y)).min(4.0);
+    if !view.raster.base_asked {
+        view.raster.base_asked = true;
+        doc.pool.set_queue(vec![RenderRequest {
+            page: index,
+            kind: RequestKind::Pixels,
+            tile: None,
+            scale: base_scale,
+            tag: BASE_TAG,
+        }]);
+    }
+
+    // ---- sharp tiles ----
+    let tile = TILE.min(max_side);
+    // Finished tiles first: a renderer is free again whatever became of its tile.
+    let mut taken = 0;
+    for lane in &mut doc.lanes {
+        if taken >= TILES_PER_FRAME {
+            break;
+        }
+        let Some(r) = lane.pool.try_recv() else {
+            continue;
+        };
+        lane.job = None;
+        taken += 1;
+        let (Some(level), Some(t)) = (&mut view.raster.level, r.request.tile) else {
+            continue;
+        };
+        if r.request.tag != level.tag || r.request.page != index {
+            continue;
+        }
+        let key = (t.x / tile, t.y / tile);
+        match texture(&r, "sheet-tile") {
+            Some(tex) if r.error.is_none() => {
+                let s = level.scale;
+                let part = egui::Rect::from_min_size(
+                    pos2(t.x as f32 / s, t.y as f32 / s),
+                    vec2(r.width as f32, r.height as f32) / s,
+                );
+                level.tiles.insert(key, (tex, part));
+            }
+            _ => {
+                level.failed.insert(key);
+            }
         }
     }
 
-    // A texture larger than the graphics card allows can't be shown at all.
-    let max_side = ctx.input(|i| i.max_texture_side).clamp(256, 4096) as u32;
-    let base_scale = ((BASE_SIDE.min(max_side as f32) - 1.0) / size.x.max(size.y)).min(4.0);
-    let base_request = RenderRequest {
-        page: index,
-        kind: RequestKind::Pixels,
-        tile: None,
-        scale: base_scale,
-        tag: BASE_TAG,
-    };
-    let mut queue: Vec<RenderRequest> = Vec::new();
-    if !view.raster.base_asked {
-        view.raster.base_asked = true;
-        queue.push(base_request);
-    }
-
-    // The visible part, sharply, once the view has come to rest.
-    let wanted = view.zoom * ctx.pixels_per_point();
+    let wanted = (view.zoom * ctx.pixels_per_point()).min(400.0);
     let now = ctx.input(|i| i.time);
-    let key = (view.zoom, view.offset, view.rect.size());
-    if view.raster.last_view != Some(key) {
-        view.raster.last_view = Some(key);
-        view.raster.moved_at = now;
+    if view.raster.zoom_seen != Some(view.zoom) {
+        view.raster.zoom_seen = Some(view.zoom);
+        view.raster.zoomed_at = now;
     }
-    let resting = now - view.raster.moved_at >= SETTLE;
-    if wanted > base_scale * 1.15 && view.raster.detail_for != Some(key) {
-        if resting {
-            let s = wanted.min(400.0);
-            let x0 = (-view.offset.x / view.zoom).clamp(0.0, size.x);
-            let y0 = (-view.offset.y / view.zoom).clamp(0.0, size.y);
-            let x1 = ((view.rect.width() - view.offset.x) / view.zoom).clamp(0.0, size.x);
-            let y1 = ((view.rect.height() - view.offset.y) / view.zoom).clamp(0.0, size.y);
-            view.raster.detail_for = Some(key);
-            if x1 - x0 > 0.5 && y1 - y0 > 0.5 {
-                let tile = Tile {
-                    x: (x0 * s).floor() as u32,
-                    y: (y0 * s).floor() as u32,
-                    w: (((x1 - x0) * s).ceil() as u32 + 1).min(max_side),
-                    h: (((y1 - y0) * s).ceil() as u32 + 1).min(max_side),
-                };
-                view.raster.detail_tag += 1;
-                view.raster.detail_pending = true;
-                queue.insert(
-                    0,
-                    RenderRequest {
-                        page: index,
-                        kind: RequestKind::Pixels,
-                        tile: Some(tile),
-                        scale: s,
-                        tag: BASE_TAG + view.raster.detail_tag,
-                    },
-                );
-                if view.raster.base.is_none() && !queue.contains(&base_request) {
-                    queue.push(base_request);
-                }
+    view.raster.sharp = false;
+    if wanted <= base_scale * 1.15 {
+        // The whole-page render is sharp enough here.
+        view.raster.level = None;
+        view.raster.stale = None;
+    } else if view.raster.level.as_ref().is_none_or(|l| l.scale != wanted) {
+        // A new zoom: start its level once the zooming stops, and show the old one meanwhile.
+        if now - view.raster.zoomed_at >= SETTLE {
+            if let Some(old) = view.raster.level.take()
+                && !old.tiles.is_empty()
+            {
+                view.raster.stale = Some(old);
             }
+            view.level_tag += 1;
+            view.raster.level = Some(Level {
+                tag: view.level_tag,
+                scale: wanted,
+                tiles: HashMap::new(),
+                failed: HashSet::new(),
+            });
         } else {
             ctx.request_repaint_after_secs(SETTLE as f32);
         }
     }
-    if !queue.is_empty() {
-        doc.pool.set_queue(queue);
+
+    let mut waiting = taken >= TILES_PER_FRAME;
+    if let Some(level) = &mut view.raster.level
+        && level.scale == wanted
+    {
+        let s = level.scale;
+        // The page and the part of it in view, in this level's pixels.
+        let page = [(size.x * s).ceil().max(1.0), (size.y * s).ceil().max(1.0)];
+        let lo = [
+            -view.offset.x / view.zoom * s,
+            -view.offset.y / view.zoom * s,
+        ];
+        let hi = [
+            (view.rect.width() - view.offset.x) / view.zoom * s,
+            (view.rect.height() - view.offset.y) / view.zoom * s,
+        ];
+        let in_view = (0..2).all(|i| hi[i] > 0.0 && lo[i] < page[i]);
+        if in_view {
+            let last = [0, 1].map(|i| (page[i] as u32 - 1) / tile);
+            let first = [0, 1].map(|i| (lo[i].max(0.0) as u32 / tile).min(last[i]));
+            let end = [0, 1].map(|i| ((hi[i].max(1.0) as u32 - 1) / tile).min(last[i]));
+            let seen = |x: u32, y: u32| {
+                (first[0]..=end[0]).contains(&x) && (first[1]..=end[1]).contains(&y)
+            };
+            let centre = [0, 1].map(|i| (lo[i] + hi[i]) / 2.0 / tile as f32 - 0.5);
+            let far = |x: u32, y: u32| {
+                let (dx, dy) = (x as f32 - centre[0], y as f32 - centre[1]);
+                dx * dx + dy * dy
+            };
+            // What is in view, and one tile further each way so that panning finds it drawn.
+            let mut missing: Vec<(bool, f32, u32, u32)> = Vec::new();
+            let mut sharp = true;
+            for y in first[1].saturating_sub(1)..=(end[1] + 1).min(last[1]) {
+                for x in first[0].saturating_sub(1)..=(end[0] + 1).min(last[0]) {
+                    if level.tiles.contains_key(&(x, y)) || level.failed.contains(&(x, y)) {
+                        continue;
+                    }
+                    sharp &= !seen(x, y);
+                    if !doc.lanes.iter().any(|l| l.job == Some((level.tag, x, y))) {
+                        missing.push((!seen(x, y), far(x, y), x, y));
+                    }
+                }
+            }
+            view.raster.sharp = sharp;
+            if sharp {
+                view.raster.stale = None;
+            }
+            if !missing.is_empty() && doc.lanes.is_empty() {
+                let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+                for _ in 0..threads.saturating_sub(2).clamp(2, 8) {
+                    doc.lanes.push(Lane {
+                        pool: RenderPool::new(doc.bytes.clone(), 1, RenderConfig::default()),
+                        job: None,
+                    });
+                }
+            }
+            missing.sort_by(|a, b| {
+                (a.0, a.1)
+                    .partial_cmp(&(b.0, b.1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut missing = missing.into_iter();
+            for lane in doc.lanes.iter_mut().filter(|l| l.job.is_none()) {
+                let Some((_, _, x, y)) = missing.next() else {
+                    break;
+                };
+                let (px, py) = (x * tile, y * tile);
+                lane.job = Some((level.tag, x, y));
+                lane.pool.set_queue(vec![RenderRequest {
+                    page: index,
+                    kind: RequestKind::Pixels,
+                    tile: Some(Tile {
+                        x: px,
+                        y: py,
+                        w: tile.min(page[0] as u32 - px),
+                        h: tile.min(page[1] as u32 - py),
+                    }),
+                    scale: s,
+                    tag: level.tag,
+                }]);
+            }
+            waiting |= doc
+                .lanes
+                .iter()
+                .any(|l| l.job.is_some_and(|j| j.0 == level.tag));
+            // Keep the nearest tiles when there are too many.
+            if level.tiles.len() > TILE_LIMIT {
+                let mut keys: Vec<(u32, u32)> = level.tiles.keys().copied().collect();
+                keys.sort_by(|a, b| far(b.0, b.1).total_cmp(&far(a.0, a.1)));
+                for key in keys.into_iter().take(level.tiles.len() - TILE_LIMIT) {
+                    if !seen(key.0, key.1) {
+                        level.tiles.remove(&key);
+                    }
+                }
+            }
+        }
     }
-    if view.raster.base.is_none() && view.raster.error.is_none() || view.raster.detail_pending {
-        ctx.request_repaint_after_secs(0.04);
+    view.raster.waiting = waiting;
+    if view.raster.base.is_none() && view.raster.error.is_none() || waiting {
+        ctx.request_repaint_after_secs(0.016);
     }
 }
 

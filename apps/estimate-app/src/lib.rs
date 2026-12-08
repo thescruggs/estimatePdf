@@ -477,6 +477,15 @@ enum Search {
 struct Doc {
     pool: RenderPool,
     bytes: Arc<Vec<u8>>,
+    /// Renderers for the sharp tiles of the sheet on screen, one thread each; started when the
+    /// first tile is wanted and let go when another drawing is shown.
+    lanes: Vec<Lane>,
+}
+
+/// One tile renderer and the tile it is busy with: (level tag, column, row).
+struct Lane {
+    pool: RenderPool,
+    job: Option<(u64, u32, u32)>,
 }
 
 enum Msg {
@@ -854,7 +863,14 @@ impl App {
         if !self.docs.contains_key(file) {
             let bytes = Arc::new(takeoff::read(file).map_err(|e| e.to_string())?);
             let pool = RenderPool::new(bytes.clone(), 2, RenderConfig::default());
-            self.docs.insert(file.to_path_buf(), Doc { pool, bytes });
+            self.docs.insert(
+                file.to_path_buf(),
+                Doc {
+                    pool,
+                    bytes,
+                    lanes: Vec::new(),
+                },
+            );
         }
         self.docs
             .get(file)
