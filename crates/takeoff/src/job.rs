@@ -946,6 +946,18 @@ impl Job {
         !only || inside
     }
 
+    /// How many found symbols and tags, of every count item, are counted inside a box on a
+    /// sheet: what a "don't count here" region drawn there would take out.
+    pub fn counted_inside(&self, sheet: u64, rect: Rect) -> usize {
+        self.items
+            .iter()
+            .filter_map(Item::count)
+            .flat_map(|c| &c.marks)
+            .filter(|m| m.sheet == sheet && m.auto && crate::in_rect(m.at, rect, 0.0))
+            .filter(|m| self.counts(m))
+            .count()
+    }
+
     /// Whether a mark is in the count: not removed by hand, and for a found hit, in a place
     /// that is counted. A mark added by hand always counts.
     pub fn counts(&self, mark: &Mark) -> bool {

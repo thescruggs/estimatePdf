@@ -43,6 +43,17 @@ enum Command {
     Svg(Svg),
     /// Print the quantities of a takeoff saved by the viewer (estimate-app).
     Report(Report),
+    /// List the column lines read from each page, and the parts two pages both show.
+    Grids(Grids),
+}
+
+#[derive(Args)]
+struct Grids {
+    /// PDF drawings.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -293,6 +304,91 @@ fn each_page(files: &[PathBuf], mut f: impl FnMut(&Path, &Page) -> Res<()>) -> R
             }
             f(file, &page)?;
         }
+    }
+    Ok(())
+}
+
+/// The column lines of every page, and where a later page shows what an earlier one does.
+fn grids(args: &Grids) -> Res<()> {
+    use takeoff::columns::{GridLine, Gridded, columns, duplicates};
+    let mut pages: Vec<(String, Vec<GridLine>)> = Vec::new();
+    each_page(&args.files, |file, page| {
+        let name = format!("{} p{}", file.display(), page.index + 1);
+        pages.push((name, columns(page)));
+        Ok(())
+    })?;
+    let gridded: Vec<Gridded> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, (_, lines))| Gridded {
+            sheet: i as u64,
+            zone: "",
+            lines,
+        })
+        .collect();
+    let found = duplicates(&gridded);
+    if args.json {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            pages: Vec<(&'a str, &'a [GridLine])>,
+            overlaps: &'a [takeoff::columns::Duplicate],
+        }
+        let out = Out {
+            pages: pages
+                .iter()
+                .map(|(n, l)| (n.as_str(), l.as_slice()))
+                .collect(),
+            overlaps: &found,
+        };
+        return print_json(&out);
+    }
+    for (name, lines) in &pages {
+        if lines.is_empty() {
+            println!("{name}: no column lines read");
+            continue;
+        }
+        let list = |vertical: bool| -> String {
+            let labels: Vec<String> = lines
+                .iter()
+                .filter(|l| l.vertical == vertical)
+                .map(|l| format!("{} @{:.0}", l.label, l.at))
+                .collect();
+            if labels.is_empty() {
+                "none".to_string()
+            } else {
+                labels.join(", ")
+            }
+        };
+        println!(
+            "{name}:\n  across (x): {}\n  down (y): {}",
+            list(true),
+            list(false)
+        );
+    }
+    for d in &found {
+        let o = &d.overlap;
+        let r = d.rect;
+        println!(
+            "{} shows grids {}-{} x {}-{} again (also on {}){}: box {:.0},{:.0},{:.0},{:.0}",
+            pages[d.sheet as usize].0,
+            o.across[0],
+            o.across[1],
+            o.down[0],
+            o.down[1],
+            pages[d.other as usize].0,
+            if o.whole {
+                ", the same grid on both"
+            } else {
+                ""
+            },
+            r[0],
+            r[1],
+            r[2],
+            r[3]
+        );
+    }
+    if found.is_empty() {
+        println!("No two pages share column lines.");
     }
     Ok(())
 }
@@ -781,6 +877,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
         Command::Inspect(a) => inspect(a),
+        Command::Grids(a) => grids(a),
         Command::Count(a) => count(a),
         Command::Length(a) => length_cmd(a),
         Command::Svg(a) => svg(a),

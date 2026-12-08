@@ -9,11 +9,16 @@ use takeoff::job::Kind;
 
 /// A one-page 400×300 PDF with the given resources and content.
 fn pdf_bytes(resources: &str, content: &str) -> Vec<u8> {
+    pdf_bytes_sized(400.0, 300.0, resources, content)
+}
+
+/// A one-page PDF of the given size.
+fn pdf_bytes_sized(w: f64, h: f64, resources: &str, content: &str) -> Vec<u8> {
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << {resources} >> /Contents 4 0 R >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << {resources} >> /Contents 4 0 R >>"
         ),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
@@ -441,6 +446,153 @@ fn count_correct_calibrate_and_measure() {
     h.state_mut().open_job(&job);
     assert_eq!(h.state().job, saved);
     assert_eq!(h.state().current, Some(sheet));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A circle of radius `r` about (`x`, `y`), as four curves.
+fn circle(x: f64, y: f64, r: f64) -> String {
+    let k = 0.552_284_75 * r;
+    let (l, rt, b, t) = (x - r, x + r, y - r, y + r);
+    format!(
+        "{rt} {y} m {rt} {} {} {t} {x} {t} c {} {t} {l} {} {l} {y} c {l} {} {} {b} {x} {b} c {} {b} {rt} {} {rt} {y} c h S\n",
+        y + k,
+        x + k,
+        x - k,
+        y + k,
+        y - k,
+        x - k,
+        x + k,
+        y - k,
+    )
+}
+
+/// A 600×400 plan on a column grid: vertical grid lines at the given x with their bubbles along
+/// the top, lines A, B and C across with theirs down the left, and the symbol at each place.
+fn plan(across: &[(&str, f64)], symbols: &[f64]) -> Vec<u8> {
+    let font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let mut content = String::from("0.5 w\n");
+    let name = |text: &str, x: f64, y: f64| {
+        format!(
+            "BT /F1 10 Tf 1 0 0 1 {} {} Tm ({text}) Tj ET\n",
+            x - 2.8 * text.len() as f64,
+            y - 3.6
+        )
+    };
+    for (text, x) in across {
+        content += &circle(*x, 360.0, 12.0);
+        content += &name(text, *x, 360.0);
+        content += &format!("{x} 348 m {x} 30 l S\n");
+    }
+    for (text, y) in [("A", 300.0), ("B", 180.0), ("C", 80.0)] {
+        content += &circle(40.0, y, 12.0);
+        content += &name(text, 40.0, y);
+        content += &format!("52 {y} m 570 {y} l S\n");
+    }
+    for x in symbols {
+        content += &symbol_at(*x, 200.0);
+    }
+    pdf_bytes_sized(600.0, 400.0, font, &content)
+}
+
+/// What two sheets both show is found from their column lines and left out of the count.
+#[test]
+fn parts_drawn_on_two_sheets_are_found_from_the_column_lines() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ui-grids-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The west sheet shows grids 1 to 4, the east one 3 to 5: between 3 and 4 is on both, and
+    // so is the symbol there.
+    let (west, east) = (dir.join("E-101.pdf"), dir.join("E-102.pdf"));
+    std::fs::write(
+        &west,
+        plan(
+            &[("1", 100.0), ("2", 250.0), ("3", 400.0), ("4", 520.0)],
+            &[150.0, 450.0],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &east,
+        plan(&[("3", 100.0), ("4", 220.0), ("5", 400.0)], &[150.0, 300.0]),
+    )
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&[west, east]);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    let (first, second) = (h.state().job.sheets[0].id, h.state().job.sheets[1].id);
+
+    // The symbol is counted twice on each sheet: four, one of them twice.
+    h.state_mut().set_tool(Tool::Symbol);
+    h.state_mut().pick_symbol([147.0, 187.0, 163.0, 211.0]);
+    settle(&mut h, "the count", |a| !a.busy());
+    h.state_mut().rename = None;
+    let item = h.state().active.unwrap();
+    assert_eq!(h.state().job.summary().count_total(item), 4);
+
+    // Regions ▸ Find what is drawn twice: the part of the second sheet between grids 3 and 4.
+    h.get_by_label("Regions ⏷").click();
+    h.run_steps(3);
+    h.get_by_label("Find what is drawn twice…").click();
+    settle(&mut h, "the column lines", |a| {
+        matches!(a.dialog, Some(Dialog::Overlaps { .. }))
+    });
+    let Some(Dialog::Overlaps { list }) = &h.state().dialog else {
+        unreachable!()
+    };
+    assert_eq!(list.len(), 1);
+    let offer = list[0].clone();
+    assert!(offer.apply);
+    assert_eq!((offer.found.sheet, offer.found.other), (second, first));
+    assert_eq!(offer.grids(), "3–4 × A–C");
+    let r = offer.found.rect;
+    assert!(
+        (r[0] - 97.0).abs() < 0.1 && (r[2] - 223.0).abs() < 0.1,
+        "{r:?}"
+    );
+    assert_eq!(h.state().job.counted_inside(second, r), 1);
+    h.get_by_label("E-102: grids 3–4 × A–C");
+    h.get_by_label("1 counted");
+
+    // Show: the second sheet, with the box offered on it.
+    h.get_by_label("Show").click();
+    settle(&mut h, "the second sheet", |a| {
+        a.current == Some(second) && a.page().is_some() && a.view.rendered()
+    });
+    shot(&mut h, "30-overlap-offered");
+
+    // Leave it out: the symbol is counted once, and the box is an ordinary region.
+    h.get_by_label("Leave out 1").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().job.summary().count_total(item), 3);
+    assert_eq!(h.state().job.regions.len(), 1);
+    assert_eq!(h.state().job.regions[0].sheet, second);
+    assert!(
+        h.state().status.contains("1 counted symbol(s) fewer"),
+        "{}",
+        h.state().status
+    );
+    shot(&mut h, "31-overlap-left-out");
+
+    // Looking again offers nothing new; undo puts the count back.
+    h.state_mut().find_overlaps();
+    settle(&mut h, "the column lines again", |a| !a.overlapping());
+    assert!(h.state().dialog.is_none());
+    assert!(
+        h.state().status.starts_with("No two sheets"),
+        "{}",
+        h.state().status
+    );
+    h.state_mut().undo();
+    assert_eq!(h.state().job.summary().count_total(item), 4);
+    assert!(h.state().job.regions.is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
 

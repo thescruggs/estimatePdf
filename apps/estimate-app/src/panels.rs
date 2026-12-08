@@ -437,6 +437,19 @@ fn region_menu(app: &mut App, ui: &mut egui::Ui) {
                 pick = Some(region);
             }
         }
+        ui.separator();
+        if ui
+            .add_enabled(
+                !app.overlapping(),
+                egui::Button::new("Find what is drawn twice…"),
+            )
+            .on_hover_text(
+                "Compare the sheets by their column lines and offer the parts that two sheets both show as \"Don't count here\" boxes",
+            )
+            .clicked()
+        {
+            app.find_overlaps();
+        }
     });
     if let Some(region) = pick
         && app.may_switch()
@@ -1713,6 +1726,82 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                 });
             if apply {
                 app.apply_names(list);
+                keep = false;
+            }
+        }
+        Dialog::Overlaps { list } => {
+            let mut apply = false;
+            let mut show = None;
+            // To one side, so the sheet and the boxes offered on it can be seen.
+            egui::Window::new("Drawn on two sheets")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::RIGHT_TOP, [-12.0, 70.0])
+                .default_width(460.0)
+                .show(&ctx, |ui| {
+                    ui.label("These parts of sheets are also drawn on an earlier sheet, going by the column lines they share.");
+                    ui.label("Tick the ones to leave out of the count.");
+                    ui.label(
+                        RichText::new("Read from the grid bubbles: look at each one before using it. A box takes out found symbols and tags, not runs, areas or marks added by hand.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    let name = |id: u64| app.job.sheet(id).map_or(String::new(), |s| s.name.clone());
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        egui::Grid::new("overlaps").striped(true).num_columns(4).show(ui, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            for o in list.iter_mut() {
+                                ui.checkbox(&mut o.apply, "");
+                                ui.vertical(|ui| {
+                                    ui.label(format!(
+                                        "{}: grids {}",
+                                        name(o.found.sheet),
+                                        o.grids()
+                                    ));
+                                    let mut note = format!("also on {}", name(o.found.other));
+                                    if o.found.overlap.whole {
+                                        note += ": the same grid on both, perhaps another floor or trade";
+                                    } else if (o.found.overlap.scale - 1.0).abs() > 0.03 {
+                                        note += ", at another scale";
+                                    }
+                                    ui.label(RichText::new(note).small().weak());
+                                });
+                                let inside = app.job.counted_inside(o.found.sheet, o.found.rect);
+                                ui.label(format!("{inside} counted"));
+                                if ui
+                                    .button("Show")
+                                    .on_hover_text("Show this sheet, with the box drawn on it")
+                                    .clicked()
+                                {
+                                    show = Some(o.found.sheet);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let ticked = list.iter().filter(|o| o.apply).count();
+                        if ui
+                            .add_enabled(ticked > 0, egui::Button::new(format!("Leave out {ticked}")))
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                });
+            if let Some(sheet) = show
+                && app.current != Some(sheet)
+            {
+                app.show_sheet(sheet);
+            }
+            if apply {
+                app.apply_overlaps(list);
                 keep = false;
             }
         }

@@ -17,6 +17,7 @@ use std::{
 use pdfcraft_render::{RenderConfig, RenderPool};
 use takeoff::{
     Document, Page, Point, Rect,
+    columns::{Duplicate, GridLine, Gridded, columns, duplicates},
     discover::discover,
     job::{Job, Kind, MarkEdit, Outline, RegionKind, ScaleSource, Symbol, TextQuery},
     revise::Diff,
@@ -354,6 +355,9 @@ pub enum Dialog {
     Text { text: String, whole_word: bool },
     /// Sheet numbers were read from the title blocks; waiting for which to use.
     Names { list: Vec<SheetName> },
+    /// Parts of sheets drawn on two sheets were found from the column lines; waiting for which
+    /// to leave out of the count.
+    Overlaps { list: Vec<OverlapOffer> },
     /// The window was asked to close with unsaved changes.
     ConfirmClose,
     /// Another takeoff is to be opened over unsaved changes.
@@ -373,6 +377,24 @@ pub struct SheetName {
     pub old: String,
     pub new: String,
     pub apply: bool,
+}
+
+/// Part of a sheet that another sheet also shows, offered as a "don't count here" region.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlapOffer {
+    pub found: Duplicate,
+    pub apply: bool,
+}
+
+impl OverlapOffer {
+    /// The grid lines that bound it: `3–4 × A–C`.
+    pub fn grids(&self) -> String {
+        let o = &self.found.overlap;
+        format!(
+            "{}–{} × {}–{}",
+            o.across[0], o.across[1], o.down[0], o.down[1]
+        )
+    }
 }
 
 /// What an inline name edit is renaming.
@@ -505,6 +527,13 @@ enum Msg {
         skipped: usize,
         result: Result<Vec<SheetName>, String>,
     },
+    Overlaps {
+        generation: u64,
+        /// Sheets that could not be read, and sheets with no column grid that could be read.
+        skipped: usize,
+        gridless: usize,
+        found: Vec<Duplicate>,
+    },
     Hits {
         item: u64,
         sheet: u64,
@@ -589,6 +618,8 @@ pub struct App {
     finding: Option<u64>,
     /// The reading of sheet numbers in flight, by generation.
     naming: Option<u64>,
+    /// The search for parts drawn on two sheets that is running, by generation.
+    overlapping: Option<u64>,
     /// What the Regions tool draws.
     pub region: RegionDraw,
     /// The region selected with Select.
@@ -675,6 +706,7 @@ impl App {
             generation: 0,
             finding: None,
             naming: None,
+            overlapping: None,
             region: RegionDraw::Zone,
             selected_region: None,
             diffs: HashMap::new(),
@@ -816,6 +848,7 @@ impl App {
         self.stale.clear();
         self.finding = None;
         self.naming = None;
+        self.overlapping = None;
         self.tweaking = false;
         self.diff_failed.clear();
         self.sync_pages();
@@ -1074,6 +1107,52 @@ impl App {
                         Err(e) => self.say(format!("Couldn't read the sheets: {e}")),
                     }
                 }
+                Msg::Overlaps {
+                    generation,
+                    skipped,
+                    gridless,
+                    found,
+                } => {
+                    if self.overlapping != Some(generation) {
+                        continue;
+                    }
+                    self.overlapping = None;
+                    let mut notes = Vec::new();
+                    if gridless > 0 {
+                        notes.push(format!(
+                            "{gridless} sheet(s) have no column lines that could be read"
+                        ));
+                    }
+                    if skipped > 0 {
+                        notes.push(format!("{skipped} sheet(s) could not be read"));
+                    }
+                    let notes = if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}.", notes.join("; "))
+                    };
+                    // What is already left out need not be offered again.
+                    let list: Vec<OverlapOffer> = found
+                        .into_iter()
+                        .filter(|d| self.job.sheet(d.sheet).is_some())
+                        .filter(|d| !self.left_out(d.sheet, d.rect))
+                        .map(|found| OverlapOffer {
+                            apply: !found.overlap.whole,
+                            found,
+                        })
+                        .collect();
+                    if list.is_empty() {
+                        self.say(format!(
+                            "No two sheets share column lines that are not already left out.{notes}"
+                        ));
+                    } else {
+                        self.say(format!(
+                            "{} part(s) of sheets are also drawn on an earlier sheet.{notes}",
+                            list.len()
+                        ));
+                        self.offer(Dialog::Overlaps { list });
+                    }
+                }
                 Msg::Page {
                     sheet,
                     source,
@@ -1206,6 +1285,7 @@ impl App {
             || !self.counting.is_empty()
             || self.finding.is_some()
             || self.naming.is_some()
+            || self.overlapping.is_some()
             || !self.diffing.is_empty()
     }
 
@@ -2115,6 +2195,115 @@ impl App {
         }
     }
 
+    // ---- parts drawn on two sheets ----
+
+    /// Whether the sheets are being compared by their column lines.
+    pub fn overlapping(&self) -> bool {
+        self.overlapping.is_some()
+    }
+
+    /// Whether a "don't count here" region already covers a box on a sheet.
+    fn left_out(&self, sheet: u64, rect: Rect) -> bool {
+        self.job.regions.iter().any(|r| {
+            r.sheet == sheet
+                && r.kind == RegionKind::Exclude
+                && r.rect[0] <= rect[0] + 0.5
+                && r.rect[1] <= rect[1] + 0.5
+                && r.rect[2] >= rect[2] - 0.5
+                && r.rect[3] >= rect[3] - 0.5
+        })
+    }
+
+    /// Read every sheet's column lines, in the background, and offer the parts that an earlier
+    /// sheet also shows as "don't count here" regions.
+    pub fn find_overlaps(&mut self) {
+        if self.job.sheets.len() < 2 {
+            self.say("Finding what is drawn twice needs at least two sheets.");
+            return;
+        }
+        if self.overlapping.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.overlapping = Some(generation);
+        type Task = (u64, String, PathBuf, usize, Option<Arc<Page>>);
+        let tasks: Vec<Task> = self
+            .job
+            .sheets
+            .iter()
+            .map(|s| {
+                let cached = self.pages.get(&s.id).map(|l| l.page.clone());
+                (s.id, s.zone.clone(), s.file.clone(), s.page, cached)
+            })
+            .collect();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut open: HashMap<PathBuf, Option<Document>> = HashMap::new();
+            let mut grids: Vec<(u64, String, Vec<GridLine>)> = Vec::new();
+            let (mut skipped, mut gridless) = (0, 0);
+            for (sheet, zone, file, index, cached) in tasks {
+                let page = cached.or_else(|| {
+                    let doc = open
+                        .entry(file.clone())
+                        .or_insert_with(|| takeoff::open(&file).ok());
+                    let page = takeoff::extract_page(doc.as_ref()?, index).ok()?;
+                    Some(Arc::new(page))
+                });
+                let Some(page) = page else {
+                    skipped += 1;
+                    continue;
+                };
+                let lines = columns(&page);
+                if lines.is_empty() {
+                    gridless += 1;
+                } else {
+                    grids.push((sheet, zone, lines));
+                }
+            }
+            let sheets: Vec<Gridded> = grids
+                .iter()
+                .map(|(sheet, zone, lines)| Gridded {
+                    sheet: *sheet,
+                    zone,
+                    lines,
+                })
+                .collect();
+            let _ = tx.send(Msg::Overlaps {
+                generation,
+                skipped,
+                gridless,
+                found: duplicates(&sheets),
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.say("Reading the column lines…");
+    }
+
+    /// Leave the ticked parts out of the count. One undo step.
+    pub fn apply_overlaps(&mut self, list: &[OverlapOffer]) {
+        let n = list.iter().filter(|o| o.apply).count();
+        let before = self.job.summary();
+        let done = self.edit(|job| {
+            for o in list.iter().filter(|o| o.apply) {
+                if job.sheet(o.found.sheet).is_some() {
+                    job.add_region(o.found.sheet, o.found.rect, RegionKind::Exclude)?;
+                }
+            }
+            Ok(())
+        });
+        if done.is_some() {
+            let total =
+                |s: &takeoff::job::Summary| -> usize { s.counts.iter().map(|c| c.total).sum() };
+            let fewer = total(&before).saturating_sub(total(&self.job.summary()));
+            self.say(format!(
+                "{n} part(s) left out of the count: {fewer} counted symbol(s) fewer. Click a box and press Delete to count it again."
+            ));
+        }
+    }
+
     // ---- revisions ----
 
     /// The number of pages of a PDF, for choosing which one a sheet becomes.
@@ -2396,6 +2585,7 @@ impl App {
                 self.counting.clear();
                 self.finding = None;
                 self.naming = None;
+                self.overlapping = None;
                 self.diffs.clear();
                 self.diff_failed.clear();
                 self.tweaking = false;

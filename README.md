@@ -10,7 +10,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.5. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.6. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -50,7 +50,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.5-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.6-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -59,15 +59,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\StubUp\takeoff-0.1.0-alpha.5-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.6-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.5-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.5-linux-x64
+tar -xzf takeoff-0.1.0-alpha.6-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.6-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -164,6 +164,26 @@ added and removed on each sheet.
 
 Symbols you add by hand always count, wherever they are. To remove a region, click it with
 **Select** and press Delete; what it left out is counted again.
+
+**What is drawn twice.** Where two plans meet, both usually show the bay between them, and what
+is in it would be counted on each. **Regions → Find what is drawn twice…** compares the sheets by
+their column lines: it reads each sheet's grid bubbles (`A`, `B.1`, `7`), finds the sheets that
+name the same grid lines, and offers the part between those lines, on the later sheet of each
+pair, as a "Don't count here" box. Each offer says which grids bound it, which sheet also shows
+it and how many counted symbols are inside; **Show** draws it on its sheet. Tick the ones to use
+and choose **Leave out**. They become ordinary regions: click one and press Delete to count it
+again.
+
+It is a reading of the drawing for you to check, with these limits:
+
+- Grid labels must be text in the PDF, in a circle at the end of a horizontal or vertical grid
+  line. Labels drawn as linework, bubbles of another shape and grids at an angle are not read.
+- Two sheets must share at least two grid lines each way, laid out alike. Their scales may
+  differ.
+- Sheets with exactly the same grid are offered unticked: they are usually another floor or
+  another trade's plan of the same area, not a repeat. Give sheets a zone (section 6) to keep
+  floors from being compared at all.
+- The box takes out found symbols and tags. Runs, areas and marks added by hand are not changed.
 
 ### 4. Set the scale
 
@@ -318,6 +338,9 @@ checking what a drawing set is made of before taking it off.
 ```sh
 # What is each page made of? Vector or scan, line styles, layers, repeated blocks.
 estimate inspect --styles drawings/*.pdf
+
+# The column lines read from each page, and the parts two pages both show.
+estimate grids drawings/*.pdf
 
 # The quantities of a takeoff saved by the viewer.
 estimate report takeoff.json

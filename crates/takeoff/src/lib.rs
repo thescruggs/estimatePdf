@@ -9,6 +9,8 @@
 //! * [`scale`] parses drawing scales (`1/8in=1ft`, `1:100`).
 //! * [`job`] is the saved takeoff: sheets, their scales, counted items with manual corrections,
 //!   and measured runs. [`snap`] snaps a clicked point to the drawing's linework.
+//! * [`columns`] reads the column grid from its bubbles, and finds the part of the building
+//!   two sheets both show.
 //! * [`text`] reads the page's text: tags to count, sheet numbers, scale notes.
 //! * [`revise`] compares a sheet with its revision; [`markup`] writes the takeoff onto a copy
 //!   of the drawings.
@@ -17,6 +19,7 @@
 //! Everything read from a PDF is untrusted: extraction is lenient, bounded, and reports what it
 //! skipped instead of failing.
 
+pub mod columns;
 pub mod discover;
 pub mod extract;
 pub mod grid;

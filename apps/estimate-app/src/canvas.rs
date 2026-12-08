@@ -986,6 +986,28 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
         }
     }
 
+    // Parts also drawn on another sheet, while they are being offered.
+    if let Some(crate::Dialog::Overlaps { list }) = &app.dialog {
+        for o in list.iter().filter(|o| o.found.sheet == sheet) {
+            let r = egui::Rect::from_min_max(
+                to([o.found.rect[0], o.found.rect[1]]),
+                to([o.found.rect[2], o.found.rect[3]]),
+            );
+            let color = Color32::from_rgb(215, 60, 60);
+            if o.apply {
+                painter.rect_filled(r, 0.0, color.gamma_multiply(0.14));
+            }
+            painter.rect_stroke(r, 0.0, Stroke::new(2.0, color), StrokeKind::Outside);
+            let other = app.job.sheet(o.found.other).map_or("", |s| s.name.as_str());
+            let text = format!("also on {other}: grids {}", o.grids());
+            let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+            let at = r.left_top() + vec2(3.0, 3.0);
+            let back = egui::Rect::from_min_size(at, galley.size()).expand2(vec2(4.0, 2.0));
+            painter.rect_filled(back, 3.0, color);
+            painter.galley(at, galley, Color32::WHITE);
+        }
+    }
+
     // Zones and count regions.
     for region in app.job.regions.iter().filter(|r| r.sheet == sheet) {
         let r = egui::Rect::from_min_max(
