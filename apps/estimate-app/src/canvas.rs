@@ -945,6 +945,58 @@ fn name_at(app: &App, sheet: u64, at: Point) -> Option<(String, [u8; 3])> {
     })
 }
 
+/// A revision cloud around a box on screen: a run of arcs bulging outward along each edge.
+/// Only the arcs near `seen` are drawn, so a box far larger than the window costs nothing.
+fn cloud(painter: &egui::Painter, r: egui::Rect, seen: egui::Rect, stroke: Stroke) {
+    const STEP: f32 = 16.0;
+    let seen = seen.expand(STEP);
+    if !seen.intersects(r.expand(STEP)) {
+        return;
+    }
+    // Clockwise on screen, so (dy, -dx) of each edge's direction points out of the box.
+    let corners = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+    ];
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let length = a.distance(b);
+        if length < 0.5 {
+            continue;
+        }
+        let d = (b - a) / length;
+        let out = vec2(d.y, -d.x);
+        let count = (length / STEP).round().max(1.0);
+        let width = length / count;
+        // The stretch of this edge that is in view.
+        let along = |p: Pos2| (p - a).dot(d);
+        let (s0, s1) = (along(seen.min), along(seen.max));
+        let across = |p: Pos2| (p - a).dot(out);
+        let (c0, c1) = (across(seen.min), across(seen.max));
+        if c0.min(c1) > width || c0.max(c1) < 0.0 {
+            continue;
+        }
+        let first = (s0.min(s1) / width).floor().clamp(0.0, count) as usize;
+        let last = (s0.max(s1) / width).ceil().clamp(0.0, count) as usize;
+        let mut points: Vec<Pos2> = Vec::with_capacity((last.saturating_sub(first)) * 8 + 1);
+        for i in first..last {
+            let from = a + d * (width * i as f32);
+            for j in 0..8 {
+                let t = std::f32::consts::PI * j as f32 / 8.0;
+                points.push(
+                    from + d * (width / 2.0 * (1.0 - t.cos())) + out * (width * 0.42 * t.sin()),
+                );
+            }
+        }
+        if last > first {
+            points.push(a + d * (width * last as f32));
+            painter.add(Shape::line(points, stroke));
+        }
+    }
+}
+
 /// Everything taken off the current sheet, and whatever a tool is in the middle of.
 fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
     let view = &app.view;
@@ -993,11 +1045,13 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                 to([o.found.rect[0], o.found.rect[1]]),
                 to([o.found.rect[2], o.found.rect[3]]),
             );
+            // Ticked: clouded, as it will be once left out. Unticked: a plain thin box.
             let color = Color32::from_rgb(215, 60, 60);
             if o.apply {
-                painter.rect_filled(r, 0.0, color.gamma_multiply(0.14));
+                cloud(painter, r, view.rect, Stroke::new(2.0, color));
+            } else {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
             }
-            painter.rect_stroke(r, 0.0, Stroke::new(2.0, color), StrokeKind::Outside);
             let other = app.job.sheet(o.found.other).map_or("", |s| s.name.as_str());
             let text = format!("also on {other}: grids {}", o.grids());
             let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
@@ -1023,26 +1077,32 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
             ),
         };
         let selected = app.selected_region == Some(region.id);
-        if matches!(region.kind, RegionKind::Exclude) || selected {
-            painter.rect_filled(
-                r,
-                0.0,
-                color.gamma_multiply(if selected { 0.22 } else { 0.1 }),
-            );
+        if selected {
+            painter.rect_filled(r, 0.0, color.gamma_multiply(0.22));
         }
-        let edge = [
-            r.left_top(),
-            r.right_top(),
-            r.right_bottom(),
-            r.left_bottom(),
-            r.left_top(),
-        ];
-        painter.extend(Shape::dashed_line(
-            &edge,
-            Stroke::new(if selected { 2.6 } else { 1.4 }, color),
-            7.0,
-            4.0,
-        ));
+        if matches!(region.kind, RegionKind::Exclude) {
+            // What is left out of the count is clouded, with nothing highlighted inside it.
+            cloud(
+                painter,
+                r,
+                view.rect,
+                Stroke::new(if selected { 3.0 } else { 2.0 }, color),
+            );
+        } else {
+            let edge = [
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+                r.left_top(),
+            ];
+            painter.extend(Shape::dashed_line(
+                &edge,
+                Stroke::new(if selected { 2.6 } else { 1.4 }, color),
+                7.0,
+                4.0,
+            ));
+        }
         let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), Color32::WHITE);
         let at = r.left_top() + vec2(3.0, 3.0);
         let back = egui::Rect::from_min_size(at, galley.size()).expand2(vec2(4.0, 2.0));

@@ -11,9 +11,9 @@ use pdfcraft_cos::{Dict, Object, SaveOptions, write_full};
 use pdfcraft_fonts::{helvetica_width, win_ansi};
 
 use crate::{
-    Point, Result, TakeoffError,
+    Point, Rect, Result, TakeoffError,
     extract::display_matrix,
-    job::{Item, ItemKind, Job, Kind, Outline, Sheet, Summary},
+    job::{Item, ItemKind, Job, Kind, Outline, RegionKind, Sheet, Summary},
 };
 
 fn n(v: f64) -> String {
@@ -99,6 +99,47 @@ fn path(out: &mut String, o: &Outline) {
             out.push_str("h\n");
         }
     }
+}
+
+/// A revision cloud around a box, stroked: arcs about `step` wide bulging out of each edge.
+fn cloud(out: &mut String, rect: Rect, step: f64) {
+    // Clockwise with y down, so (dy, -dx) of each edge's direction points out of the box.
+    let corners = [
+        [rect[0], rect[1]],
+        [rect[2], rect[1]],
+        [rect[2], rect[3]],
+        [rect[0], rect[3]],
+    ];
+    out.push_str(&format!("{} {} m\n", n(corners[0][0]), n(corners[0][1])));
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if length < 1e-6 {
+            continue;
+        }
+        let d = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+        let count = (length / step).round().clamp(1.0, 2000.0);
+        let width = length / count;
+        // Control points this far out make an arc that rises about 0.4 of its width.
+        let lift = [d[1] * width * 0.55, -d[0] * width * 0.55];
+        for i in 0..count as usize {
+            let p = [
+                a[0] + d[0] * width * i as f64,
+                a[1] + d[1] * width * i as f64,
+            ];
+            let q = [p[0] + d[0] * width, p[1] + d[1] * width];
+            out.push_str(&format!(
+                "{} {} {} {} {} {} c\n",
+                n(p[0] + lift[0]),
+                n(p[1] + lift[1]),
+                n(q[0] + lift[0]),
+                n(q[1] + lift[1]),
+                n(q[0]),
+                n(q[1])
+            ));
+        }
+    }
+    out.push_str("h S\n");
 }
 
 /// An item's quantity on one sheet, as the legend shows it.
@@ -227,6 +268,26 @@ fn overlay(job: &Job, summary: &Summary, sheet: &Sheet, width: f64, height: f64)
                 }
             }
         }
+    }
+
+    // Parts left out of the count are clouded in red, so the copy shows they were not counted.
+    for region in job
+        .regions
+        .iter()
+        .filter(|r| r.sheet == sheet.id && r.kind == RegionKind::Exclude)
+    {
+        out.push_str("/TKText gs 0.843 0.235 0.235 RG 0.843 0.235 0.235 rg 1.2 w 1 j\n");
+        cloud(&mut out, region.rect, (label * 1.6).max(6.0));
+        let s = "not counted";
+        let (x, y) = (region.rect[0] + label * 0.4, region.rect[1] + label * 0.4);
+        out.push_str(&format!(
+            "{} {} {} {} re f\n1 1 1 rg\n",
+            n(x),
+            n(y),
+            n(helvetica_width(s, label) + label * 0.8),
+            n(label * 1.5)
+        ));
+        text(&mut out, x + label * 0.4, y + label * 1.1, label, s);
     }
 
     // The legend: every item with something on this sheet.

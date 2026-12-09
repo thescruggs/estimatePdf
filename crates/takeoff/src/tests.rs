@@ -1220,6 +1220,206 @@ mod job {
     }
 
     #[test]
+    fn a_tag_on_two_lines_is_found_with_its_second_line() {
+        use crate::{
+            job::TextQuery,
+            text::{find_text, stacks, tags},
+        };
+        // 8-point lettering, a second line 11.3 under the first, as a fixture's type is
+        // written over its circuit.
+        let two = |x: f64, y: f64, over: &str, under: &str| {
+            format!(
+                "BT /F1 8 Tf 1 0 0 1 {x} {y} Tm ({over}) Tj ET\n\
+                 BT /F1 8 Tf 1 0 0 1 {} {} Tm ({under}) Tj ET\n",
+                x + 2.0,
+                y - 11.3
+            )
+        };
+        let content = [
+            two(50.0, 250.0, "P1", "4"),
+            two(150.0, 250.0, "P1", "4"),
+            two(250.0, 250.0, "P1", "2"),
+            // One tag drawn close under another: two tags, not a column of four.
+            two(50.0, 180.0, "W2", "7"),
+            two(50.0, 155.2, "X1", "6"),
+            // A column of a table, evenly spaced: no tag of two lines in it.
+            two(300.0, 180.0, "K1", "5"),
+            "BT /F1 8 Tf 1 0 0 1 302 157.4 Tm (6) Tj ET\n".to_string(),
+            // Beside a tag is not under it.
+            "BT /F1 8 Tf 1 0 0 1 150 180 Tm (R3) Tj ET\n".to_string(),
+            "BT /F1 8 Tf 1 0 0 1 165 178 Tm (9) Tj ET\n".to_string(),
+        ]
+        .concat();
+        let page = extract_page(&pdf(400.0, 300.0, "", FONT, &content, &[]), 0).unwrap();
+        let pairs: Vec<(&str, &str)> = stacks(&page.texts)
+            .into_iter()
+            .map(|(i, j)| (page.texts[i].text.as_str(), page.texts[j].text.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("P1", "4"),
+                ("P1", "4"),
+                ("P1", "2"),
+                ("W2", "7"),
+                ("X1", "6")
+            ]
+        );
+
+        let found = tags(&[&page], 50);
+        let list: Vec<(&str, usize)> = found.iter().map(|t| (t.text.as_str(), t.count())).collect();
+        assert_eq!(
+            list,
+            vec![
+                ("K1", 1),
+                ("P1", 3),
+                ("P1 / 2", 1),
+                ("P1 / 4", 2),
+                ("R3", 1),
+                ("W2", 1),
+                ("W2 / 7", 1),
+                ("X1", 1),
+                ("X1 / 6", 1),
+            ]
+        );
+
+        // Counted as text, with a slash between the lines; the box is around both lines.
+        let query = |text: &str| TextQuery {
+            text: text.into(),
+            whole_word: true,
+        };
+        let hits = find_text(&page, &query("p1 / 4"));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let one = find_text(&page, &query("P1"))[0].rect;
+        let both = hits[0].rect;
+        assert!(
+            both[3] - both[1] > 2.5 * (one[3] - one[1]),
+            "{both:?} {one:?}"
+        );
+        assert!((both[1] - one[1]).abs() < 0.1 && both[2] > one[2] - 0.1);
+        assert_eq!(find_text(&page, &query("P1 / 7")).len(), 0);
+        assert_eq!(find_text(&page, &query("K1 / 5")).len(), 0);
+        assert_eq!(find_text(&page, &query("R3 / 9")).len(), 0);
+        // Text that has a slash in it on one line is still found as it is written.
+        let plain = lettered("BT /F1 8 Tf 1 0 0 1 50 200 Tm (A1 / B) Tj ET\n");
+        assert_eq!(find_text(&plain, &query("A1 / B")).len(), 1);
+    }
+
+    #[test]
+    fn a_symbol_is_told_from_the_faint_background_behind_it() {
+        use crate::{
+            discover::discover,
+            symbol::{Tone, template_of_tone},
+        };
+        // Three copies of a symbol drawn black. Behind the first two, bits of a grey
+        // background that differ from copy to copy; and the same shape once in grey, as
+        // the background might draw it.
+        let grey = |s: &str| format!("0.5 G {s} 0 G\n");
+        let content = [
+            placed(SYMBOL, 50.0, 200.0, 0.0),
+            grey("51 195 m 59 197 l S 52 205 m 58 207 l S"),
+            placed(SYMBOL, 150.0, 200.0, 0.0),
+            grey("152 194 m 158 199 l S"),
+            placed(SYMBOL, 250.0, 100.0, 90.0),
+            grey(&placed(SYMBOL, 350.0, 200.0, 0.0)),
+        ]
+        .concat();
+        let page = extract_page(&pdf(400.0, 300.0, "", "", &content, &[]), 0).unwrap();
+        let options = crate::symbol::MatchOptions {
+            tolerance: 0.6,
+            ..Default::default()
+        };
+        // Picked with a box around the first copy: the grey inside the box is not part of
+        // the symbol, and the grey look-alike is not a copy of it.
+        let rect = [48.0, 88.0, 62.0, 110.0];
+        let template = template_from_region(&page, rect, "s", false).unwrap();
+        assert_eq!((template.segments.len(), template.faint), (6, Some(false)));
+        let index = PageIndex::new(&page);
+        assert_eq!(find(&index, &template, &options).len(), 3);
+        // The grey one can be picked too, and is then the only one of its kind.
+        let pale = template_from_region(&page, [348.0, 88.0, 362.0, 110.0], "g", false).unwrap();
+        assert_eq!((pale.segments.len(), pale.faint), (6, Some(true)));
+        assert_eq!(find(&index, &pale, &options).len(), 1);
+        // Asked for the faint linework in the first box, that is the two grey bits.
+        let bits = template_of_tone(&page, rect, "b", false, Tone::Faint).unwrap();
+        assert_eq!(bits.segments.len(), 2);
+        // A template saved before this was recorded is looked for in everything.
+        let old = crate::symbol::Template {
+            faint: None,
+            ..template.clone()
+        };
+        assert_eq!(find(&index, &old, &options).len(), 4);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("faint"));
+        assert_eq!(
+            serde_json::from_str::<crate::symbol::Template>(&json).unwrap(),
+            old
+        );
+        // On a sheet with nothing dark, the grey is all there is, and is looked through.
+        let only = extract_page(
+            &pdf(
+                400.0,
+                300.0,
+                "",
+                "",
+                &grey(&placed(SYMBOL, 350.0, 200.0, 0.0)),
+                &[],
+            ),
+            0,
+        )
+        .unwrap();
+        assert_eq!(find(&PageIndex::new(&only), &template, &options).len(), 1);
+
+        // Found without being pointed at: the three black copies, as one symbol.
+        let found = discover(&[&page], &options, 40);
+        let counts: Vec<(usize, bool)> = found.iter().map(|d| (d.count(), d.faint)).collect();
+        assert_eq!(counts, vec![(3, false)], "{found:?}");
+    }
+
+    #[test]
+    fn a_round_symbol_is_one_copy_however_it_is_turned() {
+        // Two rings, each four curves: 64 short chords of two lengths, the way a recessed
+        // light is drawn. Three copies, one of them turned, among a lot of other short lines.
+        let ring = |r: f64| {
+            let k = r * 0.5523;
+            format!(
+                "{r} 0 m {r} {k} {k} {r} 0 {r} c -{k} {r} -{r} {k} -{r} 0 c \
+                 -{r} -{k} -{k} -{r} 0 -{r} c {k} -{r} {r} -{k} {r} 0 c S "
+            )
+        };
+        let light = [ring(6.0), ring(3.0)].concat();
+        let mut content = [
+            placed(&light, 60.0, 200.0, 0.0),
+            placed(&light, 160.0, 200.0, 37.0),
+            placed(&light, 260.0, 100.0, 90.0),
+        ]
+        .concat();
+        for i in 0..400 {
+            let (x, y) = (
+                20.0 + f64::from(i % 40) * 9.0,
+                20.0 + f64::from(i / 40) * 4.0,
+            );
+            content.push_str(&format!("{x} {y} m {} {} l S\n", x + 4.0, y + 2.0));
+        }
+        let page = extract_page(&pdf(400.0, 300.0, "", "", &content, &[]), 0).unwrap();
+        let template = template_from_region(&page, [53.0, 93.0, 67.0, 107.0], "l", false).unwrap();
+        assert_eq!(template.segments.len(), 64);
+        let options = crate::symbol::MatchOptions {
+            tolerance: 0.6,
+            ..Default::default()
+        };
+        let hits = find(&PageIndex::new(&page), &template, &options);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        for h in &hits {
+            // Reported upright, with a box the size of the symbol, whichever way a copy
+            // happens to have been reached.
+            assert!(h.angle.abs() < 1e-6, "{h:?}");
+            assert!((h.rect[2] - h.rect[0] - 12.0).abs() < 0.5, "{h:?}");
+            assert!(h.score > 0.99);
+        }
+    }
+
+    #[test]
     fn a_revision_is_compared_with_the_drawing_it_replaces() {
         use crate::revise::{affected, diff};
         let old = three();
@@ -1377,6 +1577,25 @@ mod job {
             named.texts
         );
         job.rename_item(emt, "EMT").unwrap();
+        // A part left out of the count is clouded and labelled on the copy.
+        assert!(!texts.contains(&"not counted"), "{texts:?}");
+        let left_out = job
+            .add_region(
+                sheet,
+                [260.0, 20.0, 290.0, 60.0],
+                crate::job::RegionKind::Exclude,
+            )
+            .unwrap();
+        let clouded = crate::markup::marked(&job, &file).unwrap();
+        let doc = pdfcraft_cos::Document::open(std::sync::Arc::new(clouded)).unwrap();
+        let clouded = extract_page(&doc, 0).unwrap();
+        assert!(
+            clouded.texts.iter().any(|t| t.text == "not counted"),
+            "{:?}",
+            clouded.texts
+        );
+        assert!(clouded.segments.len() > named.segments.len());
+        assert!(job.remove_region(left_out));
         let clash = job.add_sheet(&dir.join("e101-takeoff.pdf"), 0, "copy");
         assert!(crate::markup::export(&job, &dir).is_err());
         job.remove_sheet(clash);

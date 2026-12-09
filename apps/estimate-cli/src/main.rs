@@ -45,6 +45,38 @@ enum Command {
     Report(Report),
     /// List the column lines read from each page, and the parts two pages both show.
     Grids(Grids),
+    /// List the symbols Find symbols would offer: shapes that repeat, with their counts.
+    Symbols(Symbols),
+    /// List the tags Find tags would offer, or with --lines every line of text as read.
+    Tags(Tags),
+}
+
+#[derive(Args)]
+struct Symbols {
+    /// PDF drawings.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// How many to offer at most.
+    #[arg(long, default_value_t = 60)]
+    limit: usize,
+    /// How far (points) page ink may be from where the symbol puts it.
+    #[arg(long, default_value_t = 0.6)]
+    tolerance: f64,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct Tags {
+    /// PDF drawings.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// How many to offer at most.
+    #[arg(long, default_value_t = 300)]
+    limit: usize,
+    /// Print every line of text with its box instead of the tags.
+    #[arg(long)]
+    lines: bool,
 }
 
 #[derive(Args)]
@@ -390,6 +422,128 @@ fn grids(args: &Grids) -> Res<()> {
     if found.is_empty() {
         println!("No two pages share column lines.");
     }
+    Ok(())
+}
+
+/// Every page of the files, kept, with a name for each.
+fn all_pages(files: &[PathBuf]) -> Res<Vec<(String, Page)>> {
+    let mut pages = Vec::new();
+    each_page(files, |file, page| {
+        pages.push((
+            format!("{} p{}", drawing_name(file), page.index + 1),
+            page.clone(),
+        ));
+        Ok(())
+    })?;
+    Ok(pages)
+}
+
+fn symbols(args: &Symbols) -> Res<()> {
+    let pages = all_pages(&args.files)?;
+    let refs: Vec<&Page> = pages.iter().map(|p| &p.1).collect();
+    let options = MatchOptions {
+        tolerance: args.tolerance,
+        ..MatchOptions::default()
+    };
+    let started = std::time::Instant::now();
+    let found = takeoff::discover::discover(&refs, &options, args.limit);
+    #[derive(Serialize)]
+    struct Row<'a> {
+        id: usize,
+        drawing: &'a str,
+        rect: Rect,
+        segments: usize,
+        counts: Vec<usize>,
+        variants: usize,
+        inside_bigger: usize,
+        /// The box of every copy, per page: the symbol's own, then the variants.
+        hits: Vec<Vec<Rect>>,
+        variant_hits: Vec<Vec<Rect>>,
+    }
+    let boxes = |per_page: &[Vec<Hit>]| -> Vec<Vec<Rect>> {
+        per_page
+            .iter()
+            .map(|hits| hits.iter().map(|h| h.rect).collect())
+            .collect()
+    };
+    let rows: Vec<Row> = found
+        .iter()
+        .map(|d| Row {
+            id: d.id,
+            drawing: &pages[d.page].0,
+            rect: d.rect,
+            segments: d.template.segments.len(),
+            counts: d.hits.iter().map(Vec::len).collect(),
+            variants: d.extra.iter().map(Vec::len).sum(),
+            inside_bigger: d.inside.iter().map(Vec::len).sum(),
+            hits: boxes(&d.hits),
+            variant_hits: boxes(&d.extra),
+        })
+        .collect();
+    if args.json {
+        return print_json(&rows);
+    }
+    for (i, (name, page)) in pages.iter().enumerate() {
+        println!(
+            "page {i}: {name}: {} pieces the size of a symbol",
+            takeoff::discover::clusters(page).len()
+        );
+    }
+    println!("  id  count  segs  size (pt)   picked at (page: box)        by page");
+    for r in &rows {
+        println!(
+            "{:>4} {:>6} {:>5}  {:>4.0}x{:<4.0}  {}: {:.0},{:.0},{:.0},{:.0}  {:?}{}{}",
+            r.id,
+            r.counts.iter().sum::<usize>() + r.variants,
+            r.segments,
+            r.rect[2] - r.rect[0],
+            r.rect[3] - r.rect[1],
+            r.drawing,
+            r.rect[0],
+            r.rect[1],
+            r.rect[2],
+            r.rect[3],
+            r.counts,
+            if r.variants > 0 {
+                format!(" +{} variant", r.variants)
+            } else {
+                String::new()
+            },
+            if r.inside_bigger > 0 {
+                format!(" ({} inside a bigger symbol)", r.inside_bigger)
+            } else {
+                String::new()
+            },
+        );
+    }
+    println!(
+        "{} symbols offered in {:.1}s",
+        rows.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn tags(args: &Tags) -> Res<()> {
+    let pages = all_pages(&args.files)?;
+    if args.lines {
+        for (name, page) in &pages {
+            println!("{name}: {} lines", page.texts.len());
+            for t in &page.texts {
+                println!(
+                    "  {:7.1},{:7.1},{:7.1},{:7.1}  {}",
+                    t.rect[0], t.rect[1], t.rect[2], t.rect[3], t.text
+                );
+            }
+        }
+        return Ok(());
+    }
+    let refs: Vec<&Page> = pages.iter().map(|p| &p.1).collect();
+    let found = takeoff::text::tags(&refs, args.limit);
+    for t in &found {
+        println!("{:>6}  {:<24} {:?}", t.count(), t.text, t.counts);
+    }
+    println!("{} tags offered", found.len());
     Ok(())
 }
 
@@ -878,6 +1032,8 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Inspect(a) => inspect(a),
         Command::Grids(a) => grids(a),
+        Command::Symbols(a) => symbols(a),
+        Command::Tags(a) => tags(a),
         Command::Count(a) => count(a),
         Command::Length(a) => length_cmd(a),
         Command::Svg(a) => svg(a),

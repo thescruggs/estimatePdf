@@ -10,7 +10,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.8. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.9. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -50,7 +50,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.8-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.9-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -59,15 +59,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\StubUp\takeoff-0.1.0-alpha.8-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.9-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.8-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.8-linux-x64
+tar -xzf takeoff-0.1.0-alpha.9-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.9-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -121,12 +121,27 @@ the count.
 Only what the sheet shows is counted: linework on a layer the drawing has switched off, cropped
 off the page, outside a clipping path, or drawn in white on white paper is left out.
 
+**Symbols over a background.** Electrical and mechanical plans are usually drawn dark over the
+architect's plan in light grey. Where the box you drag holds both, the grey is taken to be
+background and left out of the symbol, so a fixture picked over a floor hatch or a desk is still
+found where something else is behind it. Its copies are then looked for in the dark linework
+only: a bit of the background that happens to look like it is not counted. A box with only grey
+linework in it picks a symbol of the background (a door, a desk), counted in the grey linework.
+"Light grey" is a neutral grey no darker than mid-grey; black, dark grey and colours are not
+background.
+
 **Find symbols for you.** **Find symbols…** looks through every sheet for shapes that repeat and
 lists them with a small picture and a count. Tick the ones that are symbols and choose **Add as
 counts**: each becomes a count item ("Symbol 1", "Symbol 2", …) with its count on every sheet,
 ready to rename. It is a suggestion list: lettering drawn as lines and other repeated linework
 can show up too, and a symbol that only appears once, or always with different lines attached, is
 not offered. Pick those yourself.
+
+The list is in this order: symbols drawn dark, most frequent first; then shapes that are solid
+fill with no line in them (dots, arrowheads, the lettering of an engineer's seal); then what is
+drawn in the light grey of a background (doors, furniture). Dashes of dashed lines are not
+offered, and a symbol is put together from linework of its own kind, without the background it
+is drawn over.
 
 A copy that is part of a bigger found symbol (one winding of a transformer) belongs to the bigger
 one, and the counts in the list change as you tick and untick to show that. Those copies are
@@ -149,6 +164,15 @@ item like one made with Count text. The sheet's own number, ratings and sizes (`
 `2X4`) and what is only mentioned in notes are left out, and so are tags without a number
 (`GFI`, `WP`): count those with Count text. It is a list of guesses to choose from.
 
+**Tags on two lines.** Where a tag has a second line written under it, such as a light fixture's
+type over its circuit (`P1` over `4`), Find tags lists the tag again with that line, as `P1 / 4`:
+the `P1` fixtures on circuit 4, beside `P1` for all of them. These are listed unticked, since
+they split a count that is already offered. In Count text, type the two lines with a slash
+between them (`P1 / 4`). The highlight is one box around both lines. The second line must be a
+single short word or number, directly under the first and in the same size of lettering; one
+such tag drawn under another is read as two tags, and words evenly spaced in a column (a
+schedule) are not read as tags.
+
 **Show and hide.** The tick box at the start of each item shows or hides it on the sheets; **Hide
 all** / **Show all** does every item. A hidden item is still counted and exported. Working on a
 hidden item with a tool shows it again.
@@ -169,7 +193,8 @@ added and removed on each sheet.
 **Where to count.** The **Regions** menu draws boxes that apply to every count on the sheet:
 
 - **Don't count here:** drag a box around the symbol legend, or a detail drawn twice. Symbols
-  found inside are left out.
+  found inside are left out: they lose their highlight, and the box is drawn as a red cloud
+  marked "not counted", on the sheet and on the marked-up PDF.
 - **Count only here:** drag a box around the part of the sheet to count. Symbols found outside
   every such box are left out.
 
@@ -353,6 +378,11 @@ estimate inspect --styles drawings/*.pdf
 # The column lines read from each page, and the parts two pages both show.
 estimate grids drawings/*.pdf
 
+# What Find symbols and Find tags would offer, to check them on a drawing set.
+estimate symbols drawings/*.pdf
+estimate tags drawings/*.pdf
+estimate tags --lines drawings/E-101.pdf      # every line of text as read, with its box
+
 # The quantities of a takeoff saved by the viewer.
 estimate report takeoff.json
 estimate report takeoff.json --csv quantities.csv
@@ -425,7 +455,10 @@ paint, colour, width, dash and layer. Curves become a fixed number of chords.
 template segments (the ones whose lengths are rarest on the page) are laid over every page segment
 of the same length; each placement fixes a rotation and position, is slid onto the nearby ink, and
 the rest of the template is then checked point by point against the page's linework. It does not
-depend on how the exporter grouped lines into paths. Command-line options: `--rotation any|right|none`,
+depend on how the exporter grouped lines into paths. "The same length" is within a twentieth of
+the line's length, so a symbol drawn with short strokes (the chords of a circle) is not tried on
+every short line of a busy sheet; a line drawn twice is looked at once; and a symbol that looks
+the same turned (a circle, a square) is one copy, reported upright. Command-line options: `--rotation any|right|none`,
 `--mirror`, `--min-score` (how much of the symbol must be there), `--tolerance`,
 `--max-clutter` (reject a hit that has other linework inside it, to tell a bare symbol from a
 busier one that contains it), `--strokes-only`.
@@ -465,8 +498,14 @@ scale. A picked run follows touching ends and tees but not crossings.
 - **One scale per sheet** in the viewer (one per command in the CLI). A detail drawn at another
   scale on the same sheet needs per-area scales.
 - **Find symbols is a heuristic.** It looks for small connected shapes (up to about 1.3 in on the
-  sheet, lines up to about 0.7 in) that repeat, and offers at most 60. It has only been tried on
-  one sample; expect it to need tuning on real drawing sets.
+  sheet, lines up to about 0.7 in) that repeat, and offers at most 60. It has been tried on one
+  set of lighting plans exported from Revit; expect it to need tuning on other drawing sets.
+- **Background is told by its colour.** A symbol is separated from the background behind it
+  only where the background is a light neutral grey and the symbol is not. Where both are drawn
+  black, what is inside the box you drag is all taken as the symbol, as before.
+- **A legend's symbol is often not the plan's.** Fixtures drawn to scale on a plan are a
+  different size in a not-to-scale legend, so a symbol picked on the legend sheet is not found
+  on the plans. Pick it on a plan.
 - **Marks added by hand are not matched to linework.** They are counted where you put them.
 - **Whole PDFs are held in memory** while open. A zoomed-in sheet is drawn from sharp tiles
   that are kept while you pan (up to about 250 MB of them); very large sets and extreme zoom on

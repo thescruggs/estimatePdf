@@ -1674,7 +1674,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.checkbox(whole_word, "Whole tags only")
                         .on_hover_text("Don't count it inside a longer word or number: 52 is not counted in 152");
                     ui.label(
-                        RichText::new("Finds text the PDF holds as text. Lettering drawn as lines can't be found this way.")
+                        RichText::new("Finds text the PDF holds as text. Lettering drawn as lines can't be found this way. For a tag written on two lines, type both with a slash between: P1 / 4 counts P1 with 4 written under it.")
                             .small()
                             .weak(),
                     );
@@ -1706,7 +1706,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.set_min_width(380.0);
                     ui.label("These read as tags. Tick the ones to count on every sheet.");
                     ui.label(
-                        RichText::new("Capitals with a number, written on their own. Ratings such as 120V are left out, and so are tags without a number (GFI, WP): count those with Count text. Lettering drawn as lines can't be found.")
+                        RichText::new("Capitals with a number, written on their own. Ratings such as 120V are left out, and so are tags without a number (GFI, WP): count those with Count text. Lettering drawn as lines can't be found. A tag with a second line written under it is listed again with that line, unticked: P1 / 4 is P1 with 4 under it.")
                             .small()
                             .weak(),
                     );

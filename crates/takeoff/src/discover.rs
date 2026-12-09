@@ -13,7 +13,7 @@ use crate::{
     extract::Page,
     grid::SegGrid,
     point_segment_distance,
-    symbol::{Hit, MatchOptions, PageIndex, Template, find, template_from_region},
+    symbol::{Hit, MatchOptions, PageIndex, Template, Tone, find, template_of_tone},
 };
 
 /// Lines longer than this (points) are not part of a symbol: they join symbols.
@@ -27,6 +27,8 @@ const MAX_SIDE: f64 = 96.0;
 const MIN_SIDE: f64 = 5.0;
 /// Fewer lines than this is too plain to tell apart from stray linework.
 const MIN_SEGMENTS: usize = 3;
+/// A piece narrower than this is a line, not a symbol.
+const THIN: f64 = 1.5;
 
 /// One piece of connected linework on a page.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +41,9 @@ pub struct Cluster {
     pub diameter: f64,
     /// Two like pieces facing each other across a gap, taken as one: a transformer's windings.
     pub paired: bool,
+    /// Drawn in faint grey ([`crate::Style::faint`]): part of the background, if the sheet
+    /// has one.
+    pub faint: bool,
 }
 
 /// A symbol found on a set of pages.
@@ -50,6 +55,13 @@ pub struct Discovered {
     pub template: Template,
     /// A number that tells this symbol from the others found with it.
     pub id: usize,
+    /// Drawn in faint grey: a symbol of the background (a door, a desk), listed after the
+    /// symbols drawn dark.
+    pub faint: bool,
+    /// Made of filled shapes only, with no line in it: a dot, an arrowhead, or lettering
+    /// that was drawn as outlines (the words of an engineer's seal). Listed after the
+    /// symbols that have lines.
+    pub solid: bool,
     /// The matcher's hits for `template`, per page given.
     pub hits: Vec<Vec<Hit>>,
     /// Copies drawn slightly differently, which `template` itself does not match (a variant of
@@ -89,18 +101,37 @@ fn side(r: Rect) -> f64 {
 
 /// The pieces of connected short linework on a page that are the size of a symbol.
 pub fn clusters(page: &Page) -> Vec<Cluster> {
-    let keep = |s: &crate::Segment| {
-        let l = s.length();
-        l.is_finite() && (TINY..=LONG).contains(&l)
-    };
+    // A line drawn twice (common in CAD output) is one line of a symbol.
+    let mut seen = std::collections::HashSet::new();
+    let used: Vec<bool> = page
+        .segments
+        .iter()
+        .map(|s| {
+            let l = s.length();
+            let q = |p: Point| ((p[0] * 50.0).round() as i64, (p[1] * 50.0).round() as i64);
+            let (a, b) = (q(s.a), q(s.b));
+            l.is_finite()
+                && (TINY..=LONG).contains(&l)
+                && seen.insert(if a <= b { (a, b) } else { (b, a) })
+        })
+        .collect();
+    let keep = |i: usize| used.get(i).copied().unwrap_or(false);
+    let faint: Vec<bool> = page.styles.iter().map(crate::Style::faint).collect();
+    let is_faint = |s: &crate::Segment| faint.get(s.style as usize).copied().unwrap_or(false);
     let n = page.segments.len();
-    let grid = SegGrid::build(&page.segments, 4.0, keep);
+    let mut at = 0;
+    let grid = SegGrid::build(&page.segments, 4.0, |_| {
+        at += 1;
+        keep(at - 1)
+    });
     let mut parent: Vec<u32> = (0..n as u32).collect();
-    for (i, s) in page.segments.iter().enumerate().filter(|(_, s)| keep(s)) {
+    for (i, s) in page.segments.iter().enumerate().filter(|(i, _)| keep(*i)) {
         for end in [s.a, s.b] {
             grid.near(end, TOUCH, |j| {
+                // The background a symbol is drawn over touches it without being part of it.
                 if j as usize != i
                     && let Some(t) = page.segments.get(j as usize)
+                    && is_faint(t) == is_faint(s)
                     && point_segment_distance(end, t.a, t.b) <= TOUCH
                 {
                     let (a, b) = (root(&mut parent, i as u32), root(&mut parent, j));
@@ -116,10 +147,12 @@ pub fn clusters(page: &Page) -> Vec<Cluster> {
         segments: usize,
         length: f64,
         ends: Vec<Point>,
+        faint: bool,
     }
     let mut pieces: HashMap<u32, Piece> = HashMap::new();
-    for (i, s) in page.segments.iter().enumerate().filter(|(_, s)| keep(s)) {
+    for (i, s) in page.segments.iter().enumerate().filter(|(i, _)| keep(*i)) {
         let p = pieces.entry(root(&mut parent, i as u32)).or_insert(Piece {
+            faint: is_faint(s),
             rect: [
                 f64::INFINITY,
                 f64::INFINITY,
@@ -161,9 +194,9 @@ pub fn clusters(page: &Page) -> Vec<Cluster> {
     let merge = pieces.len() <= 6000;
     for p in pieces {
         if merge
-            && let Some(outer) = out
-                .iter_mut()
-                .find(|o| o.segments >= MIN_SEGMENTS && contains(o.rect, p.rect))
+            && let Some(outer) = out.iter_mut().find(|o| {
+                o.segments >= MIN_SEGMENTS && o.faint == p.faint && contains(o.rect, p.rect)
+            })
         {
             outer.segments += p.segments;
             outer.length += p.length;
@@ -181,9 +214,12 @@ pub fn clusters(page: &Page) -> Vec<Cluster> {
             length: p.length,
             diameter,
             paired: false,
+            faint: p.faint,
         });
     }
-    out.retain(|c| c.segments >= MIN_SEGMENTS && side(c.rect) >= MIN_SIDE);
+    // A piece with no width is a dash, or a line broken at the lines that cross it.
+    let thin = |r: Rect| (r[2] - r[0]).min(r[3] - r[1]) < THIN;
+    out.retain(|c| c.segments >= MIN_SEGMENTS && side(c.rect) >= MIN_SIDE && !thin(c.rect));
     pair(out)
 }
 
@@ -216,7 +252,9 @@ fn pair(mut all: Vec<Cluster>) -> Vec<Cluster> {
     let partners: Vec<Vec<usize>> = (0..all.len())
         .map(|i| {
             (0..all.len())
-                .filter(|j| *j != i && facing(all[i].rect, all[*j].rect))
+                .filter(|j| {
+                    *j != i && all[i].faint == all[*j].faint && facing(all[i].rect, all[*j].rect)
+                })
                 .collect()
         })
         .collect();
@@ -239,6 +277,7 @@ fn pair(mut all: Vec<Cluster>) -> Vec<Cluster> {
                 length: all[i].length + all[j].length,
                 diameter: dist([rect[0], rect[1]], [rect[2], rect[3]]),
                 paired: true,
+                faint: all[i].faint,
             };
             gone[j] = true;
         }
@@ -266,7 +305,8 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
         for c in clusters(page) {
             let same = by_size.entry(c.segments).or_default();
             let found = same.iter().copied().find(|g| {
-                alike(groups[*g].like.length, c.length)
+                groups[*g].like.faint == c.faint
+                    && alike(groups[*g].like.length, c.length)
                     && alike(groups[*g].like.diameter, c.diameter)
             });
             match found {
@@ -283,10 +323,13 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
     }
     // A joined pair is a repeat in itself; the matcher still has to find it twice.
     groups.retain(|g| g.members.len() >= 2 || g.like.paired);
+    // What is drawn dark comes before the background, so that a busy background does not
+    // use up the places in the list.
     groups.sort_by(|a, b| {
-        b.members
-            .len()
-            .cmp(&a.members.len())
+        a.like
+            .faint
+            .cmp(&b.like.faint)
+            .then(b.members.len().cmp(&a.members.len()))
             .then(b.like.length.total_cmp(&a.like.length))
     });
     groups.truncate(limit);
@@ -307,10 +350,39 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
         if known {
             continue;
         }
+        // Every one of these pieces lies inside a copy of a bigger symbol found already: they
+        // are what is left of copies that a line runs through, not a symbol of their own.
+        let size = |r: Rect| (r[2] - r[0]) * (r[3] - r[1]);
+        let parts = g.members.iter().all(|(slot, r)| {
+            out.iter().any(|d| {
+                d.hits[*slot]
+                    .iter()
+                    .chain(&d.extra[*slot])
+                    .any(|h| contains(h.rect, *r) && size(h.rect) >= 1.5 * size(*r))
+            })
+        });
+        if parts {
+            continue;
+        }
         let grown = [rect[0] - 0.6, rect[1] - 0.6, rect[2] + 0.6, rect[3] + 0.6];
-        let Ok(template) = template_from_region(pages[slot], grown, "", false) else {
+        let tone = if g.like.faint {
+            Tone::Faint
+        } else {
+            Tone::Foremost
+        };
+        let Ok(template) = template_of_tone(pages[slot], grown, "", false, tone) else {
             continue;
         };
+        if template.segments.len() < MIN_SEGMENTS || template.width.min(template.height) < THIN {
+            continue;
+        }
+        let solid = pages[slot]
+            .segments
+            .iter()
+            .filter(|s| crate::in_rect(s.a, grown, 0.0) && crate::in_rect(s.b, grown, 0.0))
+            .filter_map(|s| pages[slot].style(s))
+            .filter(|st| st.faint() == g.like.faint)
+            .all(|st| !st.stroked());
         let hits: Vec<Vec<Hit>> = indexes
             .iter()
             .map(|index| find(index, &template, options))
@@ -320,6 +392,8 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
             rect: grown,
             template,
             id: next_id,
+            faint: g.like.faint,
+            solid,
             extra: vec![Vec::new(); hits.len()],
             inside: vec![Vec::new(); hits.len()],
             hits,
@@ -334,16 +408,26 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
             (side(a.rect) - side(b.rect)).abs() <= side(a.rect) * 0.1
                 && dist(a.center, b.center) <= side(a.rect) * 0.1
         };
+        // Drawn slightly differently, not a plainer shape that fits inside it: a bare
+        // rectangle lies on every light fixture drawn as a rectangle with lines across it,
+        // and its other copies are not light fixtures.
+        let akin = |d: &Discovered| {
+            d.faint == found.faint
+                && d.solid == found.solid
+                && (d.template.length - found.template.length).abs()
+                    <= d.template.length.max(found.template.length) * 0.15
+        };
         let twin = out.iter().position(|d| {
-            d.hits
-                .iter()
-                .zip(&d.extra)
-                .zip(&found.hits)
-                .any(|((own, extra), new)| {
-                    own.iter()
-                        .chain(extra)
-                        .any(|a| new.iter().any(|b| same(a, b)))
-                })
+            akin(d)
+                && d.hits
+                    .iter()
+                    .zip(&d.extra)
+                    .zip(&found.hits)
+                    .any(|((own, extra), new)| {
+                        own.iter()
+                            .chain(extra)
+                            .any(|a| new.iter().any(|b| same(a, b)))
+                    })
         });
         match twin {
             Some(t) => {
@@ -395,6 +479,6 @@ pub fn discover(pages: &[&Page], options: &MatchOptions, limit: usize) -> Vec<Di
         }
     }
     out.retain(|d| d.count() >= 2);
-    out.sort_by_key(|d| std::cmp::Reverse(d.count()));
+    out.sort_by_key(|d| (d.faint, d.solid, std::cmp::Reverse(d.count())));
     out
 }

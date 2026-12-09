@@ -1159,8 +1159,10 @@ impl App {
                         .map(|t| TagOffer {
                             count: t.count(),
                             sheets: t.pages(),
+                            // A tag with its second line (`P1 / 4`) splits the count of the
+                            // tag itself: offered, and left for the user to tick.
+                            add: !t.text.contains(takeoff::text::STACK),
                             text: t.text,
-                            add: true,
                         })
                         .collect();
                     if list.is_empty() {

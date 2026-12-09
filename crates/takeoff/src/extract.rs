@@ -56,6 +56,16 @@ impl Style {
         f64::from(self.width_c) / 100.0
     }
 
+    /// Drawn in a light, neutral grey: how a drawing shows what is only there for reference,
+    /// such as the architect's plan under an electrical one. Black, dark grey and colours
+    /// are not faint.
+    pub fn faint(&self) -> bool {
+        self.color.is_some_and(|[r, g, b]| {
+            let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
+            hi - lo <= 24 && lo >= 90
+        })
+    }
+
     pub fn color_hex(&self) -> String {
         match self.color {
             Some([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
