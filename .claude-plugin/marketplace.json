@@ -1,0 +1,14 @@
+{
+  "name": "stubup",
+  "owner": { "name": "thescruggs" },
+  "metadata": {
+    "description": "Skills for quantity takeoffs and estimates with StubUp"
+  },
+  "plugins": [
+    {
+      "name": "stubup",
+      "source": "./plugin",
+      "description": "Take off PDF drawings and build estimates with StubUp: count symbols, measure conduit, check counts, price the quantities, package the backup, and take in revisions."
+    }
+  ]
+}

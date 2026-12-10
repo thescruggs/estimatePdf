@@ -7,6 +7,18 @@ use std::path::PathBuf;
 use estimate_app::App;
 
 fn main() -> eframe::Result {
+    // Started by Claude Code as the assistant's tool server: pass its messages to the window
+    // that is already open, and show nothing.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == estimate_app::ai::BRIDGE_FLAG)
+    {
+        if let Err(e) = estimate_app::ai::bridge() {
+            eprintln!("stubup tool bridge: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let viewport = egui::ViewportBuilder::default()
         .with_title("StubUp")
@@ -22,6 +34,8 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = App::new();
             app.set_context(&cc.egui_ctx);
+            // Claude Code sessions on this computer can find this window from now on.
+            app.ai.announce(Some(cc.egui_ctx.clone()));
             let dark = cc
                 .storage
                 .and_then(|s| s.get_string(estimate_app::DARK_KEY));

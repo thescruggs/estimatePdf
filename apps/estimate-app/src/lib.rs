@@ -2,6 +2,11 @@
 //! each sheet's scale and measure runs. All takeoff logic lives in the `takeoff` crate; this
 //! crate shows pages (rendered by PdfCraft's renderer) and turns clicks into edits of the job.
 
+pub mod ai;
+mod ai_image;
+mod ai_job;
+mod ai_read;
+mod ai_tools;
 mod canvas;
 mod panels;
 
@@ -426,6 +431,7 @@ pub struct Rename {
 }
 
 /// A repeated symbol the finder suggests counting.
+#[derive(Clone)]
 pub struct FoundSymbol {
     /// The sheet and box of the copy it was taken from.
     pub sheet: u64,
@@ -566,6 +572,77 @@ enum Msg {
         skipped: usize,
         result: Result<Vec<FoundSymbol>, String>,
     },
+    /// Work for the assistant finished on another thread: what is left to do with the app.
+    Ai(Box<dyn FnOnce(&mut App) + Send>),
+}
+
+/// A sheet to read: its id, file and page, and the page if it is in memory already.
+type SheetTask = (u64, PathBuf, usize, Option<Arc<Page>>);
+
+/// Look through sheets for symbols that repeat. Returns how many sheets could not be read and
+/// were left out, and what was found on the rest.
+fn search_symbols(tasks: Vec<SheetTask>) -> (usize, Result<Vec<FoundSymbol>, String>) {
+    // A sheet that can't be read is left out and reported, not a reason to find nothing.
+    let mut open: HashMap<PathBuf, Option<Document>> = HashMap::new();
+    let mut pages: Vec<(u64, Arc<Page>)> = Vec::new();
+    let mut skipped = 0;
+    for (sheet, file, index, cached) in tasks {
+        let page = cached.or_else(|| {
+            let doc = open
+                .entry(file.clone())
+                .or_insert_with(|| takeoff::open(&file).ok());
+            let page = takeoff::extract_page(doc.as_ref()?, index).ok()?;
+            Some(Arc::new(page))
+        });
+        match page {
+            Some(page) => pages.push((sheet, page)),
+            None => skipped += 1,
+        }
+    }
+    let refs: Vec<&Page> = pages.iter().map(|p| p.1.as_ref()).collect();
+    let options = MatchOptions {
+        tolerance: TOLERANCE,
+        min_score: MIN_SCORE,
+        rotation: Rotation::Any,
+        mirror: false,
+        max_clutter: None,
+    };
+    let sheets = |per_page: Vec<Vec<Hit>>| -> Vec<(u64, Vec<Hit>)> {
+        pages.iter().map(|p| p.0).zip(per_page).collect()
+    };
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        discover(&refs, &options, FIND_LIMIT)
+    }));
+    let result = match found {
+        Ok(list) => Ok(list
+            .into_iter()
+            .map(|d| FoundSymbol {
+                sheet: pages[d.page].0,
+                rect: d.rect,
+                template: d.template,
+                id: d.id,
+                hits: sheets(d.hits),
+                extra: sheets(d.extra),
+                inside: pages
+                    .iter()
+                    .map(|p| p.0)
+                    .zip(d.inside)
+                    .flat_map(|(sheet, part)| {
+                        part.into_iter()
+                            .map(move |(hit, owner)| (sheet, hit, owner))
+                    })
+                    .collect(),
+                add: true,
+            })
+            .collect()),
+        Err(_) => Err("the search stopped unexpectedly".to_string()),
+    };
+    let result = if pages.is_empty() {
+        Err("none of the sheets could be read".to_string())
+    } else {
+        result
+    };
+    (skipped, result)
 }
 
 type DiffKey = ((PathBuf, usize), (PathBuf, usize));
@@ -656,6 +733,8 @@ pub struct App {
     tweaking: bool,
     /// Draw what a revision changed over the sheet.
     pub show_changes: bool,
+    /// The assistant panel and its session.
+    pub ai: ai::Assistant,
     ctx: Option<egui::Context>,
 }
 
@@ -737,6 +816,7 @@ impl App {
             diff_failed: HashSet::new(),
             tweaking: false,
             show_changes: true,
+            ai: ai::Assistant::new(),
             ctx: None,
         }
     }
@@ -1287,6 +1367,7 @@ impl App {
                         Err(e) => self.say(format!("Couldn't search the sheets: {e}")),
                     }
                 }
+                Msg::Ai(then) => then(self),
                 Msg::Hits {
                     item,
                     sheet,
@@ -1331,6 +1412,7 @@ impl App {
                 }
             }
         }
+        ai::poll(self);
         // A result that wants a dialog waits for the one on screen.
         if self.dialog.is_none()
             && let Some(next) = self.waiting.pop_front()
@@ -1714,6 +1796,18 @@ impl App {
         }
     }
 
+    /// Every sheet, as a task for a background search.
+    fn sheet_tasks(&self) -> Vec<SheetTask> {
+        self.job
+            .sheets
+            .iter()
+            .map(|s| {
+                let cached = self.pages.get(&s.id).map(|l| l.page.clone());
+                (s.id, s.file.clone(), s.page, cached)
+            })
+            .collect()
+    }
+
     /// Whether the search for repeated symbols is running.
     pub fn finding(&self) -> bool {
         self.finding.is_some()
@@ -1732,78 +1826,10 @@ impl App {
         self.generation += 1;
         let generation = self.generation;
         self.finding = Some(generation);
-        type Task = (u64, PathBuf, usize, Option<Arc<Page>>);
-        let tasks: Vec<Task> = self
-            .job
-            .sheets
-            .iter()
-            .map(|s| {
-                let cached = self.pages.get(&s.id).map(|l| l.page.clone());
-                (s.id, s.file.clone(), s.page, cached)
-            })
-            .collect();
+        let tasks = self.sheet_tasks();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            // A sheet that can't be read is left out and reported, not a reason to find nothing.
-            let mut open: HashMap<PathBuf, Option<Document>> = HashMap::new();
-            let mut pages: Vec<(u64, Arc<Page>)> = Vec::new();
-            let mut skipped = 0;
-            for (sheet, file, index, cached) in tasks {
-                let page = cached.or_else(|| {
-                    let doc = open
-                        .entry(file.clone())
-                        .or_insert_with(|| takeoff::open(&file).ok());
-                    let page = takeoff::extract_page(doc.as_ref()?, index).ok()?;
-                    Some(Arc::new(page))
-                });
-                match page {
-                    Some(page) => pages.push((sheet, page)),
-                    None => skipped += 1,
-                }
-            }
-            let refs: Vec<&Page> = pages.iter().map(|p| p.1.as_ref()).collect();
-            let options = MatchOptions {
-                tolerance: TOLERANCE,
-                min_score: MIN_SCORE,
-                rotation: Rotation::Any,
-                mirror: false,
-                max_clutter: None,
-            };
-            let sheets = |per_page: Vec<Vec<Hit>>| -> Vec<(u64, Vec<Hit>)> {
-                pages.iter().map(|p| p.0).zip(per_page).collect()
-            };
-            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                discover(&refs, &options, FIND_LIMIT)
-            }));
-            let result = match found {
-                Ok(list) => Ok(list
-                    .into_iter()
-                    .map(|d| FoundSymbol {
-                        sheet: pages[d.page].0,
-                        rect: d.rect,
-                        template: d.template,
-                        id: d.id,
-                        hits: sheets(d.hits),
-                        extra: sheets(d.extra),
-                        inside: pages
-                            .iter()
-                            .map(|p| p.0)
-                            .zip(d.inside)
-                            .flat_map(|(sheet, part)| {
-                                part.into_iter()
-                                    .map(move |(hit, owner)| (sheet, hit, owner))
-                            })
-                            .collect(),
-                        add: true,
-                    })
-                    .collect()),
-                Err(_) => Err("the search stopped unexpectedly".to_string()),
-            };
-            let result = if pages.is_empty() {
-                Err("none of the sheets could be read".to_string())
-            } else {
-                result
-            };
+            let (skipped, result) = search_symbols(tasks);
             let _ = tx.send(Msg::Found {
                 generation,
                 skipped,
@@ -1819,23 +1845,39 @@ impl App {
     /// Add the ticked symbols of a finder result as count items, with their counts. One undo
     /// step. Returns how many were added.
     pub fn add_found(&mut self, list: Vec<FoundSymbol>) -> usize {
+        self.add_found_named(list, &HashMap::new()).len()
+    }
+
+    /// [`App::add_found`], with names for some of the symbols (by `id`) in place of
+    /// "Symbol 1". Returns the count items added, in the order of the list.
+    pub(crate) fn add_found_named(
+        &mut self,
+        list: Vec<FoundSymbol>,
+        names: &HashMap<usize, String>,
+    ) -> Vec<u64> {
         let picked: Vec<FoundSymbol> = list.into_iter().filter(|f| f.add).collect();
         if picked.is_empty() {
-            return 0;
+            return Vec::new();
         }
         let mut first = None;
         let wanted: HashSet<usize> = picked.iter().map(|f| f.id).collect();
         let added = self.edit(|job| {
             let mut n = 1;
+            let mut items = Vec::new();
             for f in &picked {
-                let name = loop {
-                    let name = format!("Symbol {n}");
-                    n += 1;
-                    if job.items.iter().all(|i| i.name != name) {
-                        break name;
-                    }
+                let given = names.get(&f.id).map(|n| n.trim()).filter(|n| !n.is_empty());
+                let name = match given {
+                    Some(name) => name.to_string(),
+                    None => loop {
+                        let name = format!("Symbol {n}");
+                        n += 1;
+                        if job.items.iter().all(|i| i.name != name) {
+                            break name;
+                        }
+                    },
                 };
                 let item = job.add_count(&name);
+                items.push(item);
                 first.get_or_insert(item);
                 let mut template = f.template.clone();
                 template.name = name;
@@ -1880,13 +1922,14 @@ impl App {
                     }
                 }
             }
-            Ok(picked.len())
+            Ok(items)
         });
-        let added = added.unwrap_or(0);
-        if added > 0 {
+        let added = added.unwrap_or_default();
+        if !added.is_empty() {
             self.active = first.or(self.active);
             self.say(format!(
-                "Added {added} count item(s). Rename them, and hide or delete the ones you don't need."
+                "Added {} count item(s). Rename them, and hide or delete the ones you don't need.",
+                added.len()
             ));
         }
         added
@@ -2843,6 +2886,7 @@ impl eframe::App for App {
         panels::top(self, ui);
         panels::status(self, ui);
         panels::sheets(self, ui);
+        ai::panel(self, ui);
         panels::items(self, ui);
         egui::CentralPanel::default()
             .frame(

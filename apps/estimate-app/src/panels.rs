@@ -316,6 +316,16 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.label(RichText::new("Keys").weak().underline())
                 .on_hover_text(crate::SHORTCUTS);
+            ui.separator();
+            if ui
+                .selectable_label(app.ai.open, "Claude")
+                .on_hover_text("Have Claude Code work on this takeoff from a window of its own: find symbols, measure conduit, set scales, mark what is outside the cut lines.")
+                .clicked()
+            {
+                app.ai.open = !app.ai.open;
+                // The sheet has more or less room now.
+                app.view.fit();
+            }
             if app.revised() {
                 ui.separator();
                 ui.checkbox(&mut app.show_changes, "Show changes")

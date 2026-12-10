@@ -1,0 +1,10 @@
+{
+  "name": "stubup",
+  "version": "0.1.0-alpha.10",
+  "description": "Take off PDF drawings and build estimates with StubUp: count symbols, measure conduit, check counts, price the quantities, package the backup, and take in revisions.",
+  "author": { "name": "thescruggs" },
+  "homepage": "https://github.com/thescruggs/estimatePdf",
+  "repository": "https://github.com/thescruggs/estimatePdf",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["takeoff", "estimating", "construction", "pdf", "electrical"]
+}

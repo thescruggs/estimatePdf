@@ -10,7 +10,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.9. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.10. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -50,7 +50,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.9-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.10-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -59,15 +59,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\StubUp\takeoff-0.1.0-alpha.9-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.10-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.9-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.9-linux-x64
+tar -xzf takeoff-0.1.0-alpha.10-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.10-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -336,6 +336,79 @@ changed everywhere. Undo puts the earlier drawing back.
 - **Undo / Redo** (Ctrl+Z, Ctrl+Shift+Z) cover every edit, including values changed in the
   right-hand panel (a dragged value or a spell of typing is one step).
 
+### 9. Have Claude work on the takeoff
+
+**Claude** in the toolbar opens a panel that starts [Claude Code](https://claude.com/claude-code)
+in a terminal window of its own, connected to the takeoff that is open. You type what you want
+there; what Claude does appears on the sheets as it happens, is listed in the panel, and is
+undone with Undo like anything else.
+
+- **Open Claude** starts it for you to type to. The four buttons under it start it on a job:
+  **Find symbols** (find the shapes that repeat, work out what each is, and add the real ones
+  as named counts), **Measure conduit** (find how runs are drawn on the sheet on screen and
+  measure them on the linework), **Set the scales** (from the scale note, or by calibrating on
+  a scale bar or dimension) and **Mark outside the cut lines** (find match lines, borders,
+  title blocks and legends, and put "Don't count here" regions over what is outside the plan).
+- **Anything else you can do in the window**, Claude can do when asked: add drawings, name
+  and colour items, count by hand (add, remove and move marks, or change how a symbol is
+  matched), count tags, measure areas and volumes with cut-outs, set conductors, drops and
+  waste on a length, name sheets from their title blocks, set zones, find what is drawn twice,
+  take in a revision, undo, save, and write the CSV and the marked-up PDFs.
+- **It reads the drawing, not just a picture of it.** Besides looking at a sheet, Claude can
+  read what the PDF holds: the linework in a box point by point with its line styles, the
+  symbol-sized shapes and how many are alike, blocks the CAD program kept (a block's
+  placements are an exact count) and layers, every tag with where it is written, the column
+  grid, what lies at a point, and what a symbol box would match before it is counted.
+- **Estimates.** Claude reads the quantities exactly as Export CSV writes them, so it can build
+  an estimate from them: give it your prices, or a price sheet, and say what you want back.
+  Because it is an ordinary Claude Code session, your own skills and files work alongside the
+  takeoff: a skill that fills in your estimate workbook can take its counts straight from it.
+  Prices, labour units and markups are yours; Claude is told not to make them up.
+- **Signing in** is Claude Code's own: the first time, it asks you to sign in with a Claude
+  subscription or to use an API key (`ANTHROPIC_API_KEY`). StubUp never sees either.
+- **Copy command** gives the command line, to run in a terminal of your own instead.
+
+Claude Code must be installed and on the `PATH`. It is started in the folder of the takeoff
+(or of the first drawing), with StubUp's tools allowed without asking, since each can be
+undone; anything else it wants to do, it asks you in its window as usual. The tools only work
+while StubUp is open.
+
+**From any Claude Code session.** **Connect Claude Code** in the panel adds StubUp's tools to
+Claude Code for good (it runs `claude mcp add --scope user stubup -- <estimate-app>
+--mcp-bridge`). Every session you start afterwards, in any folder, has them, and they work
+whenever StubUp is open: a running StubUp leaves a note of how to reach it in
+`~/.stubup/mcp.json`, readable by you only. With StubUp closed the tools are still listed and
+answer that it is not open. Do it again if you move StubUp to another folder. The first time
+Claude uses a tool in such a session it asks your permission.
+
+**Skills.** The repository is also a Claude Code plugin with skills for the work an estimator
+does with a takeoff. In Claude Code:
+
+```
+/plugin marketplace add thescruggs/estimatePdf
+/plugin install stubup@stubup
+```
+
+| Skill | Does |
+|---|---|
+| `/stubup:takeoff` | A drawing set from start to finish: sheets, scales, what is not plan, symbols, runs. |
+| `/stubup:count-check` | Goes over the counts sheet by sheet and corrects them by hand. |
+| `/stubup:conduit-runs` | Conduit and wire by size, with conductors, drops and waste. |
+| `/stubup:estimate` | Prices the quantities into an estimate from your prices. |
+| `/stubup:bid-package` | Writes the quantities, the marked-up drawings and a scope sheet. |
+| `/stubup:revision` | Takes in revised drawings and reports what changed in the quantities. |
+
+They are plain text in [`plugin/skills`](plugin/skills): change them to how you work. The
+skills need the tools, so do **Connect Claude Code** first.
+
+**What is sent.** To look at a sheet Claude is sent a picture of it, its text, or a list of its
+lines, and those go to Anthropic under your own account's terms. Nothing is sent until you
+start Claude and ask for something. Don't use it on drawings you may not share.
+
+**Check the result.** Claude reads positions from pictures and lists of lines, and can name a
+symbol wrongly, take a detail's scale for the plan's, or follow a wall instead of a conduit.
+It is told to say what it was unsure of. Look at what it marked before pricing from it.
+
 ### Keyboard shortcuts
 
 Single keys work when no text field has the cursor. Hover **Keys** in the toolbar for this list.
@@ -418,7 +491,7 @@ cargo test                 # synthetic drawings only; needs no sample files
 cargo build --release      # target/release/estimate-app and target/release/estimate
 ```
 
-Last built against PdfCraft commit `2f42c74`. The renderer needs PdfCraft's patched PDF
+Last built against PdfCraft commit `83ba137` (branch `fix/to-unicode-unspaced-hex`). The renderer needs PdfCraft's patched PDF
 libraries, so the workspace `Cargo.toml` repeats its `[patch.crates-io]` entries.
 
 Release archives:
@@ -441,8 +514,9 @@ bring `licenses/THIRD-PARTY-CRATES.txt` and the notice up to date before packagi
 | Path | What |
 |---|---|
 | `crates/takeoff` | The engine. No UI. Page → styled segments and text, symbol matching, run lengths, scales, zones, revision compare, PDF markup, SVG overlay. |
-| `apps/estimate-app` | `estimate-app`, the takeoff viewer: count, correct by hand, set scales, measure. |
+| `apps/estimate-app` | `estimate-app`, the takeoff viewer: count, correct by hand, set scales, measure. `src/ai.rs` serves the takeoff to Claude Code as MCP tools; `src/ai_tools.rs`, `src/ai_read.rs` and `src/ai_job.rs` are the tools. |
 | `apps/estimate-cli` | `estimate`, a command line over the engine, for testing on real drawings. |
+| `plugin/` | The Claude Code plugin: skills for takeoffs and estimates. `.claude-plugin/marketplace.json` lets Claude Code install it from this repository. |
 | `samples/` | Drawings to test with. Git-ignored: work sets are confidential and web samples aren't ours to redistribute. |
 
 ## How it works
@@ -514,6 +588,16 @@ scale. A picked run follows touching ends and tees but not crossings.
   the drawing.
 - **Conduit size from text tags** (`3/4"C`) is not read; sizes are told apart by style or layer.
 - **Scans**: symbols are not found automatically; calibrate and measure by hand.
+- **Claude works from pictures and lists of lines.** Where it places a mark, a run or a region
+  by eye it can be off by a symbol's width; it is given exact line ends and text boxes to work
+  from, and snapping, but check what it marked. Regions are boxes, so a match line at an
+  angle or a stepped one is covered by several. It cannot pan, zoom or switch tools in the
+  window, only choose the sheet on screen. Files it reads and writes must be given as full
+  paths. Opening the terminal window has been tried on Linux only; on Windows and macOS use
+  **Copy command** if it does not open.
+- **One StubUp at a time for Claude.** With two StubUp windows open, a Claude Code session
+  you started yourself reaches the one opened last. A session started with **Open Claude**
+  always reaches the window it was started from.
 - **Windows build** is cross-compiled and has had little testing on real Windows machines.
 
 ## Next
