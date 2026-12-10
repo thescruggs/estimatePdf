@@ -133,6 +133,66 @@ pub fn lines(page: &Page, ids: impl IntoIterator<Item = usize>) -> Vec<[Point; 2
     )
 }
 
+/// Lines joined end to end into paths, so that a traced run is a few long paths rather than a
+/// two-point path per line: a whole line style can be hundreds of thousands of lines, and a
+/// run is copied on every edit and undo step.
+///
+/// Lines are chained where they share an end point exactly. Where more than two lines meet
+/// (a tee, a crossing drawn as four lines) a path ends, so no line is drawn twice and none is
+/// left out: the paths' total length is the lines'. The same lines in the same order always
+/// give the same paths, in the order of the first line of each.
+pub fn polylines(lines: &[[Point; 2]]) -> Vec<Vec<Point>> {
+    // An end point as a key: exactly the same point, with -0 the same as 0.
+    let at = |p: Point| ((p[0] + 0.0).to_bits(), (p[1] + 0.0).to_bits());
+    let mut ends: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        ends.entry(at(l[0])).or_default().push(i);
+        ends.entry(at(l[1])).or_default().push(i);
+    }
+    // The one other line that goes on from `p`, if exactly two lines meet there.
+    let next = |p: Point, from: usize| -> Option<usize> {
+        match ends.get(&at(p))?.as_slice() {
+            [a, b] if *a == from => Some(*b),
+            [a, b] if *b == from => Some(*a),
+            _ => None,
+        }
+    };
+    let mut used = vec![false; lines.len()];
+    let mut out = Vec::new();
+    for start in 0..lines.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut path = std::collections::VecDeque::from([lines[start][0], lines[start][1]]);
+        // Onward from the line's second end, then back from its first.
+        for forward in [true, false] {
+            let mut from = start;
+            loop {
+                let end = if forward {
+                    path[path.len() - 1]
+                } else {
+                    path[0]
+                };
+                let Some(line) = next(end, from).filter(|l| !used[*l]) else {
+                    break;
+                };
+                used[line] = true;
+                let [a, b] = lines[line];
+                let far = if at(a) == at(end) { b } else { a };
+                if forward {
+                    path.push_back(far);
+                } else {
+                    path.push_front(far);
+                }
+                from = line;
+            }
+        }
+        out.push(Vec::from(path));
+    }
+    out
+}
+
 /// Total stroked length per style, longest first. Fills (text outlines, solid shapes) have no
 /// length and are left out.
 pub fn style_totals(page: &Page) -> Vec<StyleTotal> {

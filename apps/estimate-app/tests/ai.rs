@@ -2,7 +2,7 @@
 //! socket, one JSON-RPC message per line, with the app polled as its window would poll it.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::PathBuf,
     sync::mpsc::{Receiver, channel},
@@ -73,6 +73,37 @@ fn drawing() -> Vec<u8> {
     pdf(400.0, 300.0, font, &content)
 }
 
+/// Say hello to the tool server as a bridge does, and return its answer: the proof that it
+/// knows the token.
+fn greet(out: &mut TcpStream, nonce: &str) -> String {
+    writeln!(out, "hello {nonce}").expect("says hello");
+    out.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    // Byte by byte, so nothing after the line is taken from the stream.
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while out.read(&mut byte).expect("the proof") == 1 && byte[0] != b'\n' {
+        line.push(byte[0]);
+    }
+    out.set_read_timeout(None).expect("timeout");
+    String::from_utf8(line).expect("text")
+}
+
+/// Connect to the tool server as a bridge does: check that it is the window, then give the
+/// token.
+fn connect(port: u16, token: &str) -> TcpStream {
+    let mut out = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let proof = greet(&mut out, nonce);
+    assert_eq!(
+        proof,
+        estimate_app::ai::proof(token, nonce),
+        "not the window"
+    );
+    writeln!(out, "{token}").expect("sends the token");
+    out
+}
+
 /// The app with the drawing open and a connection to its tool server.
 struct Bench {
     app: App,
@@ -92,8 +123,7 @@ impl Bench {
         let mut app = App::new();
         app.add_files(&[file]);
         let (port, token) = app.ai.serve(None).expect("serves");
-        let mut out = TcpStream::connect(("127.0.0.1", port)).expect("connects");
-        writeln!(out, "{token}").expect("sends the token");
+        let out = connect(port, &token);
         let read = out.try_clone().expect("clones");
         let (tx, answers) = channel();
         std::thread::spawn(move || {
@@ -195,6 +225,7 @@ fn a_wrong_token_is_not_served() {
     let mut b = Bench::new("token");
     let (port, _) = b.app.ai.serve(None).expect("serving");
     let mut stranger = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+    greet(&mut stranger, "fedcba9876543210fedcba9876543210");
     // The server may hang up as soon as it has read the wrong token: a write after that
     // failing is the same answer as nothing coming back.
     let _ = writeln!(stranger, "not-the-token");
@@ -206,6 +237,50 @@ fn a_wrong_token_is_not_served() {
     let mut line = String::new();
     let read = BufReader::new(stranger).read_line(&mut line).unwrap_or(0);
     assert_eq!(read, 0, "answered a stranger: {line}");
+
+    // Nor one that starts with the token, without asking the window to prove itself first.
+    let (_, token) = b.app.ai.serve(None).expect("serving");
+    let mut hasty = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+    let _ = writeln!(hasty, "{token}");
+    let _ = writeln!(
+        hasty,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    );
+    let mut line = String::new();
+    let read = BufReader::new(hasty).read_line(&mut line).unwrap_or(0);
+    assert_eq!(read, 0, "answered without the greeting: {line}");
+}
+
+/// A connection that sends a flood with no line break is hung up on, not read to the end.
+#[test]
+fn a_flood_before_the_token_is_cut_off() {
+    let mut b = Bench::new("flood");
+    let (port, _) = b.app.ai.serve(None).expect("serving");
+    let mut flood = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+    flood
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..16 {
+        // Once the server has hung up, writing fails: that is the answer wanted.
+        if flood.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    let mut answer = Vec::new();
+    match flood.read_to_end(&mut answer) {
+        Ok(_) => assert!(answer.is_empty(), "answered a flood"),
+        Err(e) => assert!(
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the connection was left open: {e}"
+        ),
+    }
+    b.app.poll();
+    assert!(b.app.ai.log.is_empty());
 }
 
 #[test]
@@ -438,7 +513,7 @@ fn the_drawing_is_read_as_geometry() {
         json!({"sheet": sheet, "rect": [48, 88, 62, 110]}),
     );
     assert!(
-        vectors.contains("3 path(s) in 1 line style(s)"),
+        vectors.contains("3 paths in 1 line style touch"),
         "{vectors}"
     );
     assert!(
@@ -473,7 +548,7 @@ fn the_drawing_is_read_as_geometry() {
         "read_shapes",
         json!({"sheet": sheet, "rect": [40, 80, 70, 115]}),
     );
-    assert!(one.starts_with("1 shape(s) in that box"), "{one}");
+    assert!(one.starts_with("1 shape in that box"), "{one}");
 
     // What a box would match, without adding anything.
     let tried: Value = serde_json::from_str(&b.ok(
@@ -526,7 +601,7 @@ fn tags_are_read_with_their_places() {
     b.ok("add_drawings", json!({"files": [file]}));
     let sheet = b.app.job.sheets[1].id;
     let tags = b.ok("read_tags", json!({"sheet": sheet}));
-    assert!(tags.starts_with("2 tag(s) written 3 time(s)"), "{tags}");
+    assert!(tags.starts_with("2 tags written 3 times"), "{tags}");
     let lp = tags
         .lines()
         .find(|l| l.starts_with("LP-1 ×2"))
@@ -537,7 +612,7 @@ fn tags_are_read_with_their_places() {
         json!({"sheet": sheet, "rect": [250, 150, 400, 250]}),
     );
     assert!(
-        part.starts_with("1 tag(s) written 1 time(s)") && part.contains("EF-3"),
+        part.starts_with("1 tag written 1 time") && part.contains("EF-3"),
         "{part}"
     );
 }
@@ -556,11 +631,11 @@ fn counts_are_made_named_and_corrected_by_hand() {
         json!({"item": item, "sheet": sheet, "points": [[100, 100], [200, 120], [100, 101]]}),
     );
     assert!(
-        added.contains("2 mark(s) added") && added.contains("1 already counted"),
+        added.contains("2 marks added") && added.contains("1 already counted"),
         "{added}"
     );
     let marks = b.ok("list_marks", json!({"item": item}));
-    assert!(marks.starts_with("2 mark(s), 2 counted"), "{marks}");
+    assert!(marks.starts_with("2 marks, 2 counted"), "{marks}");
     let removed = b.ok(
         "remove_marks",
         json!({"item": item, "sheet": sheet, "points": [[200, 120]]}),
@@ -586,7 +661,7 @@ fn counts_are_made_named_and_corrected_by_hand() {
         json!({"item": symbol, "sheet": sheet, "points": [[55, 95]]}),
     );
     assert!(
-        back.contains("1 removed one(s) put back") && back.contains("from 3 to 4"),
+        back.contains("1 removed one put back") && back.contains("from 3 to 4"),
         "{back}"
     );
 
@@ -707,7 +782,7 @@ fn quantities_are_ordered_exported_and_saved() {
     b.ok("update_item", json!({"item": count, "code": "REC-20"}));
     let accubid_path = dir.join("accubid.csv");
     let written = b.ok("export_accubid", json!({"path": accubid_path}));
-    assert!(written.contains("item(s) have no code"), "{written}");
+    assert!(written.contains("3 items have no code"), "{written}");
     let accubid = std::fs::read_to_string(&accubid_path).expect("the list");
     assert!(
         accubid.starts_with("Item,Qty,Unit,Part,Location,Group,Note\n"),
@@ -722,7 +797,7 @@ fn quantities_are_ordered_exported_and_saved() {
         "{accubid}"
     );
     let marked = b.ok("export_marked_pdf", json!({"folder": dir.join("marked")}));
-    assert!(marked.contains("Wrote 1 marked-up PDF(s)"), "{marked}");
+    assert!(marked.contains("Wrote 1 marked-up PDF:"), "{marked}");
     assert!(
         std::fs::read(dir.join("marked").join("E-101-takeoff.pdf"))
             .is_ok_and(|b| b.starts_with(b"%PDF"))
@@ -739,14 +814,82 @@ fn quantities_are_ordered_exported_and_saved() {
     b.ok("undo", json!({}));
     assert!(b.ok("quantities", json!({})).contains(",ft,"));
     b.ok("redo", json!({}));
-    let (text, failed) = b.tool("open_takeoff", json!({"path": saved}));
-    assert!(failed && text.contains("unsaved"), "{text}");
-    let opened = b.ok(
+    // Unsaved changes are never thrown away by a tool: they are saved first.
+    let (text, failed) = b.tool(
         "open_takeoff",
         json!({"path": saved, "discard_changes": true}),
     );
-    assert!(opened.contains("1 sheet(s)"), "{opened}");
-    assert!(b.ok("quantities", json!({})).contains(",ft,"));
+    assert!(failed && text.contains("unsaved"), "{text}");
+    b.ok("save_takeoff", json!({}));
+    let opened = b.ok("open_takeoff", json!({"path": saved}));
+    assert!(opened.contains(": 1 sheet, "), "{opened}");
+    assert!(b.ok("quantities", json!({})).contains(",m,"));
+}
+
+#[test]
+fn files_are_written_only_where_they_should_be() {
+    let mut b = Bench::new("guarded");
+    let dir = b._dir.clone();
+    // The wrong kind of file is refused, whatever case the extension is in.
+    let (text, failed) = b.tool("export_csv", json!({"path": dir.join("notes.txt")}));
+    assert!(failed && text.contains(".csv"), "{text}");
+    let (text, failed) = b.tool("save_takeoff", json!({"path": dir.join("takeoff.csv")}));
+    assert!(failed && text.contains(".json"), "{text}");
+    b.ok("export_csv", json!({"path": dir.join("UPPER.CSV")}));
+
+    // A file that was there already is not replaced...
+    let theirs = dir.join("theirs.csv");
+    std::fs::write(&theirs, "the user's own").expect("writes");
+    for tool in ["export_csv", "export_accubid"] {
+        let (text, failed) = b.tool(tool, json!({"path": theirs}));
+        assert!(failed && text.contains("new file name"), "{tool}: {text}");
+    }
+    let (text, failed) = b.tool("save_takeoff", json!({"path": dir.join("E-101.pdf")}));
+    assert!(failed, "{text}");
+    let json_there = dir.join("theirs.json");
+    std::fs::write(&json_there, "{}").expect("writes");
+    let (text, failed) = b.tool("save_takeoff", json!({"path": json_there}));
+    assert!(failed && text.contains("new file name"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&theirs).expect("reads"),
+        "the user's own"
+    );
+
+    // ...but one written earlier in the session is written again.
+    let ours = dir.join("ours.csv");
+    b.ok("export_csv", json!({"path": ours}));
+    b.ok("export_csv", json!({"path": ours}));
+    b.ok("export_accubid", json!({"path": ours}));
+    let saved = dir.join("job.json");
+    b.ok("save_takeoff", json!({"path": saved}));
+    b.ok("save_takeoff", json!({"path": saved}));
+
+    // Marked-up PDFs go only into a new or empty folder, or one they were written into
+    // before: the folder the drawings are in has the user's files.
+    let (text, failed) = b.tool("export_marked_pdf", json!({"folder": dir}));
+    assert!(failed && text.contains("new folder"), "{text}");
+    let (text, failed) = b.tool("export_marked_pdf", json!({"folder": theirs}));
+    assert!(failed && text.contains("new folder"), "{text}");
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).expect("makes a folder");
+    b.ok("export_marked_pdf", json!({"folder": empty}));
+    b.ok("export_marked_pdf", json!({"folder": empty}));
+    b.ok("export_marked_pdf", json!({"folder": dir.join("new")}));
+
+    // Names are one line of plain text.
+    let (text, failed) = b.tool(
+        "new_item",
+        json!({"kind": "count", "name": "Receptacle\nTotal,999"}),
+    );
+    assert!(failed && text.contains("line breaks"), "{text}");
+    let sheet = b.sheet();
+    let (text, failed) = b.tool(
+        "rename_sheet",
+        json!({"sheet": sheet, "name": "E-101\r\nE-102"}),
+    );
+    assert!(failed && text.contains("line breaks"), "{text}");
+    assert!(b.app.job.items.is_empty());
+    assert_eq!(b.app.job.sheets[0].name, "E-101");
 }
 
 #[test]
@@ -760,7 +903,7 @@ fn sheets_are_added_read_revised_and_removed() {
     );
     let tags = b.ok("find_tags", json!({}));
     assert!(
-        tags.contains("No tags") || tags.contains("tag(s) found"),
+        tags.contains("No tags") || tags.contains("found, most frequent first"),
         "{tags}"
     );
     let numbers = b.ok("read_sheet_numbers", json!({}));
@@ -963,8 +1106,7 @@ fn the_panel_shows_what_claude_did() {
     // A session connects and calls two tools, one of which fails.
     let ctx = h.ctx.clone();
     let (port, token) = h.state_mut().ai.serve(Some(ctx)).expect("serves");
-    let mut out = TcpStream::connect(("127.0.0.1", port)).expect("connects");
-    writeln!(out, "{token}").expect("token");
+    let mut out = connect(port, &token);
     let sheet = h.state().job.sheets[0].id;
     for (id, name, args) in [
         (1, "set_scale", json!({"scale": "1/8in=1ft"})),
@@ -1000,7 +1142,7 @@ fn the_panel_shows_what_claude_did() {
     );
     assert!(app.job.sheets[0].scale.is_some());
     h.get_by_label("connected");
-    h.get_by_label("Scale 1/8in=1ft set on 1 sheet(s): 1 in on the sheet is 8.00 ft.");
+    h.get_by_label("Scale 1/8in=1ft set on 1 sheet: 1 in on the sheet is 8.00 ft.");
     if let Some(shots) = std::env::var_os("TAKEOFF_SHOTS") {
         let image = h.render().expect("renders");
         image
@@ -1101,4 +1243,27 @@ fn live() {
         b._dir.join("marked").join("E-101-takeoff.pdf").is_file(),
         "no marked PDF"
     );
+}
+
+/// The quantities are kept between frames and tool calls, and worked out again when the
+/// takeoff changes, by a tool or by undo.
+#[test]
+fn quantities_are_worked_out_again_only_when_the_takeoff_changes() {
+    let mut b = Bench::new("cache");
+    let sheet = b.sheet();
+    let first = b.app.summary();
+    assert!(std::sync::Arc::ptr_eq(&first, &b.app.summary()));
+    let made: Value =
+        serde_json::from_str(&b.ok("new_item", json!({"kind": "count", "name": "Box"})))
+            .expect("json");
+    b.ok(
+        "add_marks",
+        json!({"item": made["item"], "sheet": sheet, "points": [[100, 100], [200, 100]]}),
+    );
+    let now = b.app.summary();
+    assert!(!std::sync::Arc::ptr_eq(&first, &now));
+    assert_eq!(*now, b.app.job.summary());
+    assert_eq!(now.counts.iter().map(|r| r.total).sum::<usize>(), 2);
+    b.app.undo();
+    assert_eq!(*b.app.summary(), b.app.job.summary());
 }

@@ -1833,24 +1833,36 @@ impl Job {
 
     /// Counts and lengths by item and sheet, in item then sheet order. Sheets with nothing on
     /// them for an item are left out.
+    ///
+    /// Each item's marks, runs and shapes are sorted by sheet once, in the order they are kept,
+    /// so a big takeoff on many sheets is not gone through once per sheet; sums are taken in
+    /// the same order as before, so the totals are the same to the last digit.
     pub fn summary(&self) -> Summary {
+        use std::collections::HashMap;
+        /// What an item has on each sheet, by sheet id, in the item's own order.
+        fn by_sheet<'a, T>(all: impl IntoIterator<Item = (u64, &'a T)>) -> HashMap<u64, Vec<&'a T>>
+        where
+            T: 'a,
+        {
+            let mut out: HashMap<u64, Vec<&T>> = HashMap::new();
+            for (sheet, t) in all {
+                out.entry(sheet).or_default().push(t);
+            }
+            out
+        }
         let mut out = Summary {
             unit: Some(self.unit),
             zones: self.zone_rows(),
             ..Summary::default()
         };
         for item in &self.items {
-            // The counted symbols that add a drop to this length item, if it is one.
-            let drops: Vec<&Mark> = match &item.kind {
-                ItemKind::Length(l) if l.drop.as_ref().is_some_and(|d| d.meters > 0.0) => {
-                    self.drop_marks(l)
-                }
-                _ => Vec::new(),
-            };
-            for sheet in &self.sheets {
-                match &item.kind {
-                    ItemKind::Count(c) => {
-                        let marks = c.marks.iter().filter(|m| m.sheet == sheet.id);
+            match &item.kind {
+                ItemKind::Count(c) => {
+                    let marks = by_sheet(c.marks.iter().map(|m| (m.sheet, m)));
+                    for sheet in &self.sheets {
+                        let Some(marks) = marks.get(&sheet.id) else {
+                            continue;
+                        };
                         let (mut found, mut added, mut excluded, mut outside) = (0, 0, 0, 0);
                         for m in marks {
                             match (m.auto, m.excluded) {
@@ -1872,12 +1884,13 @@ impl Job {
                             });
                         }
                     }
-                    ItemKind::Area(a) | ItemKind::Volume(a) => {
-                        let shapes: Vec<&Shape> =
-                            a.shapes.iter().filter(|s| s.sheet == sheet.id).collect();
-                        if shapes.is_empty() {
+                }
+                ItemKind::Area(a) | ItemKind::Volume(a) => {
+                    let shapes = by_sheet(a.shapes.iter().map(|s| (s.sheet, s)));
+                    for sheet in &self.sheets {
+                        let Some(shapes) = shapes.get(&sheet.id) else {
                             continue;
-                        }
+                        };
                         out.areas.push(AreaRow {
                             item: item.id,
                             sheet: sheet.id,
@@ -1890,10 +1903,19 @@ impl Job {
                             quantity: shapes.iter().map(|s| self.quantity(s)).sum(),
                         });
                     }
-                    ItemKind::Length(l) => {
-                        let runs: Vec<&Run> =
-                            l.runs.iter().filter(|r| r.sheet == sheet.id).collect();
-                        let marks = drops.iter().filter(|m| m.sheet == sheet.id).count();
+                }
+                ItemKind::Length(l) => {
+                    let runs = by_sheet(l.runs.iter().map(|r| (r.sheet, r)));
+                    // The counted symbols that add a drop to this item, by sheet.
+                    let mut drops: HashMap<u64, usize> = HashMap::new();
+                    if l.drop.as_ref().is_some_and(|d| d.meters > 0.0) {
+                        for m in self.drop_marks(l) {
+                            *drops.entry(m.sheet).or_default() += 1;
+                        }
+                    }
+                    for sheet in &self.sheets {
+                        let runs = runs.get(&sheet.id).map(Vec::as_slice).unwrap_or_default();
+                        let marks = drops.get(&sheet.id).copied().unwrap_or(0);
                         // A sheet with none of the item's runs still adds to what is ordered
                         // if symbols counted on it each add a drop.
                         if runs.is_empty() && marks == 0 {
@@ -2258,6 +2280,19 @@ impl Job {
                     && p.file.is_relative()
                 {
                     p.file = dir.join(&p.file);
+                }
+            }
+        }
+        // Earlier versions kept a traced run as a two-point path per line. Joined the way a
+        // fresh trace is, so the same lines traced again are known to be measured already.
+        for item in &mut job.items {
+            if let ItemKind::Length(l) = &mut item.kind {
+                for run in &mut l.runs {
+                    if run.traced && run.paths.len() > 1 && run.paths.iter().all(|p| p.len() == 2) {
+                        let lines: Vec<[Point; 2]> =
+                            run.paths.iter().map(|p| [p[0], p[1]]).collect();
+                        run.paths = crate::runs::polylines(&lines);
+                    }
                 }
             }
         }

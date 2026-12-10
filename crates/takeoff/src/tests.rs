@@ -1893,6 +1893,42 @@ mod job {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A traced run saved by an earlier version, a two-point path per line, is joined into
+    /// paths on loading, as a fresh trace of the same lines would be, so the guards against
+    /// measuring the same lines twice still recognise it.
+    #[test]
+    fn a_run_traced_by_an_earlier_version_is_joined_on_loading() {
+        use crate::{Point, runs::polylines};
+        let dir = std::env::temp_dir().join(format!("takeoff-old-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut job = Job::new();
+        let sheet = job.add_sheet(&dir.join("p.pdf"), 0, "P-1");
+        let pipe = job.add_length("2 in CW");
+        let lines = [
+            [[10.0, 100.0], [110.0, 100.0]],
+            [[110.0, 100.0], [110.0, 40.0]],
+            [[200.0, 100.0], [260.0, 100.0]],
+        ];
+        let old: Vec<Vec<Point>> = lines.iter().map(|l| l.to_vec()).collect();
+        let run = job.add_run(pipe, sheet, old.clone(), true).unwrap();
+        // A hand-drawn run of two-point paths is left as it was drawn.
+        let hand = job.add_run(pipe, sheet, old.clone(), false).unwrap();
+        let length = job.summary().lengths[0].points;
+        let file = dir.join("job.json");
+        job.save(&file).unwrap();
+        let back = Job::load(&file).unwrap();
+        let ItemKind::Length(l) = &back.item(pipe).unwrap().kind else {
+            panic!("not a length item");
+        };
+        let traced = l.runs.iter().find(|r| r.id == run).unwrap();
+        assert_eq!(traced.paths, polylines(&lines));
+        assert_eq!(traced.paths.len(), 2);
+        let drawn = l.runs.iter().find(|r| r.id == hand).unwrap();
+        assert_eq!(drawn.paths, old);
+        assert!(close(back.summary().lengths[0].points, length));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Groups: a column of the CSV where any item has one, and none where no item has. How
     /// the list was filtered and grouped is kept in the takeoff file.
     #[test]
@@ -2049,4 +2085,71 @@ mod job {
         );
         assert!(csv.contains("\n#12 THHN,33.00,ft,,Level 1,,"), "{csv}");
     }
+}
+
+/// A path that names a folder or a device is refused at once, not read forever.
+#[test]
+fn only_ordinary_files_are_read() {
+    let dir = std::env::temp_dir();
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        crate::read(&dir),
+        Err(crate::TakeoffError::Invalid(_))
+    ));
+    #[cfg(unix)]
+    {
+        let refused = crate::read(std::path::Path::new("/dev/zero"));
+        assert!(matches!(refused, Err(crate::TakeoffError::Invalid(_))));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let file = dir.join(format!("takeoff-read-{}.txt", std::process::id()));
+    std::fs::write(&file, b"plain").unwrap();
+    assert_eq!(crate::read(&file).unwrap(), b"plain");
+    let _ = std::fs::remove_file(file);
+}
+
+/// Traced lines are joined end to end into paths, ending where more than two lines meet,
+/// with nothing drawn twice or left out.
+#[test]
+fn lines_are_joined_into_paths() {
+    use crate::{Point, job::path_length, runs::polylines};
+    let total =
+        |lines: &[[Point; 2]]| -> f64 { lines.iter().map(|l| crate::dist(l[0], l[1])).sum() };
+    // An L drawn as three lines, one of them backwards, given out of order.
+    let l = [
+        [[100.0, 0.0], [100.0, 50.0]],
+        [[0.0, 0.0], [50.0, 0.0]],
+        [[100.0, 0.0], [50.0, 0.0]],
+    ];
+    let paths = polylines(&l);
+    assert_eq!(
+        paths,
+        vec![vec![[0.0, 0.0], [50.0, 0.0], [100.0, 0.0], [100.0, 50.0]]]
+    );
+    assert!((path_length(&paths) - total(&l)).abs() < 1e-9);
+    // A tee: the three arms meet at one point, so each is a path of its own.
+    let tee = [
+        [[0.0, 0.0], [10.0, 0.0]],
+        [[10.0, 0.0], [20.0, 0.0]],
+        [[10.0, 0.0], [10.0, 10.0]],
+        [[10.0, 10.0], [10.0, 20.0]],
+    ];
+    let paths = polylines(&tee);
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    assert_eq!(paths[2], vec![[10.0, 0.0], [10.0, 10.0], [10.0, 20.0]]);
+    assert!((path_length(&paths) - total(&tee)).abs() < 1e-9);
+    // A closed square is one path round, back to where it started.
+    let square = [
+        [[0.0, 0.0], [5.0, 0.0]],
+        [[5.0, 0.0], [5.0, 5.0]],
+        [[5.0, 5.0], [0.0, 5.0]],
+        [[0.0, 5.0], [0.0, 0.0]],
+    ];
+    let paths = polylines(&square);
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].len(), 5);
+    assert_eq!(paths[0].first(), paths[0].last());
+    // The same lines give the same paths every time.
+    assert_eq!(polylines(&tee), polylines(&tee));
+    assert!(polylines(&[]).is_empty());
 }

@@ -2,7 +2,11 @@
 //! by hand, an item's settings, areas and volumes, and revisions. With [`crate::ai_tools`] this
 //! is everything a user can do to a takeoff from the window.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde_json::{Value, json};
 use takeoff::{
@@ -18,9 +22,10 @@ use crate::{
     App, Msg, SheetTask, TAG_LIMIT,
     ai::{Call, Pending, Reply},
     ai_tools::{
-        Args, Started, answered, arg, edited, point_of, pt, r1, rc, show, simple, tool,
+        Args, Started, answered, arg, edited, plain, point_of, pt, r1, rc, show, simple, tool,
         when_counted, with_page,
     },
+    count,
 };
 
 /// The most marks or changes one answer lists.
@@ -87,11 +92,8 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "open_takeoff",
-            "Open a saved takeoff (.json) in place of the one that is open. Refused while there are unsaved changes unless `discard_changes` is true: save first, or ask the user.",
-            json!({
-                "path": path("The takeoff to open"),
-                "discard_changes": {"type": "boolean", "description": "Open even though unsaved changes will be lost (default false)"},
-            }),
+            "Open a saved takeoff (.json) in place of the one that is open. Refused while there are unsaved changes: save them with save_takeoff first, or ask the user to decide in StubUp's window.",
+            json!({"path": path("The takeoff to open")}),
             &["path"],
         ),
         tool(
@@ -355,6 +357,39 @@ fn path_arg(args: &Args, key: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// A file for a tool to write: an absolute path ending in `extension`, that is either not there
+/// yet, was written by these tools earlier in this session, or is `own` (the takeoff's own
+/// file). The model may have been steered by text in a drawing, so it must not be able to
+/// replace the user's other files.
+fn output_path(
+    app: &App,
+    args: &Args,
+    key: &str,
+    extension: &str,
+    own: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = path_arg(args, key)?;
+    let fits = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension));
+    if !fits {
+        return Err(format!(
+            "`{key}` must be a file ending in .{extension}, not {}.",
+            path.display()
+        ));
+    }
+    // A link left where the file would go counts as something there.
+    let there = std::fs::symlink_metadata(&path).is_ok();
+    if there && !app.ai.written.contains(&path) && own != Some(path.as_path()) {
+        return Err(format!(
+            "{} is already there, and these tools did not write it: it was not replaced. Choose a new file name, or ask the user whether to replace it.",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
 /// Run something that reports through the status bar, and give back what it said, leaving
 /// the status bar as it was.
 fn said<T>(app: &mut App, f: impl FnOnce(&mut App) -> T) -> (T, String) {
@@ -376,12 +411,17 @@ fn item_of(job: &Job, id: u64, kind: Kind) -> Result<(), String> {
     }
 }
 
-/// Read every sheet (on another thread), do `work` with the pages that could be read and the
-/// number that could not, and come back to the window's thread for `then` to answer.
-fn with_all_pages<R: Send + 'static>(
+/// Read every sheet (on another thread), keep what `per_page` takes from each as it is read,
+/// do `work` with those and the number of sheets that could not be read, and come back to the
+/// window's thread for `then` to answer.
+///
+/// Only what `per_page` keeps is held for the whole set: a sheet's linework can be millions of
+/// segments, too many to hold for every sheet of a large set at once.
+fn with_all_pages<T: Send + 'static, R: Send + 'static>(
     app: &mut App,
     call: Call,
-    work: impl FnOnce(&[(u64, Arc<Page>)], usize) -> R + Send + 'static,
+    per_page: impl Fn(u64, Arc<Page>) -> T + Send + 'static,
+    work: impl FnOnce(Vec<(u64, T)>, usize) -> R + Send + 'static,
     then: impl FnOnce(&mut App, R, Call) + Send + 'static,
 ) -> Started {
     if app.job.sheets.is_empty() {
@@ -405,11 +445,11 @@ fn with_all_pages<R: Send + 'static>(
                     Some(Arc::new(takeoff::extract_page(doc.as_ref()?, index).ok()?))
                 });
                 match page {
-                    Some(page) => pages.push((sheet, page)),
+                    Some(page) => pages.push((sheet, per_page(sheet, page))),
                     None => skipped += 1,
                 }
             }
-            work(&pages, skipped)
+            work(pages, skipped)
         }));
         let _ = tx.send(Msg::Ai(Box::new(move |app: &mut App| match done {
             Ok(result) => then(app, result, call),
@@ -422,9 +462,19 @@ fn with_all_pages<R: Send + 'static>(
     Ok(())
 }
 
+/// A page with only its text kept, for a search across sheets that needs nothing else. A page
+/// the window also holds is shared, not copied, and kept whole.
+fn text_only(page: Arc<Page>) -> Arc<Page> {
+    Arc::try_unwrap(page).map_or_else(|shared| shared, |own| Arc::new(crate::text_only(own)))
+}
+
 fn unread(skipped: usize) -> String {
     if skipped > 0 {
-        format!(" {skipped} sheet(s) could not be read and were NOT looked at.")
+        format!(
+            " {} could not be read and {} NOT looked at.",
+            count(skipped, "sheet"),
+            if skipped == 1 { "was" } else { "were" }
+        )
     } else {
         String::new()
     }
@@ -433,15 +483,17 @@ fn unread(skipped: usize) -> String {
 // ---- quantities and files ----
 
 fn export_csv(app: &mut App, args: &Args) -> Result<String, String> {
-    let path = path_arg(args, "path")?;
+    let path = output_path(app, args, "path", "csv", None)?;
     std::fs::write(&path, app.job.csv()).map_err(|e| format!("{}: {e}", path.display()))?;
+    app.ai.written.insert(path.clone());
     Ok(format!("Quantities written to {}.", path.display()))
 }
 
 fn export_accubid(app: &mut App, args: &Args) -> Result<String, String> {
-    let path = path_arg(args, "path")?;
+    let path = output_path(app, args, "path", "csv", None)?;
     let csv = app.job.accubid_csv();
     std::fs::write(&path, &csv).map_err(|e| format!("{}: {e}", path.display()))?;
+    app.ai.written.insert(path.clone());
     let uncoded = app
         .job
         .items
@@ -449,11 +501,16 @@ fn export_accubid(app: &mut App, args: &Args) -> Result<String, String> {
         .filter(|i| i.code.trim().is_empty())
         .count();
     Ok(format!(
-        "{} row(s) written to {}.{}",
-        csv.lines().count().saturating_sub(1),
+        "{} written to {}.{}",
+        count(csv.lines().count().saturating_sub(1), "row"),
         path.display(),
         if uncoded > 0 {
-            format!(" {uncoded} item(s) have no code, so their Part column is empty.")
+            format!(
+                " {} {} no code, so {} Part column is empty.",
+                count(uncoded, "item"),
+                if uncoded == 1 { "has" } else { "have" },
+                if uncoded == 1 { "its" } else { "their" }
+            )
         } else {
             String::new()
         }
@@ -468,6 +525,22 @@ fn export_marked(app: &mut App, args: &Args, call: Call) -> Started {
             "The takeoff has no drawings yet.".to_string(),
         )));
     }
+    // The marked copies are named after the drawings, so a folder with anything in it could
+    // have the user's files written over. A link there counts as something there.
+    let free = match std::fs::symlink_metadata(&dir) {
+        Err(_) => true,
+        Ok(_) if app.ai.written.contains(&dir) => true,
+        Ok(m) => m.is_dir() && std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()),
+    };
+    if !free {
+        return Err(Box::new((
+            call,
+            format!(
+                "{} is already there and not empty, and these tools did not write into it: nothing was written. Choose a new folder, or ask the user.",
+                dir.display()
+            ),
+        )));
+    }
     // Writing every drawing takes a while on a big set: not on the window's thread.
     let job = app.job.clone();
     let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
@@ -479,12 +552,14 @@ fn export_marked(app: &mut App, args: &Args, call: Call) -> Started {
                     .map_err(|_| "Writing the marked-up PDFs stopped unexpectedly.".to_string())?
                     .map_err(|e| format!("Couldn't write the marked-up PDFs: {e}"))
             });
-        let _ = tx.send(Msg::Ai(Box::new(move |_: &mut App| {
+        let _ = tx.send(Msg::Ai(Box::new(move |app: &mut App| {
+            // Whatever was written there, even part-way, is this session's to write again.
+            app.ai.written.insert(dir);
             call.answer(simple(done.map(|files| {
                 let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
                 format!(
-                    "Wrote {} marked-up PDF(s):\n{}",
-                    list.len(),
+                    "Wrote {}:\n{}",
+                    count(list.len(), "marked-up PDF"),
                     list.join("\n")
                 )
             })));
@@ -498,13 +573,14 @@ fn export_marked(app: &mut App, args: &Args, call: Call) -> Started {
 
 fn save_takeoff(app: &mut App, args: &Args) -> Result<String, String> {
     let path = match args.0.get("path") {
-        Some(Value::String(_)) => path_arg(args, "path")?,
+        Some(Value::String(_)) => output_path(app, args, "path", "json", app.job_path.as_deref())?,
         _ => app.job_path.clone().ok_or(
             "The takeoff has not been saved before: give a `path` ending in .json, best beside the drawings.",
         )?,
     };
     match said(app, |app| app.save_job(&path)) {
         (true, _) => {
+            app.ai.written.insert(path.clone());
             app.status = format!("Saved {}", path.display());
             Ok(format!("Saved {}.", path.display()))
         }
@@ -514,8 +590,9 @@ fn save_takeoff(app: &mut App, args: &Args) -> Result<String, String> {
 
 fn open_takeoff(app: &mut App, args: &Args) -> Result<String, String> {
     let path = path_arg(args, "path")?;
-    if app.dirty && !args.flag("discard_changes", false) {
-        return Err("The takeoff that is open has unsaved changes. Save it with save_takeoff first, or ask the user whether to discard them.".to_string());
+    // Throwing away the user's work is theirs to decide, in the window: never the model's.
+    if app.dirty {
+        return Err("The takeoff that is open has unsaved changes, so nothing was opened. Save them with save_takeoff first, or ask the user to save or discard them in StubUp's window.".to_string());
     }
     // Calls waiting on the takeoff being replaced have nothing left to wait for.
     let ((), report) = said(app, |app| app.open_job(&path));
@@ -523,10 +600,10 @@ fn open_takeoff(app: &mut App, args: &Args) -> Result<String, String> {
         app.ai.found.clear();
         app.status = report;
         Ok(format!(
-            "Opened {}: {} sheet(s), {} item(s). Ids are this takeoff's own: call get_takeoff.",
+            "Opened {}: {}, {}. Ids are this takeoff's own: call get_takeoff.",
             path.display(),
-            app.job.sheets.len(),
-            app.job.items.len()
+            count(app.job.sheets.len(), "sheet"),
+            count(app.job.items.len(), "item")
         ))
     } else {
         Err(report)
@@ -586,11 +663,11 @@ fn undo(app: &mut App, redo: bool) -> Result<String, String> {
         app.undo();
     }
     Ok(format!(
-        "{}. The takeoff now has {} sheet(s), {} item(s) and {} region(s); call get_takeoff to see it.",
+        "{}. The takeoff now has {}, {} and {}; call get_takeoff to see it.",
         if redo { "Redone" } else { "Undone" },
-        app.job.sheets.len(),
-        app.job.items.len(),
-        app.job.regions.len()
+        count(app.job.sheets.len(), "sheet"),
+        count(app.job.items.len(), "item"),
+        count(app.job.regions.len(), "region")
     ))
 }
 
@@ -609,7 +686,7 @@ fn set_unit(app: &mut App, args: &Args) -> Result<String, String> {
 // ---- sheets ----
 
 fn rename_sheet(app: &mut App, args: &Args) -> Result<String, String> {
-    let (sheet, name) = (args.id("sheet")?, args.text("name")?);
+    let (sheet, name) = (args.id("sheet")?, args.name("name")?);
     edited(app, |job| job.rename_sheet(sheet, &name))?;
     Ok(format!("Sheet {sheet} is now called {name}."))
 }
@@ -618,13 +695,8 @@ fn read_sheet_numbers(app: &mut App, call: Call) -> Started {
     with_all_pages(
         app,
         call,
-        |pages, skipped| {
-            let read: Vec<(u64, Option<String>)> = pages
-                .iter()
-                .map(|(sheet, page)| (*sheet, takeoff::text::sheet_number(page)))
-                .collect();
-            (read, skipped)
-        },
+        |_, page| takeoff::text::sheet_number(&page),
+        |read: Vec<(u64, Option<String>)>, skipped| (read, skipped),
         |app, (read, skipped), call| {
             let list: Vec<Value> = read
                 .iter()
@@ -654,6 +726,7 @@ fn set_sheet_zone(app: &mut App, args: &Args) -> Result<String, String> {
         .ok_or("`zone` must be text (empty for no zone)")?
         .trim()
         .to_string();
+    plain("zone", &zone)?;
     edited(app, |job| job.set_sheet_zone(sheet, &zone))?;
     Ok(if zone.is_empty() {
         format!("Sheet {sheet} is in no zone.")
@@ -672,6 +745,7 @@ fn remove_sheet(app: &mut App, args: &Args) -> Result<String, String> {
         Ok(())
     })?;
     app.pages.remove(&sheet);
+    app.close_unused_docs();
     if app.current == Some(sheet) {
         app.current = None;
         if let Some(first) = app.job.sheets.first().map(|s| s.id) {
@@ -699,17 +773,17 @@ fn find_drawn_twice(app: &mut App, call: Call) -> Started {
     with_all_pages(
         app,
         call,
-        move |pages, skipped| {
+        |_, page| columns(&page),
+        move |pages: Vec<(u64, Vec<GridLine>)>, skipped| {
             let mut gridless = 0;
             let grids: Vec<(u64, &str, Vec<GridLine>)> = pages
-                .iter()
-                .filter_map(|(sheet, page)| {
-                    let lines = columns(page);
+                .into_iter()
+                .filter_map(|(sheet, lines)| {
                     if lines.is_empty() {
                         gridless += 1;
                         return None;
                     }
-                    Some((*sheet, zones.get(sheet).map_or("", String::as_str), lines))
+                    Some((sheet, zones.get(&sheet).map_or("", String::as_str), lines))
                 })
                 .collect();
             let sheets: Vec<Gridded> = grids
@@ -744,15 +818,17 @@ fn find_drawn_twice(app: &mut App, call: Call) -> Started {
             let mut notes = unread(skipped);
             if gridless > 0 {
                 notes.push_str(&format!(
-                    " {gridless} sheet(s) have no column grid that could be read."
+                    " {} {} no column grid that could be read.",
+                    count(gridless, "sheet"),
+                    if gridless == 1 { "has" } else { "have" }
                 ));
             }
             call.answer(Reply::text(if list.is_empty() {
                 format!("No two sheets share column lines.{notes}")
             } else {
                 format!(
-                    "{} part(s) of sheets are also drawn on an earlier sheet.{notes} Where `same_grid_on_both` is true it is usually another floor or trade, not a repeat. {}",
-                    list.len(),
+                    "{} also drawn on an earlier sheet.{notes} Where `same_grid_on_both` is true it is usually another floor or trade, not a repeat. {}",
+                    count(list.len(), "area"),
                     Value::from(list)
                 )
             }));
@@ -781,8 +857,9 @@ fn replace_with_revision(app: &mut App, args: &Args, call: Call) -> Started {
             return Err(Box::new((
                 call,
                 format!(
-                    "{} has {pages} page(s); there is no page {}.",
+                    "{} has {}; there is no page {}.",
                     file.display(),
+                    count(pages, "page"),
                     page + 1
                 ),
             )));
@@ -805,12 +882,13 @@ fn replace_with_revision(app: &mut App, args: &Args, call: Call) -> Started {
     app.ai.pending.push(Pending {
         ready: Box::new(|app| app.counting.is_empty()),
         finish: Box::new(move |app| {
+            let counted = app.totals();
             let totals: Vec<Value> = app
                 .job
                 .items
                 .iter()
                 .filter(|i| i.is_count())
-                .map(|i| json!({"item": i.id, "name": i.name, "total": app.job.summary().count_total(i.id)}))
+                .map(|i| json!({"item": i.id, "name": i.name, "total": counted.count_total(i.id)}))
                 .collect();
             Reply::text(format!(
                 "{report} Counts now: {}. See what changed with revision_changes.",
@@ -880,7 +958,7 @@ fn revision_changes(app: &mut App, args: &Args, call: Call) -> Started {
 // ---- items ----
 
 fn new_item(app: &mut App, args: &Args) -> Result<String, String> {
-    let name = args.text("name")?;
+    let name = args.name("name")?;
     let kind = args.text("kind")?;
     let id = edited(app, |job| {
         Ok(match kind.as_str() {
@@ -933,6 +1011,11 @@ fn update_item(app: &mut App, args: &Args) -> Result<String, String> {
         .get("code")
         .and_then(Value::as_str)
         .map(str::to_string);
+    for (key, text) in [("name", &name), ("group", &group), ("code", &code)] {
+        if let Some(text) = text {
+            plain(key, text)?;
+        }
+    }
     if name.is_none() && color.is_none() && hidden.is_none() && group.is_none() && code.is_none() {
         return Err(
             "Give a `name`, a `group`, a `code`, a `color` or `hidden` to change.".to_string(),
@@ -1016,8 +1099,8 @@ fn list_marks(app: &mut App, args: &Args) -> Result<String, String> {
         })
         .collect();
     Ok(format!(
-        "{} mark(s), {counted} counted{}: {}",
-        marks.len(),
+        "{}, {counted} counted{}: {}",
+        count(marks.len(), "mark"),
         if marks.len() > LIST_LIMIT {
             format!(" (the first {LIST_LIMIT} listed; give a `sheet` to narrow it)")
         } else {
@@ -1042,7 +1125,7 @@ fn add_marks(app: &mut App, args: &Args) -> Result<String, String> {
     if points.is_empty() {
         return Err("`points` must list at least one point: [[x, y]].".to_string());
     }
-    let before = app.job.summary().count_total(id);
+    let before = app.totals().count_total(id);
     let (added, restored, already) = edited(app, |job| {
         let radius = job.mark_radius(id);
         let (mut added, mut restored, mut already) = (0, 0, 0);
@@ -1065,9 +1148,11 @@ fn add_marks(app: &mut App, args: &Args) -> Result<String, String> {
     app.active = Some(id);
     app.set_hidden(id, false);
     show(app, sheet);
-    let total = app.job.summary().count_total(id);
+    let total = app.totals().count_total(id);
     Ok(format!(
-        "{added} mark(s) added, {restored} removed one(s) put back, {already} already counted there. The count went from {before} to {total}."
+        "{} added, {restored} removed {} put back, {already} already counted there. The count went from {before} to {total}.",
+        count(added, "mark"),
+        if restored == 1 { "one" } else { "ones" }
     ))
 }
 
@@ -1103,7 +1188,7 @@ fn remove_marks(app: &mut App, args: &Args) -> Result<String, String> {
     }
     ids.sort_unstable();
     ids.dedup();
-    let before = app.job.summary().count_total(id);
+    let before = app.totals().count_total(id);
     let removed = edited(app, |job| {
         let Some(ItemKind::Count(c)) = job.item_mut(id).map(|i| &mut i.kind) else {
             return Ok(0);
@@ -1121,11 +1206,12 @@ fn remove_marks(app: &mut App, args: &Args) -> Result<String, String> {
         c.marks.retain(|m| m.auto || !ids.contains(&m.id));
         Ok(removed + (hand - c.marks.len()))
     })?;
-    let total = app.job.summary().count_total(id);
+    let total = app.totals().count_total(id);
     Ok(format!(
-        "{removed} mark(s) removed{}. The count went from {before} to {total}.",
+        "{} removed{}. The count went from {before} to {total}.",
+        count(removed, "mark"),
         if missed > 0 {
-            format!(" ({missed} point(s) had nothing counted there)")
+            format!(" ({} had nothing counted there)", count(missed, "point"))
         } else {
             String::new()
         }
@@ -1223,7 +1309,8 @@ fn find_tags(app: &mut App, call: Call) -> Started {
     with_all_pages(
         app,
         call,
-        |pages, skipped| {
+        |_, page| text_only(page),
+        |pages: Vec<(u64, Arc<Page>)>, skipped| {
             let refs: Vec<&Page> = pages.iter().map(|p| p.1.as_ref()).collect();
             (takeoff::text::tags(&refs, TAG_LIMIT), skipped)
         },
@@ -1243,16 +1330,16 @@ fn find_tags(app: &mut App, call: Call) -> Started {
                 return;
             }
             let mut out = format!(
-                "{} tag(s) found, most frequent first: how often each is written, and on how many sheets.{}\n",
-                tags.len(),
+                "{} found, most frequent first: how often each is written, and on how many sheets.{}\n",
+                count(tags.len(), "tag"),
                 unread(skipped)
             );
             for t in &tags {
                 out.push_str(&format!(
-                    "{}: {} on {} sheet(s){}\n",
+                    "{}: {} on {}{}\n",
                     t.text,
                     t.count(),
-                    t.pages(),
+                    count(t.pages(), "sheet"),
                     if counted.contains(&t.text.to_uppercase()) {
                         " (already a count item)"
                     } else {
@@ -1308,7 +1395,7 @@ fn set_length_extras(app: &mut App, args: &Args) -> Result<String, String> {
         }
         Ok(())
     })?;
-    let summary = app.job.summary();
+    let summary = app.summary();
     let (measured, unscaled) = summary.length_total(id);
     let l = app
         .job
@@ -1338,6 +1425,7 @@ fn name_measurement(app: &mut App, args: &Args) -> Result<String, String> {
         .and_then(Value::as_str)
         .ok_or("`name` must be text (empty to clear it)")?
         .to_string();
+    plain("name", &name)?;
     edited(app, |job| job.name_measurement(id, measurement, &name))?;
     Ok(if name.trim().is_empty() {
         "Name cleared.".to_string()
@@ -1428,14 +1516,13 @@ fn snapped(outline: Outline, page: &Page, snapper: &Snapper) -> Outline {
 
 fn add_area(app: &mut App, args: &Args, call: Call) -> Started {
     let sheet = arg!(call, args.id("sheet"));
-    let name = arg!(call, args.text("item"));
+    let name = arg!(call, args.name("item"));
     let outline = arg!(call, outline_arg(args));
     let depth = args.text("depth").ok();
     if let Some(text) = &depth {
         arg!(call, app.job.parse_depth(text).map_err(|e| e.to_string()));
     }
     let snap = args.flag("snap", true);
-    let ready = app.pages.get(&sheet).map(|l| l.snapper.clone());
     with_page(
         app,
         call,
@@ -1444,8 +1531,7 @@ fn add_area(app: &mut App, args: &Args, call: Call) -> Started {
             if !snap {
                 return Ok(outline);
             }
-            let snapper = ready.unwrap_or_else(|| Arc::new(Snapper::new(page)));
-            Ok(snapped(outline, page, &snapper))
+            Ok(snapped(outline, page, &page.snapper()))
         },
         move |app, outline, call| {
             let kind = if depth.is_some() {

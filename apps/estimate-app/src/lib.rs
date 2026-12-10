@@ -24,9 +24,12 @@ use takeoff::{
     Document, Page, Point, Rect,
     columns::{Duplicate, GridLine, Gridded, columns, duplicates},
     discover::discover,
-    job::{Job, Kind, MarkEdit, Outline, RegionKind, ScaleSource, Symbol, TextQuery},
+    job::{
+        AreaRow, CountRow, Job, Kind, LengthRow, MarkEdit, Outline, RegionKind, ScaleSource,
+        Summary, Symbol, TextQuery,
+    },
     revise::Diff,
-    runs::{RunIndex, TraceOptions, lines},
+    runs::{RunIndex, TraceOptions, lines, polylines},
     scale::Unit,
     snap::Snapper,
     symbol::{Hit, MatchOptions, PageIndex, Rotation, Template, find, template_from_region},
@@ -341,7 +344,12 @@ pub enum Dialog {
         scope: Scope,
     },
     /// Repeated symbols were found; waiting for the user to choose which to count.
-    Found { list: Vec<FoundSymbol> },
+    /// `left_out` are the sheets the search left out as too large to search together: symbols
+    /// added from this list are counted on them afterwards.
+    Found {
+        list: Vec<FoundSymbol>,
+        left_out: Vec<u64>,
+    },
     /// A volume's shape is drawn; waiting for its height or depth.
     Depth { outline: Outline, text: String },
     /// A zone is being named: a box just drawn, or a whole sheet.
@@ -612,6 +620,8 @@ enum Msg {
         generation: u64,
         /// Sheets that could not be read and were left out.
         skipped: usize,
+        /// Sheets too large to search together with the rest, and left out.
+        left_out: Vec<u64>,
         result: Result<Vec<FoundSymbol>, String>,
     },
     /// Work for the assistant finished on another thread: what is left to do with the app.
@@ -621,14 +631,27 @@ enum Msg {
 /// A sheet to read: its id, file and page, and the page if it is in memory already.
 type SheetTask = (u64, PathBuf, usize, Option<Arc<Page>>);
 
-/// Look through sheets for symbols that repeat. Returns how many sheets could not be read and
-/// were left out, and what was found on the rest.
-fn search_symbols(tasks: Vec<SheetTask>) -> (usize, Result<Vec<FoundSymbol>, String>) {
+/// How many segments the search for repeated symbols reads in all. It compares every sheet
+/// with every other, so all of them are in memory together; a large sheet can be millions of
+/// segments, and a whole set of them would not fit.
+const FIND_BUDGET: usize = 24_000_000;
+
+/// What a search for repeated symbols gives: how many sheets could not be read, the sheets
+/// left out because the set was too large to search together, and what was found on the rest.
+pub(crate) type SymbolSearch = (usize, Vec<u64>, Result<Vec<FoundSymbol>, String>);
+
+/// Look through sheets for symbols that repeat. Sheets are read in order until the next would
+/// pass [`FIND_BUDGET`] (the first is always read); the rest are left out and returned, for
+/// symbols added from the search to be counted on them afterwards.
+fn search_symbols(tasks: Vec<SheetTask>) -> SymbolSearch {
     // A sheet that can't be read is left out and reported, not a reason to find nothing.
     let mut open: HashMap<PathBuf, Option<Document>> = HashMap::new();
     let mut pages: Vec<(u64, Arc<Page>)> = Vec::new();
     let mut skipped = 0;
-    for (sheet, file, index, cached) in tasks {
+    let mut segments = 0;
+    let mut left_out = Vec::new();
+    let mut tasks = tasks.into_iter();
+    while let Some((sheet, file, index, cached)) = tasks.next() {
         let page = cached.or_else(|| {
             let doc = open
                 .entry(file.clone())
@@ -637,10 +660,18 @@ fn search_symbols(tasks: Vec<SheetTask>) -> (usize, Result<Vec<FoundSymbol>, Str
             Some(Arc::new(page))
         });
         match page {
-            Some(page) => pages.push((sheet, page)),
+            Some(page) if !pages.is_empty() && segments + page.segments.len() > FIND_BUDGET => {
+                left_out.push(sheet);
+                left_out.extend(tasks.by_ref().map(|t| t.0));
+            }
+            Some(page) => {
+                segments += page.segments.len();
+                pages.push((sheet, page));
+            }
             None => skipped += 1,
         }
     }
+    drop(open);
     let refs: Vec<&Page> = pages.iter().map(|p| p.1.as_ref()).collect();
     let options = MatchOptions {
         tolerance: TOLERANCE,
@@ -684,7 +715,7 @@ fn search_symbols(tasks: Vec<SheetTask>) -> (usize, Result<Vec<FoundSymbol>, Str
     } else {
         result
     };
-    (skipped, result)
+    (skipped, left_out, result)
 }
 
 type DiffKey = ((PathBuf, usize), (PathBuf, usize));
@@ -698,11 +729,23 @@ pub const DARK_KEY: &str = "dark-sheet";
 pub struct App {
     pub job: Job,
     pub job_path: Option<PathBuf>,
+    /// The takeoff was saved to `job_path` in this session, so its folder is the user's own
+    /// choice: one only opened may be a bid package that came with its own instructions.
+    pub(crate) saved_here: bool,
     pub dirty: bool,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// Changes whenever the job is replaced or an edit is recorded: see [`App::tweaked`].
     epoch: u64,
+    /// Changes whenever the job may have changed in any way, for [`App::summary`]: an edit, an
+    /// undo, a takeoff opened, found symbols coming in, a value dragged in a panel.
+    revision: u64,
+    /// The job's quantities as they were at a revision, kept until it changes: the takeoff
+    /// list shows them every frame.
+    totals: Option<(u64, Arc<Totals>)>,
+    /// The window title last set, so it is only set again when it changes: setting it makes
+    /// the window draw again.
+    title_shown: Option<String>,
     /// Count items whose settings changed and are to be counted again once the change is
     /// finished (a drag released, typing stopped).
     pub(crate) stale: HashSet<u64>,
@@ -800,6 +843,24 @@ fn sheet_name(file: &Path, page: usize, pages: usize) -> String {
     }
 }
 
+/// A page read only for its text, with its linework let go: every sheet of a set is held
+/// at once for a search across them, and a sheet's linework can be millions of segments.
+pub(crate) fn text_only(page: Page) -> Page {
+    Page {
+        segments: Vec::new(),
+        ..page
+    }
+}
+
+/// A number of things in words: "1 sheet", "2 sheets". The words used take a plain s.
+pub(crate) fn count(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
 /// A length for display: `12.5 ft`.
 pub fn fmt_length(v: f64, unit: Unit) -> String {
     let digits = match unit {
@@ -816,6 +877,7 @@ impl App {
         App {
             job: Job::new(),
             job_path: None,
+            saved_here: false,
             dirty: false,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -846,6 +908,9 @@ impl App {
             rx,
             counting: HashMap::new(),
             epoch: 0,
+            revision: 0,
+            totals: None,
+            title_shown: None,
             stale: HashSet::new(),
             waiting: VecDeque::new(),
             generation: 0,
@@ -869,6 +934,12 @@ impl App {
     /// Give background work a way to wake the window.
     pub fn set_context(&mut self, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
+        // Small text carries the caveats (what a dialog does, the privacy note, a sheet's
+        // scale), so it is kept readable rather than egui's 9 point default.
+        ctx.all_styles_mut(|s| {
+            s.text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+        });
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -908,6 +979,30 @@ impl App {
         self.redo.clear();
         self.dirty = true;
         self.epoch += 1;
+        self.revision += 1;
+    }
+
+    /// Say that `job` was changed directly, not through an edit, so that quantities are worked
+    /// out again. Undo, opening a takeoff and the panels' own edits do this themselves.
+    pub fn job_changed(&mut self) {
+        self.revision += 1;
+    }
+
+    /// The job's quantities, worked out again only when the job has changed.
+    pub fn summary(&mut self) -> Arc<Summary> {
+        self.totals().summary.clone()
+    }
+
+    /// The job's quantities with their rows looked up by item and sheet.
+    pub(crate) fn totals(&mut self) -> Arc<Totals> {
+        match &self.totals {
+            Some((revision, totals)) if *revision == self.revision => totals.clone(),
+            _ => {
+                let totals = Arc::new(Totals::new(self.job.summary()));
+                self.totals = Some((self.revision, totals.clone()));
+                totals
+            }
+        }
     }
 
     /// A number that changes whenever an edit is recorded or the job is replaced: see
@@ -929,6 +1024,7 @@ impl App {
         {
             if self.tweaking {
                 self.dirty = true;
+                self.revision += 1;
             } else {
                 self.record(before);
             }
@@ -967,9 +1063,12 @@ impl App {
         }
     }
 
-    /// Whether a run, a polygon or a calibration is half drawn.
+    /// Whether a run, a polygon or a calibration is half drawn, or a volume waits for its depth.
     pub fn drawing(&self) -> bool {
-        !self.measure.is_empty() || !self.calibrate.is_empty()
+        // A volume waiting for its height or depth is added to the sheet on screen.
+        !self.measure.is_empty()
+            || !self.calibrate.is_empty()
+            || matches!(self.dialog, Some(Dialog::Depth { .. }))
     }
 
     pub fn can_undo(&self) -> bool {
@@ -985,6 +1084,7 @@ impl App {
     fn after_history(&mut self, mut recount: Vec<u64>) {
         self.dirty = true;
         self.epoch += 1;
+        self.revision += 1;
         self.selected = None;
         self.selected_region = None;
         self.rename = None;
@@ -1059,6 +1159,21 @@ impl App {
             .ok_or_else(|| "the drawing is not open".to_string())
     }
 
+    /// Let go of the drawings no sheet uses any more: each holds the whole file and its own
+    /// render threads. One a sheet needs again, after an undo, is opened again when shown.
+    pub(crate) fn close_unused_docs(&mut self) {
+        let used: HashSet<&Path> = self
+            .job
+            .sheets
+            .iter()
+            .flat_map(|s| {
+                std::iter::once(s.file.as_path())
+                    .chain(s.previous.as_ref().map(|p| p.file.as_path()))
+            })
+            .collect();
+        self.docs.retain(|file, _| used.contains(file.as_path()));
+    }
+
     /// Add every page of the given PDFs to the job as sheets.
     pub fn add_files(&mut self, files: &[PathBuf]) {
         let mut found: Vec<(PathBuf, usize)> = Vec::new();
@@ -1101,12 +1216,12 @@ impl App {
             self.say(format!("Couldn't open {p}"));
         } else if !new.is_empty() && !counts.is_empty() {
             self.say(format!(
-                "Added {} sheet(s). Counting your {} count item(s) on them…",
-                new.len(),
-                counts.len()
+                "Added {}. Counting your {} on them…",
+                count(new.len(), "sheet"),
+                count(counts.len(), "count item")
             ));
         } else {
-            self.say(format!("Added {} sheet(s)", new.len()));
+            self.say(format!("Added {}", count(new.len(), "sheet")));
         }
         if self.current.is_none()
             && let Some(first) = self.job.sheets.first().map(|s| s.id)
@@ -1210,8 +1325,8 @@ impl App {
                                     "The revision's linework and text are the same as before.".to_string()
                                 } else {
                                     format!(
-                                        "{} place(s) changed in this revision (green added, red removed). {touched} of your marks and measurements are in them: check those.",
-                                        diff.boxes.len()
+                                        "{} changed in this revision (green added, red removed). {touched} of your marks and measurements are in them: check those.",
+                                        count(diff.boxes.len(), "place")
                                     )
                                 });
                             }
@@ -1234,7 +1349,11 @@ impl App {
                     }
                     self.naming = None;
                     let unread = if skipped > 0 {
-                        format!(" {skipped} sheet(s) could not be read and were left out.")
+                        format!(
+                            " {} could not be read and {} left out.",
+                            count(skipped, "sheet"),
+                            if skipped == 1 { "was" } else { "were" }
+                        )
                     } else {
                         String::new()
                     };
@@ -1266,7 +1385,11 @@ impl App {
                     }
                     self.tagging = None;
                     let unread = if skipped > 0 {
-                        format!(" {skipped} sheet(s) could not be read and were NOT searched.")
+                        format!(
+                            " {} could not be read and {} NOT searched.",
+                            count(skipped, "sheet"),
+                            if skipped == 1 { "was" } else { "were" }
+                        )
                     } else {
                         String::new()
                     };
@@ -1296,8 +1419,8 @@ impl App {
                         ));
                     } else {
                         self.say(format!(
-                            "{} tag(s) found. Choose which to count.{unread}",
-                            list.len()
+                            "{} found. Choose which to count.{unread}",
+                            count(list.len(), "tag")
                         ));
                         self.offer(Dialog::Tags { list });
                     }
@@ -1315,11 +1438,13 @@ impl App {
                     let mut notes = Vec::new();
                     if gridless > 0 {
                         notes.push(format!(
-                            "{gridless} sheet(s) have no column lines that could be read"
+                            "{} {} no column lines that could be read",
+                            count(gridless, "sheet"),
+                            if gridless == 1 { "has" } else { "have" }
                         ));
                     }
                     if skipped > 0 {
-                        notes.push(format!("{skipped} sheet(s) could not be read"));
+                        notes.push(format!("{} could not be read", count(skipped, "sheet")));
                     }
                     let notes = if notes.is_empty() {
                         String::new()
@@ -1342,8 +1467,9 @@ impl App {
                         ));
                     } else {
                         self.say(format!(
-                            "{} part(s) of sheets are also drawn on an earlier sheet.{notes}",
-                            list.len()
+                            "{} of sheets {} also drawn on an earlier sheet.{notes}",
+                            count(list.len(), "part"),
+                            if list.len() == 1 { "is" } else { "are" }
                         ));
                         self.offer(Dialog::Overlaps { list });
                     }
@@ -1384,30 +1510,48 @@ impl App {
                 Msg::Found {
                     generation,
                     skipped,
+                    left_out,
                     result,
                 } => {
                     if self.finding != Some(generation) {
                         continue;
                     }
                     self.finding = None;
+                    // Said after what was found, when some sheets were not looked at.
+                    let large = if left_out.is_empty() {
+                        String::new()
+                    } else {
+                        let (was, them) = if left_out.len() == 1 {
+                            ("was", "it")
+                        } else {
+                            ("were", "them")
+                        };
+                        format!(
+                            " {} {was} too large to search together with the rest: symbols you add are still counted on {them}.",
+                            count(left_out.len(), "sheet"),
+                        )
+                    };
                     match result {
                         Ok(list) if skipped > 0 => {
                             self.say(format!(
-                                "{} repeated symbols found, but {skipped} sheet(s) could not be read and were NOT searched: nothing on them is in these counts.",
-                                list.len()
+                                "{} found, but {} could not be read and {} NOT searched: nothing on them is in these counts.{large}",
+                                count(list.len(), "repeated symbol"),
+                                count(skipped, "sheet"),
+                                if skipped == 1 { "was" } else { "were" }
                             ));
                             if !list.is_empty() {
-                                self.offer(Dialog::Found { list });
+                                self.offer(Dialog::Found { list, left_out });
                             }
                         }
-                        Ok(list) if list.is_empty() => self
-                            .say("No repeated symbols found. Pick one yourself with Pick symbol."),
+                        Ok(list) if list.is_empty() => self.say(format!(
+                            "No repeated symbols found. Pick one yourself with Pick symbol.{large}"
+                        )),
                         Ok(list) => {
                             self.say(format!(
-                                "{} repeated symbols found. Choose which to count.",
-                                list.len()
+                                "{} found. Choose which to count.{large}",
+                                count(list.len(), "repeated symbol")
                             ));
-                            self.offer(Dialog::Found { list });
+                            self.offer(Dialog::Found { list, left_out });
                         }
                         Err(e) => self.say(format!("Couldn't search the sheets: {e}")),
                     }
@@ -1431,6 +1575,7 @@ impl App {
                         Ok(hits) => {
                             if self.job.merge_hits(item, sheet, &hits).is_ok() {
                                 self.dirty = true;
+                                self.revision += 1;
                             }
                         }
                         Err(_) => count.failed += 1,
@@ -1438,19 +1583,21 @@ impl App {
                     if count.left == 0 {
                         let failed = count.failed;
                         self.counting.remove(&item);
-                        let total = self.job.summary().count_total(item);
+                        let total = self.totals().count_total(item);
                         let name = self
                             .job
                             .item(item)
                             .map_or(String::new(), |i| i.name.clone());
                         self.say(if failed > 0 {
                             format!(
-                                "{name}: {total} counted, but {failed} sheet(s) could not be searched and are NOT in that count. Check the drawings are where the takeoff expects them, then Count again."
+                                "{name}: {total} counted, but {} could not be searched and {} NOT in that count. Check the drawings are where the takeoff expects them, then Count again.",
+                                crate::count(failed, "sheet"),
+                                if failed == 1 { "is" } else { "are" }
                             )
                         } else {
                             format!(
-                                "{name}: {total} found on {} sheet(s). Use Add / remove to correct the count.",
-                                self.job.sheets.len()
+                                "{name}: {total} found on {}. Use Add / remove to correct the count.",
+                                crate::count(self.job.sheets.len(), "sheet")
                             )
                         });
                     }
@@ -1604,10 +1751,14 @@ impl App {
     }
 
     pub fn remove_item(&mut self, id: u64) {
-        self.edit(|job| {
+        let name = self.job.item(id).map(|i| i.name.clone());
+        let removed = self.edit(|job| {
             job.remove_item(id);
             Ok(())
         });
+        if let (Some(()), Some(name)) = (removed, name) {
+            self.say(format!("Deleted {name}. Ctrl+Z brings it back."));
+        }
         self.counting.remove(&id);
         if self.active == Some(id) {
             self.active = None;
@@ -1874,10 +2025,11 @@ impl App {
         let tasks = self.sheet_tasks();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let (skipped, result) = search_symbols(tasks);
+            let (skipped, left_out, result) = search_symbols(tasks);
             let _ = tx.send(Msg::Found {
                 generation,
                 skipped,
+                left_out,
                 result,
             });
             if let Some(ctx) = ctx {
@@ -1888,17 +2040,20 @@ impl App {
     }
 
     /// Add the ticked symbols of a finder result as count items, with their counts. One undo
-    /// step. Returns how many were added.
-    pub fn add_found(&mut self, list: Vec<FoundSymbol>) -> usize {
-        self.add_found_named(list, &HashMap::new()).len()
+    /// step. Returns how many were added. `left_out` are the sheets the search did not look
+    /// at: the new items are counted on those afterwards.
+    pub fn add_found(&mut self, list: Vec<FoundSymbol>, left_out: &[u64]) -> usize {
+        self.add_found_named(list, &HashMap::new(), left_out).len()
     }
 
     /// [`App::add_found`], with names for some of the symbols (by `id`) in place of
-    /// "Symbol 1". Returns the count items added, in the order of the list.
+    /// "Symbol 1". Returns the count items added, in the order of the list. `left_out` are the
+    /// sheets the search did not look at: the new items are counted on those afterwards.
     pub(crate) fn add_found_named(
         &mut self,
         list: Vec<FoundSymbol>,
         names: &HashMap<usize, String>,
+        left_out: &[u64],
     ) -> Vec<u64> {
         let picked: Vec<FoundSymbol> = list.into_iter().filter(|f| f.add).collect();
         if picked.is_empty() {
@@ -1973,9 +2128,18 @@ impl App {
         if !added.is_empty() {
             self.active = first.or(self.active);
             self.say(format!(
-                "Added {} count item(s). Rename them, and hide or delete the ones you don't need.",
-                added.len()
+                "Added {}. Rename them, and hide or delete the ones you don't need.",
+                count(added.len(), "count item")
             ));
+            // The search did not look at these sheets, so nothing on them is in the hits.
+            let left_out: Vec<u64> = left_out
+                .iter()
+                .copied()
+                .filter(|s| self.job.sheet(*s).is_some())
+                .collect();
+            if !left_out.is_empty() {
+                self.start_counts(&added, Some(&left_out));
+            }
         }
         added
     }
@@ -1987,6 +2151,7 @@ impl App {
         {
             i.hidden = hidden;
             self.dirty = true;
+            self.revision += 1;
             if hidden && self.selected.is_some_and(|s| s.0 == item) {
                 self.selected = None;
             }
@@ -2050,7 +2215,7 @@ impl App {
             .job
             .item(item)
             .map_or(String::new(), |i| i.name.clone());
-        let s = self.job.summary();
+        let s = self.summary();
         let row = s
             .lengths
             .iter()
@@ -2090,10 +2255,7 @@ impl App {
         } else {
             index.trace(seed, &TraceOptions::default())
         };
-        let paths: Vec<Vec<Point>> = lines(&loaded.page, ids)
-            .into_iter()
-            .map(|l| l.to_vec())
-            .collect();
+        let paths = polylines(&lines(&loaded.page, ids));
         let Some(item) = self.active_of(Kind::Length) else {
             return;
         };
@@ -2214,12 +2376,14 @@ impl App {
             RegionDraw::Exclude => RegionKind::Exclude,
             RegionDraw::Only => RegionKind::Only,
         };
-        let before = self.job.summary();
+        let before = self.summary();
         if self.edit(|job| job.add_region(sheet, rect, kind)).is_some() {
             let total = |s: &takeoff::job::Summary| s.counts.iter().map(|r| r.total).sum::<usize>();
-            let dropped = total(&before).saturating_sub(total(&self.job.summary()));
+            let dropped = total(&before).saturating_sub(total(&self.summary()));
             self.say(format!(
-                "Region added: {dropped} found symbol(s) on this sheet are no longer counted. Select it and press Delete to remove it."
+                "Region added: {} on this sheet {} no longer counted. Select it and press Delete to remove it.",
+                count(dropped, "found symbol"),
+                if dropped == 1 { "is" } else { "are" }
             ));
         }
     }
@@ -2312,7 +2476,7 @@ impl App {
                         .entry(file.clone())
                         .or_insert_with(|| takeoff::open(&file).ok());
                     let page = takeoff::extract_page(doc.as_ref()?, index).ok()?;
-                    Some(Arc::new(page))
+                    Some(Arc::new(text_only(page)))
                 });
                 match page {
                     Some(page) => pages.push(page),
@@ -2363,7 +2527,7 @@ impl App {
         };
         self.active = items.first().copied();
         self.start_counts(&items, None);
-        self.say(format!("Counting {} tag(s)…", items.len()));
+        self.say(format!("Counting {}…", count(items.len(), "tag")));
         items.len()
     }
 
@@ -2444,7 +2608,7 @@ impl App {
             Ok(())
         });
         if done.is_some() {
-            self.say(format!("Renamed {n} sheet(s)"));
+            self.say(format!("Renamed {}", count(n, "sheet")));
         }
     }
 
@@ -2538,7 +2702,7 @@ impl App {
     /// Leave the ticked parts out of the count. One undo step.
     pub fn apply_overlaps(&mut self, list: &[OverlapOffer]) {
         let n = list.iter().filter(|o| o.apply).count();
-        let before = self.job.summary();
+        let before = self.summary();
         let done = self.edit(|job| {
             for o in list.iter().filter(|o| o.apply) {
                 if job.sheet(o.found.sheet).is_some() {
@@ -2550,9 +2714,11 @@ impl App {
         if done.is_some() {
             let total =
                 |s: &takeoff::job::Summary| -> usize { s.counts.iter().map(|c| c.total).sum() };
-            let fewer = total(&before).saturating_sub(total(&self.job.summary()));
+            let fewer = total(&before).saturating_sub(total(&self.summary()));
             self.say(format!(
-                "{n} part(s) left out of the count: {fewer} counted symbol(s) fewer. Click a box and press Delete to count it again."
+                "{} left out of the count: {} fewer. Click a box and press Delete to count it again.",
+                count(n, "part"),
+                count(fewer, "counted symbol")
             ));
         }
     }
@@ -2632,8 +2798,9 @@ impl App {
         let counts = self.searchable();
         self.start_counts(&counts, None);
         self.say(format!(
-            "{} sheet(s) now show the revision. Symbols are being counted again; your own marks and measurements are kept.",
-            targets.len()
+            "{} now {} the revision. Symbols are being counted again; your own marks and measurements are kept.",
+            count(targets.len(), "sheet"),
+            if targets.len() == 1 { "shows" } else { "show" }
         ));
         true
     }
@@ -2728,7 +2895,7 @@ impl App {
                 job.remove_region(region);
                 Ok(())
             });
-            self.say("Region removed");
+            self.say("Region removed. Ctrl+Z brings it back.");
             return;
         }
         if let Some((item, run)) = self.selected.take() {
@@ -2738,7 +2905,7 @@ impl App {
                 }
                 Ok(())
             });
-            self.say("Measurement removed");
+            self.say("Measurement removed. Ctrl+Z brings it back.");
         }
     }
 
@@ -2766,7 +2933,7 @@ impl App {
         let ok = self.edit(|job| job.set_scale(&sheets, text)).is_some();
         if ok {
             self.scale_text_for = None;
-            self.say(format!("Scale set on {} sheet(s)", sheets.len()));
+            self.say(format!("Scale set on {}", count(sheets.len(), "sheet")));
         }
         ok
     }
@@ -2780,7 +2947,10 @@ impl App {
         if ok {
             self.scale_text_for = None;
             self.calibrate.clear();
-            self.say(format!("Scale calibrated on {} sheet(s)", sheets.len()));
+            self.say(format!(
+                "Scale calibrated on {}",
+                count(sheets.len(), "sheet")
+            ));
         }
         ok
     }
@@ -2828,17 +2998,26 @@ impl App {
                 self.list.restore(&job.list);
                 self.job = job;
                 self.epoch += 1;
+                self.revision += 1;
                 self.stale.clear();
                 self.waiting.clear();
                 self.job_path = Some(path.to_path_buf());
                 self.dirty = false;
                 self.undo.clear();
                 self.redo.clear();
+                self.docs.clear();
                 self.pages.clear();
                 self.page_order.clear();
                 self.page_errors.clear();
+                // Pages of the last takeoff still being read are dropped when they arrive.
+                self.loading.clear();
                 self.counting.clear();
                 self.finding = None;
+                // A dialog or found list of the last takeoff must not be applied to this one.
+                self.dialog = None;
+                self.ai.found.clear();
+                self.ai.found_left_out.clear();
+                self.saved_here = false;
                 self.naming = None;
                 self.overlapping = None;
                 self.tagging = None;
@@ -2867,12 +3046,13 @@ impl App {
         match saved.save(path) {
             Ok(()) => {
                 self.job_path = Some(path.to_path_buf());
+                self.saved_here = true;
                 self.dirty = false;
                 self.say(format!("Saved {}", path.display()));
                 true
             }
             Err(e) => {
-                self.say(e.to_string());
+                self.say(format!("NOT saved: {e}"));
                 false
             }
         }
@@ -2882,8 +3062,8 @@ impl App {
     pub fn export_marked(&mut self, dir: &Path) {
         match takeoff::markup::export(&self.job, dir) {
             Ok(files) => self.say(format!(
-                "Wrote {} marked-up PDF(s) to {}",
-                files.len(),
+                "Wrote {} to {}",
+                count(files.len(), "marked-up PDF"),
                 dir.display()
             )),
             Err(e) => self.say(format!("Couldn't write the marked-up PDFs: {e}")),
@@ -2921,6 +3101,114 @@ impl App {
     }
 }
 
+/// A job's summary with its rows found by item and sheet without going through them all: the
+/// takeoff list looks up every item on every sheet, every frame.
+pub(crate) struct Totals {
+    pub summary: Arc<Summary>,
+    /// Where each item's row for a sheet is, in each of the summary's lists.
+    counts: HashMap<(u64, u64), usize>,
+    lengths: HashMap<(u64, u64), usize>,
+    areas: HashMap<(u64, u64), usize>,
+    /// Each item's rows in the count, length and area lists, in order.
+    rows: HashMap<u64, [Vec<usize>; 3]>,
+}
+
+impl Totals {
+    fn new(summary: Summary) -> Totals {
+        let mut rows: HashMap<u64, [Vec<usize>; 3]> = HashMap::new();
+        let mut index = |list: usize, keys: Vec<(u64, u64)>| {
+            let mut at = HashMap::with_capacity(keys.len());
+            for (i, (item, sheet)) in keys.into_iter().enumerate() {
+                // The first row, as a search from the start would find.
+                at.entry((item, sheet)).or_insert(i);
+                rows.entry(item).or_default()[list].push(i);
+            }
+            at
+        };
+        let counts = index(
+            0,
+            summary.counts.iter().map(|r| (r.item, r.sheet)).collect(),
+        );
+        let lengths = index(
+            1,
+            summary.lengths.iter().map(|r| (r.item, r.sheet)).collect(),
+        );
+        let areas = index(2, summary.areas.iter().map(|r| (r.item, r.sheet)).collect());
+        Totals {
+            summary: Arc::new(summary),
+            counts,
+            lengths,
+            areas,
+            rows,
+        }
+    }
+
+    pub fn count(&self, item: u64, sheet: u64) -> Option<&CountRow> {
+        self.counts
+            .get(&(item, sheet))
+            .map(|i| &self.summary.counts[*i])
+    }
+
+    pub fn length(&self, item: u64, sheet: u64) -> Option<&LengthRow> {
+        self.lengths
+            .get(&(item, sheet))
+            .map(|i| &self.summary.lengths[*i])
+    }
+
+    pub fn area(&self, item: u64, sheet: u64) -> Option<&AreaRow> {
+        self.areas
+            .get(&(item, sheet))
+            .map(|i| &self.summary.areas[*i])
+    }
+
+    /// An item's rows in one of the lists, in order.
+    fn rows_of(&self, item: u64, list: usize) -> &[usize] {
+        self.rows.get(&item).map_or(&[], |r| r[list].as_slice())
+    }
+
+    pub fn length_rows(&self, item: u64) -> impl Iterator<Item = &LengthRow> {
+        self.rows_of(item, 1)
+            .iter()
+            .map(|i| &self.summary.lengths[*i])
+    }
+
+    /// As [`Summary::count_total`].
+    pub fn count_total(&self, item: u64) -> usize {
+        let rows = self.rows_of(item, 0).iter();
+        rows.map(|i| self.summary.counts[*i].total).sum()
+    }
+
+    /// As [`Summary::length_total`], adding up in the same order.
+    pub fn length_total(&self, item: u64) -> (f64, usize) {
+        self.length_rows(item)
+            .fold((0.0, 0), |(sum, missing), r| match r.length {
+                Some(v) => (sum + v, missing),
+                None => (sum, missing + 1),
+            })
+    }
+
+    /// As [`Summary::area_total`], adding up in the same order.
+    pub fn area_total(&self, item: u64) -> (f64, usize) {
+        let rows = self
+            .rows_of(item, 2)
+            .iter()
+            .map(|i| &self.summary.areas[*i]);
+        rows.fold((0.0, 0), |(sum, missing), r| match r.quantity {
+            Some(v) => (sum + v, missing),
+            None => (sum, missing + 1),
+        })
+    }
+
+    /// Whether an item has anything counted or measured on a sheet. A summary has one row
+    /// for an item and sheet at most.
+    pub fn on_sheet(&self, item: u64, sheet: u64) -> bool {
+        self.count(item, sheet)
+            .is_some_and(|r| r.total + r.excluded + r.outside > 0)
+            || self.length(item, sheet).is_some_and(|r| r.runs > 0)
+            || self.area(item, sheet).is_some_and(|r| r.shapes > 0)
+    }
+}
+
 fn takeoff_dist(a: Point, b: Point) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -2936,7 +3224,11 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::ConfirmClose);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
+        let title = self.title();
+        if self.title_shown.as_ref() != Some(&title) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title_shown = Some(title);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

@@ -5,7 +5,7 @@ Skills that have Claude do quantity takeoffs and estimates in
 
 ## Install
 
-1. **Get StubUp** (0.1.0-alpha.10 or later) from the
+1. **Get StubUp** (0.1.0-alpha.12 or later) from the
    [Releases page](https://github.com/thescruggs/estimatePdf/releases) and start it.
 2. **Connect it to Claude Code.** In StubUp choose **Claude** in the toolbar, then **Connect
    Claude Code**. This registers StubUp's tools with Claude Code once (it runs

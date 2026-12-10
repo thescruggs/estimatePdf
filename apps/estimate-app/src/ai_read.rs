@@ -7,9 +7,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use takeoff::{
-    Page, Point, Rect,
+    Point, Rect,
     columns::columns,
-    discover::clusters,
     job::TextQuery,
     symbol::{MatchOptions, PageIndex, Rotation, find, template_from_region},
 };
@@ -17,7 +16,8 @@ use takeoff::{
 use crate::{
     App, MIN_SCORE, TAG_LIMIT, TOLERANCE,
     ai::{Call, Reply},
-    ai_tools::{Args, Started, arg, inside, pt, r1, rc, tool, with_page},
+    ai_tools::{Args, Started, ToolPage, arg, inside, pt, r1, rc, tool, with_page},
+    count,
 };
 
 /// The most points of linework one answer writes out.
@@ -113,7 +113,7 @@ fn page_text(
     app: &mut App,
     call: Call,
     sheet: u64,
-    work: impl FnOnce(&Page) -> Result<String, String> + Send + 'static,
+    work: impl FnOnce(&ToolPage) -> Result<String, String> + Send + 'static,
 ) -> Started {
     with_page(app, call, sheet, work, |_, text, call| {
         call.answer(Reply::text(text))
@@ -219,10 +219,12 @@ fn read_vectors(app: &mut App, args: &Args, call: Call) -> Started {
                 .map_or(String::new(), |s| s.label())
         };
         let brief = points > POINT_LIMIT;
+        let paths: usize = styles.iter().map(|s| s.1.len()).sum();
         let mut out = format!(
-            "{} path(s) in {} line style(s) touch the box {}. Lines that cross its edge are given whole.{}\n",
-            styles.iter().map(|s| s.1.len()).sum::<usize>(),
-            styles.len(),
+            "{} in {} {} the box {}. Lines that cross its edge are given whole.{}\n",
+            count(paths, "path"),
+            count(styles.len(), "line style"),
+            if paths == 1 { "touches" } else { "touch" },
             rc(rect),
             if brief {
                 format!(
@@ -234,9 +236,9 @@ fn read_vectors(app: &mut App, args: &Args, call: Call) -> Started {
         );
         for (style, lines) in &styles {
             out.push_str(&format!(
-                "style {style}: {} — {} path(s), {:.0} pt\n",
+                "style {style}: {} — {}, {:.0} pt\n",
                 label(*style),
-                lines.len(),
+                count(lines.len(), "path"),
                 length(lines)
             ));
             if brief {
@@ -266,7 +268,7 @@ fn read_shapes(app: &mut App, args: &Args, call: Call) -> Started {
     let sheet = arg!(call, args.id("sheet"));
     let within = arg!(call, args.maybe_rect("rect"));
     page_text(app, call, sheet, move |page| {
-        let all = clusters(page);
+        let all = page.clusters();
         // Pieces of the same size and make-up are very likely the same symbol.
         let kind = |c: &takeoff::discover::Cluster| {
             (
@@ -276,7 +278,7 @@ fn read_shapes(app: &mut App, args: &Args, call: Call) -> Started {
             )
         };
         let mut alike: HashMap<(i64, usize, i64), usize> = HashMap::new();
-        for c in &all {
+        for c in all.iter() {
             *alike.entry(kind(c)).or_default() += 1;
         }
         let mut found: Vec<&takeoff::discover::Cluster> = all
@@ -300,8 +302,8 @@ fn read_shapes(app: &mut App, args: &Args, call: Call) -> Started {
             band(a).cmp(&band(b)).then(a.rect[0].total_cmp(&b.rect[0]))
         });
         let mut out = format!(
-            "{} shape(s){}: box, size, lines, total length, and how many on the sheet are alike.\n",
-            found.len(),
+            "{}{}: box, size, lines, total length, and how many on the sheet are alike.\n",
+            count(found.len(), "shape"),
             if within.is_some() { " in that box" } else { "" }
         );
         for c in found.iter().take(LIST_LIMIT) {
@@ -423,7 +425,9 @@ fn read_tags(app: &mut App, args: &Args, call: Call) -> Started {
             return Ok("No tags found there. sheet_text lists all the text.".to_string());
         }
         Ok(format!(
-            "{tags} tag(s) written {places} time(s), each with the box of every place it is written:\n{out}"
+            "{} written {}, each with the box of every place it is written:\n{out}",
+            count(tags, "tag"),
+            count(places, "time")
         ))
     })
 }
@@ -494,8 +498,9 @@ fn what_is_at(app: &mut App, args: &Args, call: Call) -> Started {
                 .take(15)
                 .map(|t| json!({"text": t.text, "box": rc(t.rect)}))
                 .collect();
-            let shape = clusters(page)
-                .into_iter()
+            let shape = page
+                .clusters()
+                .iter()
                 .filter(|c| inside(at, c.rect))
                 .min_by(|a, b| a.diameter.total_cmp(&b.diameter))
                 .map(|c| json!({"box": rc(c.rect), "lines": c.segments, "faint_background": c.faint}));

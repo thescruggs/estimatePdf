@@ -698,6 +698,12 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
             doc.lanes.clear();
         }
     }
+    // The drawing may have been let go while its page was still being read (a sheet removed
+    // and put back, or another takeoff opened): open it again, or the sheet stays blank.
+    if let Err(e) = app.doc(&file) {
+        app.page_errors.insert(sheet, e);
+        return;
+    }
     let Some(doc) = app.docs.get_mut(&file) else {
         return;
     };
@@ -1001,12 +1007,36 @@ fn cloud(painter: &egui::Painter, r: egui::Rect, seen: egui::Rect, stroke: Strok
 fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
     let view = &app.view;
     let to = |p: Point| view.to_screen(p);
+    // What is on screen, with a margin for strokes and highlights that stand out from what
+    // they mark: what is wholly outside it is not drawn. A big sheet can carry thousands of
+    // marks and runs, and only a part of it is on screen when zoomed in.
+    let seen = view.rect.expand(40.0);
+    let shown = {
+        let (a, b) = (view.to_page(seen.min), view.to_page(seen.max));
+        [a[0], a[1], b[0], b[1]]
+    };
+    let in_sight = |path: &[Point]| {
+        let mut r = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for p in path {
+            r = [
+                r[0].min(p[0]),
+                r[1].min(p[1]),
+                r[2].max(p[0]),
+                r[3].max(p[1]),
+            ];
+        }
+        r[0] <= shown[2] && r[2] >= shown[0] && r[1] <= shown[3] && r[3] >= shown[1]
+    };
 
     // What a revision changed, under the takeoff.
     if app.show_changes
         && let Some(diff) = app.changes()
     {
-        let seen = view.rect.expand(40.0);
         let mut drawn = 0;
         for (lines, color) in [
             (&diff.removed, Color32::from_rgb(225, 45, 45)),
@@ -1167,6 +1197,9 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                         shape = shape.translate(to(at) - to(m.at));
                         lifted = true;
                     }
+                    if !seen.intersects(shape) {
+                        continue;
+                    }
                     painter.rect_filled(shape, 2.0, rgba(color, if lifted { 120 } else { 80 }));
                     painter.rect_stroke(
                         shape,
@@ -1216,7 +1249,7 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                     } else {
                         4.0
                     };
-                    for path in &run.paths {
+                    for path in run.paths.iter().filter(|p| in_sight(p)) {
                         let points: Vec<Pos2> = path.iter().map(|p| to(*p)).collect();
                         if selected {
                             painter.add(Shape::line(
@@ -1231,13 +1264,10 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
                                 ),
                             ));
                         }
-                        painter.add(Shape::line(
-                            points.clone(),
-                            Stroke::new(width, rgba(color, 150)),
-                        ));
+                        painter.add(Shape::line(points, Stroke::new(width, rgba(color, 150))));
                         if !run.traced {
-                            for p in &points {
-                                painter.circle_filled(*p, 2.5, rgb(color));
+                            for p in path {
+                                painter.circle_filled(to(*p), 2.5, rgb(color));
                             }
                         }
                     }
@@ -1375,18 +1405,16 @@ fn overlays(app: &App, painter: &egui::Painter, sheet: u64) {
             }
             if path.len() >= 2 {
                 let points: Vec<Pos2> = path.iter().map(|p| to(*p)).collect();
-                painter.add(Shape::line(
-                    points.clone(),
-                    Stroke::new(5.0, rgba(color, 150)),
-                ));
-                for p in &points {
-                    painter.circle_filled(*p, 2.5, rgb(color));
+                let last = points.last().copied();
+                painter.add(Shape::line(points, Stroke::new(5.0, rgba(color, 150))));
+                for p in &path {
+                    painter.circle_filled(to(*p), 2.5, rgb(color));
                 }
-                if let Some(last) = points.last() {
+                if let Some(last) = last {
                     let length = path_length(std::slice::from_ref(&path));
                     tag(
                         painter,
-                        *last + vec2(0.0, -18.0),
+                        last + vec2(0.0, -18.0),
                         &app.fmt_points(sheet, length),
                         rgb(color),
                     );

@@ -67,12 +67,54 @@ pub enum TakeoffError {
 
 pub type Result<T> = std::result::Result<T, TakeoffError>;
 
+/// The largest file [`read`] takes in. Far beyond any drawing set or takeoff, but short of
+/// running out of memory on a path that names something endless.
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Read a file, naming it in the error.
+///
+/// A path comes from a saved takeoff or from the assistant, so it may name a device, a pipe or
+/// a folder: only an ordinary file is read, and no more of it than [`MAX_FILE_BYTES`], even if
+/// it grows while being read.
 pub fn read(path: &std::path::Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|source| TakeoffError::Io {
+    use std::io::Read;
+    let io = |source| TakeoffError::Io {
         path: path.display().to_string(),
         source,
-    })
+    };
+    let not_a_file = || {
+        TakeoffError::Invalid(format!(
+            "{} is not an ordinary file, so it was not read",
+            path.display()
+        ))
+    };
+    // Looked at before opening, since opening a pipe waits for something to write to it.
+    if !std::fs::metadata(path).map_err(io)?.is_file() {
+        return Err(not_a_file());
+    }
+    let file = std::fs::File::open(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    let too_big = || {
+        TakeoffError::Invalid(format!(
+            "{} is larger than {} GB, too large to read",
+            path.display(),
+            MAX_FILE_BYTES >> 30
+        ))
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(too_big());
+    }
+    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(io)?;
+    if data.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_big());
+    }
+    Ok(data)
 }
 
 /// Open a PDF file.

@@ -227,6 +227,7 @@ fn shots(h: &mut Harness<'static, App>, dir: &Path, name: &str, dark_too: bool) 
 fn name(h: &mut Harness<'static, App>, item: u64, name: &str) {
     h.state_mut().rename = None;
     h.state_mut().job.rename_item(item, name).unwrap();
+    h.state_mut().job_changed();
 }
 
 #[test]
@@ -257,6 +258,7 @@ fn readme_screenshots() {
     });
     let sheet = h.state().current.unwrap();
     h.state_mut().job.rename_sheet(sheet, "E-101").unwrap();
+    h.state_mut().job_changed();
     assert!(
         h.state_mut()
             .set_scale("1/8\" = 1'-0\"", estimate_app::Scope::Sheet)
@@ -323,6 +325,7 @@ fn readme_screenshots() {
         l.drop_for = Some(receptacles);
         l.runs[0].name = "Homerun to LP-1".into();
     }
+    h.state_mut().job_changed();
     h.state_mut().active = Some(emt);
     shots(&mut h, &out, "measure", true);
 

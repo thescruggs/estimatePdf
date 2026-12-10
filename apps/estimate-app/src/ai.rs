@@ -9,20 +9,16 @@
 //! passes through here.
 
 use std::{
-    collections::VecDeque,
-    io::{BufRead, BufReader, Write},
+    collections::{HashSet, VecDeque},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        mpsc::{Receiver, Sender, channel},
-    },
+    sync::mpsc::{Receiver, Sender, channel},
     time::Duration,
 };
 
 use egui::{Color32, RichText};
 use serde_json::{Value, json};
-use takeoff::Page;
 
 use crate::{App, FoundSymbol, ai_tools};
 
@@ -35,6 +31,12 @@ const TOKEN_VAR: &str = "STUBUP_MCP_TOKEN";
 pub const SERVER: &str = "stubup";
 /// How long a tool may take before its caller is told it failed.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a connection has to show it is a bridge before the window hangs up.
+const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest line a connection may send before it has given the token.
+const GREETING_LIMIT: u64 = 256;
+/// The longest message a bridge may send once it has: far more than any tool call needs.
+const MESSAGE_LIMIT: u64 = 16 * 1024 * 1024;
 /// The most lines kept in the panel's list of what was done.
 const LOG_LIMIT: usize = 300;
 
@@ -223,13 +225,22 @@ pub struct Assistant {
     pub note: Option<String>,
     /// This window left a notice of how to reach it, to take away when it closes.
     announced: bool,
+    /// The folder of this run's own the files Claude Code is started with are in, once made:
+    /// taken away when the window closes.
+    run_dir: Option<PathBuf>,
     /// The command that starts Claude with the tools, once the server runs.
     pub command: Option<String>,
     /// The repeated symbols find_symbols last listed, for add_symbols.
     pub(crate) found: Vec<FoundSymbol>,
+    /// Sheets that last search left out as too large to search together: symbols added from
+    /// it are counted on them afterwards.
+    pub(crate) found_left_out: Vec<u64>,
     pub(crate) pending: Vec<Pending>,
     /// Pages read for tools, kept for the next call: the drawing and page each is of.
-    pub(crate) pages: VecDeque<((PathBuf, usize), Arc<Page>)>,
+    pub(crate) pages: VecDeque<((PathBuf, usize), ai_tools::ToolPage)>,
+    /// Files the tools wrote in this session. Only these may be written over again: anything
+    /// else already there is the user's, and text in a drawing must not get Claude to replace it.
+    pub(crate) written: HashSet<PathBuf>,
 }
 
 impl Default for Assistant {
@@ -251,10 +262,13 @@ impl Assistant {
             problem: None,
             note: None,
             announced: false,
+            run_dir: None,
             command: None,
             found: Vec::new(),
+            found_left_out: Vec::new(),
             pending: Vec::new(),
             pages: VecDeque::new(),
+            written: HashSet::new(),
         }
     }
 
@@ -300,17 +314,8 @@ impl Assistant {
         let Some(path) = notice_path() else {
             return;
         };
-        let Some(dir) = path.parent() else {
+        if own_folder().is_err() {
             return;
-        };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // The notice holds the token: for this user only.
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
         let notice = json!({"port": port, "token": token, "pid": std::process::id()});
         self.announced = std::fs::write(&path, notice.to_string()).is_ok();
@@ -319,6 +324,10 @@ impl Assistant {
 
 impl Drop for Assistant {
     fn drop(&mut self) {
+        // The files Claude Code was started with hold the token: not left behind.
+        if let Some(dir) = self.run_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         // Take the notice away, unless a window opened since has put its own there.
         if !self.announced {
             return;
@@ -348,7 +357,52 @@ fn token() -> String {
         .collect()
 }
 
-/// Serve one bridge: its first line must be the token, then one JSON-RPC message per line.
+/// A one-off number for the bridge to challenge the window with.
+fn nonce() -> String {
+    token()[..32].to_string()
+}
+
+/// What only a window that knows `token` can answer to `nonce`: a keyed hash of the two, 128
+/// bits as hex. The standard library's `DefaultHasher` is the same in the window and in the
+/// bridge, which are the same program.
+pub fn proof(token: &str, nonce: &str) -> String {
+    use std::hash::Hasher;
+    (1u8..=2)
+        .map(|half| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            h.write(b"stubup proof ");
+            h.write_u8(half);
+            h.write(token.as_bytes());
+            h.write_u8(0);
+            h.write(nonce.as_bytes());
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+/// Read one line of at most `limit` bytes, without its line break. `None` at the end of the
+/// stream, or if the line is longer than that: the connection is then not worth reading on.
+fn read_line(reader: &mut impl BufRead, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    reader
+        .by_ref()
+        .take(limit + 1)
+        .read_until(b'\n', &mut line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    } else if line.is_empty() || line.len() as u64 > limit {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+/// Serve one bridge. It first says `hello <nonce>` and is answered with [`proof`], so that it
+/// knows this is the window before it gives the token; its next line must be the token, then
+/// one JSON-RPC message per line. Until it has given the token it has a few seconds and a few
+/// hundred bytes; after that, a message may not be larger than [`MESSAGE_LIMIT`].
 fn connection(
     stream: TcpStream,
     token: &str,
@@ -356,10 +410,24 @@ fn connection(
     ctx: &Option<egui::Context>,
 ) -> std::io::Result<()> {
     let mut out = stream.try_clone()?;
-    let mut lines = BufReader::new(stream).lines();
-    if lines.next().transpose()?.as_deref().map(str::trim) != Some(token) {
+    stream.set_read_timeout(Some(GREETING_TIMEOUT))?;
+    let mut reader = BufReader::new(stream);
+    let Some(hello) = read_line(&mut reader, GREETING_LIMIT)? else {
+        return Ok(());
+    };
+    let Some(nonce) = std::str::from_utf8(&hello)
+        .ok()
+        .and_then(|h| h.strip_prefix("hello "))
+    else {
+        return Ok(());
+    };
+    writeln!(out, "{}", proof(token, nonce.trim()))?;
+    out.flush()?;
+    let given = read_line(&mut reader, GREETING_LIMIT)?;
+    if given.as_deref().map(<[u8]>::trim_ascii) != Some(token.as_bytes()) {
         return Ok(());
     }
+    reader.get_ref().set_read_timeout(None)?;
     let wake = || {
         if let Some(ctx) = ctx {
             ctx.request_repaint();
@@ -369,8 +437,8 @@ fn connection(
     wake();
     let mut seq = 0;
     let served = (|| {
-        for line in lines {
-            let Ok(message) = serde_json::from_str::<Value>(&line?) else {
+        while let Some(line) = read_line(&mut reader, MESSAGE_LIMIT)? {
+            let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
             seq += 1;
@@ -473,6 +541,23 @@ fn notice_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".stubup").join("mcp.json"))
 }
 
+/// `~/.stubup`, made if it is not there, for this user only: what is kept there holds the token.
+fn own_folder() -> Result<PathBuf, String> {
+    let dir = notice_path()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or("There is no home folder to keep StubUp's files for Claude Code in: set HOME.")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
 /// The port and token of the window to talk to: from the environment if the window started
 /// this session itself, else from the notice a running window leaves.
 fn window() -> Option<(u16, String)> {
@@ -491,13 +576,30 @@ struct Link {
 }
 
 impl Link {
+    /// Connect to the window. The port may be from a notice left by a window that has gone,
+    /// and something else may listen there now: the window must answer the challenge with the
+    /// [`proof`] that it knows the token before the token is sent.
     fn open() -> Option<Link> {
         let (port, token) = window()?;
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let mut out = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
+        out.set_read_timeout(Some(GREETING_TIMEOUT)).ok()?;
+        let nonce = nonce();
+        writeln!(out, "hello {nonce}").ok()?;
+        out.flush().ok()?;
+        let mut reader = BufReader::new(out.try_clone().ok()?);
+        let answer = read_line(&mut reader, GREETING_LIMIT).ok()??;
+        if answer.trim_ascii() != proof(&token, &nonce).as_bytes() {
+            return None;
+        }
         writeln!(out, "{token}").ok()?;
-        let lines = BufReader::new(out.try_clone().ok()?).lines();
-        Some(Link { out, lines })
+        out.flush().ok()?;
+        // A tool may take minutes: from here on its answer is waited for.
+        out.set_read_timeout(None).ok()?;
+        Some(Link {
+            out,
+            lines: reader.lines(),
+        })
     }
 
     /// Whether the window is still at the other end: it has not hung up.
@@ -526,7 +628,7 @@ impl Link {
 }
 
 /// What a bridge says for a tool when there is no window to do it.
-const NOT_OPEN: &str = "StubUp is not open, so there is no takeoff to work on. Ask the user to start StubUp (estimate-app) and open their takeoff or add their drawings, then try again. If it is open, it is an older version: this needs 0.1.0-alpha.10 or later.";
+const NOT_OPEN: &str = "StubUp is not open, so there is no takeoff to work on. Ask the user to start StubUp (estimate-app) and open their takeoff or add their drawings, then try again. If it is open, it is an older version: this needs the same version of StubUp for the window and for the tools (0.1.0-alpha.12 or later): choose Connect Claude Code in its Claude panel again.";
 
 /// Run as Claude Code's tool server: pass each message to the window and its answer back.
 /// While no window is open the bridge still says what the tools are, and answers a call by
@@ -625,29 +727,75 @@ pub(crate) fn poll(app: &mut App) {
 
 // ---- starting Claude Code ----
 
-/// A folder of this run's own for the files Claude Code is started with.
+/// A folder of this run's own for the files Claude Code is started with: `~/.stubup/run-<pid>`.
+/// The configuration in it holds the token, and the script in it is run, so it is made inside
+/// the user's own folder, not the shared temporary one where another user could make it first.
 fn scratch() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("stubup-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = own_folder()?.join(format!("run-{}", std::process::id()));
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // The configuration holds the token: for this user only.
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&dir) {
+        Ok(()) => {}
+        // Left by an earlier run that had the same process number: used again if it is a
+        // folder (not a link to somewhere else).
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&dir).map_err(failed)?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "{} is there and is not a folder: remove it and try again.",
+                    dir.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(failed)?;
+            }
+        }
+        Err(e) => return Err(failed(e)),
     }
     Ok(dir)
 }
 
-/// Write the MCP configuration that points Claude Code at this window. Returns its path.
-fn write_config(port: u16, token: &str) -> Result<PathBuf, String> {
+/// Write a file that only this user may read (and run, with `run`), replacing any left there.
+fn write_private(path: &Path, text: &str, run: bool) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    #[cfg(not(unix))]
+    let _ = run;
+    // Made afresh, so a file or link already there can't keep its own permissions.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if run { 0o700 } else { 0o600 });
+    }
+    let mut file = options.open(path).map_err(failed)?;
+    file.write_all(text.as_bytes()).map_err(failed)
+}
+
+/// Write the MCP configuration that points Claude Code at this window into `dir`. Returns its
+/// path.
+fn write_config(dir: &Path, port: u16, token: &str) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let config = json!({"mcpServers": {SERVER: {
         "command": exe,
         "args": [BRIDGE_FLAG],
         "env": {PORT_VAR: port.to_string(), TOKEN_VAR: token},
     }}});
-    let path = scratch()?.join("mcp.json");
-    std::fs::write(&path, config.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let path = dir.join("mcp.json");
+    write_private(&path, &config.to_string(), false)?;
     Ok(path)
 }
 
@@ -656,20 +804,32 @@ fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The folder Claude Code is started in: the takeoff's, else the first drawing's.
+/// The folder Claude Code is started in: the takeoff's once it has been saved there in this
+/// session, else the user's home folder. Never a drawing's folder, nor that of a takeoff only
+/// opened: a received bid package can carry its own CLAUDE.md or .claude settings beside
+/// takeoff.json, and Claude Code would follow them.
 fn work_dir(app: &App) -> PathBuf {
+    let home = || {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    };
     app.job_path
         .as_deref()
-        .or(app.job.sheets.first().map(|s| s.file.as_path()))
+        .filter(|_| app.saved_here)
         .and_then(Path::parent)
         .filter(|d| d.is_dir())
-        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+        .map_or_else(home, Path::to_path_buf)
 }
 
 /// Serve the tools and work out the command that starts Claude Code with them.
 fn prepare(app: &mut App) -> Result<PathBuf, String> {
     let (port, token) = app.ai.serve(app.ctx.clone())?;
-    let config = write_config(port, &token)?;
+    let dir = scratch()?;
+    app.ai.run_dir = Some(dir.clone());
+    let config = write_config(&dir, port, &token)?;
     let shown = config.display().to_string();
     app.ai.command = Some(format!(
         "claude --mcp-config {} --allowedTools mcp__{SERVER}",
@@ -698,7 +858,7 @@ pub fn launch(app: &mut App, prompt: Option<&str>) {
 /// The shell script a terminal runs: go to the takeoff's folder and start Claude Code with
 /// the tools, saying so if it is not installed or stops with an error.
 #[cfg(not(windows))]
-fn script(claude: &str, config: &Path, dir: &Path, prompt: Option<&str>) -> String {
+fn script_text(claude: &str, config: &Path, dir: &Path, prompt: Option<&str>) -> String {
     format!(
         "#!/bin/sh\n\
          cd {dir} 2>/dev/null\n\
@@ -723,15 +883,15 @@ fn script(claude: &str, config: &Path, dir: &Path, prompt: Option<&str>) -> Stri
 fn open_terminal(config: &Path, dir: &Path, prompt: Option<&str>) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let claude = std::env::var("STUBUP_CLAUDE").unwrap_or_else(|_| "claude".to_string());
-    let script_path = scratch()?.join("claude.sh");
-    std::fs::write(&script_path, script(&claude, config, dir, prompt))
-        .map_err(|e| format!("{}: {e}", script_path.display()))?;
-    let script = script_path;
+    // Beside the configuration, in this run's own folder.
+    let script = config
+        .parent()
+        .ok_or("The configuration has no folder.")?
+        .join("claude.sh");
+    write_private(&script, &script_text(&claude, config, dir, prompt), true)?;
     // Each terminal and the arguments it wants before the command to run.
     let mut terminals: Vec<(String, Vec<&str>)> = Vec::new();
     if cfg!(target_os = "macos") {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700));
         return Command::new("open")
             .args(["-a", "Terminal"])
             .arg(&script)
@@ -780,17 +940,24 @@ fn open_terminal(config: &Path, dir: &Path, prompt: Option<&str>) -> Result<(), 
 fn open_terminal(config: &Path, dir: &Path, prompt: Option<&str>) -> Result<(), String> {
     use std::process::Command;
     let claude = std::env::var("STUBUP_CLAUDE").unwrap_or_else(|_| "claude".to_string());
-    let script = scratch()?.join("claude.cmd");
+    let script = config
+        .parent()
+        .ok_or("The configuration has no folder.")?
+        .join("claude.cmd");
     // A request with a double quote in it can't be passed on a cmd line: left for typing.
     let prompt = prompt
         .filter(|p| !p.contains(['"', '%', '\n']))
         .map_or(String::new(), |p| format!(" -- \"{p}\""));
+    // In a .cmd file `%` starts a variable even inside quotes: doubled, it is a plain `%`.
+    // `pushd`, unlike `cd`, also goes to a folder on a network share (\\server\share).
+    let cmd = |text: &str| text.replace('%', "%%");
     let text = format!(
-        "@echo off\r\ncd /d \"{}\"\r\n\"{claude}\" --mcp-config \"{}\" --allowedTools mcp__{SERVER}{prompt}\r\nif errorlevel 1 pause\r\n",
-        dir.display(),
-        config.display(),
+        "@echo off\r\npushd \"{}\"\r\n\"{}\" --mcp-config \"{}\" --allowedTools mcp__{SERVER}{prompt}\r\nif errorlevel 1 pause\r\n",
+        cmd(&dir.display().to_string()),
+        cmd(&claude),
+        cmd(&config.display().to_string()),
     );
-    std::fs::write(&script, text).map_err(|e| format!("{}: {e}", script.display()))?;
+    write_private(&script, &text, true)?;
     Command::new("cmd")
         .args(["/C", "start", "StubUp - Claude Code", "cmd", "/C"])
         .arg(&script)
@@ -1003,9 +1170,16 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                             }
                             ui.label(&entry.what);
                         });
-                        if let Some(Ok(text) | Err(text)) = &entry.done {
-                            ui.label(RichText::new(text).weak().small());
+                        match &entry.done {
+                            Some(Ok(text)) => {
+                                ui.label(RichText::new(text).weak().small());
+                            }
+                            Some(Err(text)) => {
+                                ui.label(RichText::new(text).color(Color32::from_rgb(220, 80, 60)));
+                            }
+                            None => {}
                         }
+                        ui.add_space(4.0);
                     }
                 });
         });
@@ -1042,7 +1216,7 @@ mod tests {
         }
         let config = dir.join("mcp config.json");
         let request = "Count the \"GFI\" ones; don't guess $HOME";
-        let text = script(&fake.display().to_string(), &config, &work, Some(request));
+        let text = script_text(&fake.display().to_string(), &config, &work, Some(request));
         let path = dir.join("claude.sh");
         std::fs::write(&path, text).expect("writes");
         let out = std::process::Command::new("sh")
@@ -1067,7 +1241,7 @@ mod tests {
         assert_eq!(lines[5], request);
         assert!(lines[6].ends_with("Bob's job"), "{lines:?}");
         // Without Claude Code it says so and stops, instead of closing at once.
-        let text = script("no-such-claude-program", &config, &work, None);
+        let text = script_text("no-such-claude-program", &config, &work, None);
         std::fs::write(&path, text).expect("writes");
         let out = std::process::Command::new("sh")
             .arg(&path)
@@ -1076,6 +1250,43 @@ mod tests {
             .expect("runs");
         assert!(String::from_utf8_lossy(&out.stdout).contains("not installed"));
         assert_eq!(out.status.code(), Some(1));
+    }
+
+    #[test]
+    fn a_proof_needs_the_token_and_the_nonce() {
+        let (token, nonce) = (token(), nonce());
+        assert_eq!(nonce.len(), 32);
+        assert_eq!(proof(&token, &nonce), proof(&token, &nonce));
+        assert_eq!(proof(&token, &nonce).len(), 32);
+        assert_ne!(proof(&token, &nonce), proof(&token, &self::nonce()));
+        assert_ne!(proof(&token, &nonce), proof(&self::token(), &nonce));
+    }
+
+    #[test]
+    fn lines_are_read_only_up_to_their_limit() {
+        let mut short = &b"hello\r\nworld"[..];
+        assert_eq!(read_line(&mut short, 8).unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(read_line(&mut short, 8).unwrap(), Some(b"world".to_vec()));
+        assert_eq!(read_line(&mut short, 8).unwrap(), None);
+        let mut long = &[b'x'; 100][..];
+        assert_eq!(read_line(&mut long, 8).unwrap(), None);
+    }
+
+    /// The files Claude Code is started with are for this user only.
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("stubup-private-{}", std::process::id()));
+        std::fs::write(&path, "left over").expect("writes");
+        write_private(&path, "secret", false).expect("writes");
+        let meta = std::fs::metadata(&path).expect("there");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).expect("reads"), "secret");
+        write_private(&path, "#!/bin/sh\n", true).expect("writes");
+        let meta = std::fs::metadata(&path).expect("there");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

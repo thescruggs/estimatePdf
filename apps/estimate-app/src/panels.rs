@@ -8,7 +8,7 @@ use takeoff::{scale::Unit, symbol::Rotation};
 use takeoff::job::Kind;
 
 use crate::{
-    App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, ZoneTarget, fmt_length,
+    App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, Totals, ZoneTarget, fmt_length,
     fmt_quantity,
 };
 
@@ -257,9 +257,17 @@ fn tracked(app: &mut App, ui: &mut egui::Ui, panel: impl FnOnce(&mut App, &mut e
                     )
                 })
         });
+    // A drag or a key may be changing values as this panel shows them: its quantities are
+    // worked out afresh on such frames, not taken from before.
+    if touched {
+        app.job_changed();
+    }
     let before = touched.then(|| app.job.clone());
     let epoch = app.epoch();
     panel(app, ui);
+    if before.as_ref().is_some_and(|b| *b != app.job) {
+        app.job_changed();
+    }
     let held = ui.input(|i| i.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
     app.tweaked(before, epoch, held);
 }
@@ -271,7 +279,7 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
 fn top_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::top("toolbar").show(ui, |ui| {
         ui.add_space(3.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Add drawings…").clicked()
                 && let Some(files) = pick_pdfs()
             {
@@ -280,7 +288,7 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Open takeoff…").clicked() {
                 open_job(app);
             }
-            if ui.button("Save").clicked() {
+            if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
                 save(app);
             }
             if ui.button("Save as…").clicked() {
@@ -312,12 +320,14 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             ui.separator();
             if ui
                 .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+                .on_hover_text("Ctrl+Z")
                 .clicked()
             {
                 app.undo();
             }
             if ui
                 .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+                .on_hover_text("Ctrl+Shift+Z or Ctrl+Y")
                 .clicked()
             {
                 app.redo();
@@ -338,8 +348,9 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.set_dark(dark);
             }
-            ui.label(RichText::new("Keys").weak().underline())
-                .on_hover_text(crate::SHORTCUTS);
+            ui.menu_button("Keys", |ui| {
+                ui.add(egui::Label::new(crate::SHORTCUTS).wrap_mode(egui::TextWrapMode::Extend));
+            });
             ui.separator();
             if ui
                 .selectable_label(app.ai.open, "Claude")
@@ -361,7 +372,7 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for tool in Tool::ALL {
                 if tool == Tool::Measure {
                     measure_menu(app, ui);
@@ -460,7 +471,14 @@ fn measure_menu(app: &mut App, ui: &mut egui::Ui) {
 /// The Regions tool's entry in the toolbar: a menu of what a dragged box becomes.
 fn region_menu(app: &mut App, ui: &mut egui::Ui) {
     let mut pick = None;
-    let button = egui::Button::selectable(app.tool == Tool::Region, "Regions ⏷");
+    // Name the kind of box a drag makes while the tool is on.
+    let label = if app.tool == Tool::Region {
+        let kind = app.region.label().trim_end_matches('…').to_lowercase();
+        format!("Regions: {kind} ⏷")
+    } else {
+        "Regions ⏷".to_string()
+    };
+    let button = egui::Button::selectable(app.tool == Tool::Region, label);
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         for region in RegionDraw::ALL {
             if ui
@@ -519,18 +537,28 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
             .hint_text("1/8in=1ft or 1:100")
             .desired_width(130.0),
     );
-    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    // With a dialog open, Enter is the dialog's.
+    let entered =
+        app.dialog.is_none() && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     let text = app.scale_text.clone();
+    let typed = !text.trim().is_empty();
+    let first = "Type a scale first, such as 1/8in=1ft or 1:100";
     if (ui
-        .button("Set")
+        .add_enabled(typed, egui::Button::new("Set"))
         .on_hover_text("Set this sheet's scale")
+        .on_disabled_hover_text(first)
         .clicked()
         || entered)
-        && !text.trim().is_empty()
+        && typed
     {
         app.set_scale(&text, Scope::Sheet);
     }
-    if ui.button("Set all sheets").clicked() && !text.trim().is_empty() {
+    if ui
+        .add_enabled(typed, egui::Button::new("Set all sheets"))
+        .on_hover_text("Set this scale on every sheet")
+        .on_disabled_hover_text(first)
+        .clicked()
+    {
         app.set_scale(&text, Scope::All);
     }
     match label {
@@ -549,14 +577,14 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
                     app.set_scale(note, Scope::Sheet);
                 }
             }
-            ui.label(
-                RichText::new(if notes.is_empty() {
-                    "no scale: lengths show as inches on the sheet"
-                } else {
-                    "no scale set"
-                })
-                .color(Color32::from_rgb(200, 120, 0)),
-            );
+            let amber = Color32::from_rgb(200, 120, 0);
+            if notes.is_empty() {
+                ui.label(RichText::new("no scale").color(amber)).on_hover_text(
+                    "Lengths show as inches on the sheet until a scale is set: type one, or use Calibrate.",
+                );
+            } else {
+                ui.label(RichText::new("no scale").color(amber));
+            }
         }
     };
     ui.separator();
@@ -577,20 +605,23 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
 
 pub fn status(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::bottom("status").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            if app.busy() {
-                ui.spinner();
+        // The zoom and the pointer's place first, from the right, so a long message is cut
+        // short to the room that is left instead of pushing them off a narrow window.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(format!("{:.0}%", app.view.zoom * 100.0));
+            if let Some(h) = app.view.hover {
+                ui.label(format!(
+                    "{:.2}, {:.2} in",
+                    h.point[0] / 72.0,
+                    h.point[1] / 72.0
+                ));
             }
-            ui.label(&app.status);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(format!("{:.0}%", app.view.zoom * 100.0));
-                if let Some(h) = app.view.hover {
-                    ui.label(format!(
-                        "{:.2}, {:.2} in",
-                        h.point[0] / 72.0,
-                        h.point[1] / 72.0
-                    ));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if app.busy() {
+                    ui.spinner();
                 }
+                ui.add(egui::Label::new(&app.status).truncate())
+                    .on_hover_text(&app.status);
             });
         });
     });
@@ -653,7 +684,9 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                         } else {
                             let row = ui
                                 .selectable_label(app.current == Some(id), &name)
-                                .on_hover_text("Double-click to rename");
+                                .on_hover_text(
+                                    "Double-click to rename. Right-click for zone, revision and remove.",
+                                );
                             if row.double_clicked() {
                                 rename = Some(id);
                             } else if row.clicked() {
@@ -687,6 +720,8 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
             }
             if let Some(id) = zone {
                 let text = app.job.sheet(id).map_or(String::new(), |s| s.zone.clone());
+                // The dialog shows the status as what went wrong, so it starts clear.
+                app.status.clear();
                 app.dialog = Some(Dialog::Zone {
                     target: ZoneTarget::Sheet(id),
                     text,
@@ -696,11 +731,18 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                 pick_revision(app, id);
             }
             if let Some(id) = remove {
-                app.edit(|job| {
+                let name = app.job.sheet(id).map(|s| s.name.clone());
+                let removed = app.edit(|job| {
                     job.remove_sheet(id);
                     Ok(())
                 });
+                if let (Some(()), Some(name)) = (removed, name) {
+                    app.say(format!(
+                        "Removed {name} and what was taken off on it. Ctrl+Z brings it back."
+                    ));
+                }
                 app.pages.remove(&id);
+                app.close_unused_docs();
                 if app.current == Some(id) {
                     app.current = None;
                     if let Some(first) = app.job.sheets.first().map(|s| s.id) {
@@ -757,51 +799,29 @@ pub fn items(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// An item's quantity for its row: over all sheets, or on one sheet.
-fn quantity_text(
-    summary: &takeoff::job::Summary,
-    unit: Unit,
-    id: u64,
-    kind: Kind,
-    sheet: Option<u64>,
-) -> String {
+fn quantity_text(totals: &Totals, unit: Unit, id: u64, kind: Kind, sheet: Option<u64>) -> String {
     if let Some(sheet) = sheet {
         return match kind {
             Kind::Count => {
-                let row = summary
-                    .counts
-                    .iter()
-                    .find(|r| r.item == id && r.sheet == sheet);
-                format!("{} ea", row.map_or(0, |r| r.total))
+                format!("{} ea", totals.count(id, sheet).map_or(0, |r| r.total))
             }
-            Kind::Length => {
-                let row = summary
-                    .lengths
-                    .iter()
-                    .find(|r| r.item == id && r.sheet == sheet);
-                match row {
-                    Some(r) => match r.length {
-                        Some(v) => fmt_length(v, unit),
-                        None => format!("{:.2} in on sheet", r.points / 72.0),
-                    },
-                    None => fmt_length(0.0, unit),
-                }
-            }
-            Kind::Area | Kind::Volume => {
-                let row = summary
-                    .areas
-                    .iter()
-                    .find(|r| r.item == id && r.sheet == sheet);
-                match row.and_then(|r| r.quantity) {
-                    Some(v) => fmt_quantity(v, unit, kind == Kind::Volume),
-                    None => "no scale".to_string(),
-                }
-            }
+            Kind::Length => match totals.length(id, sheet) {
+                Some(r) => match r.length {
+                    Some(v) => fmt_length(v, unit),
+                    None => format!("{:.2} in on sheet", r.points / 72.0),
+                },
+                None => fmt_length(0.0, unit),
+            },
+            Kind::Area | Kind::Volume => match totals.area(id, sheet).and_then(|r| r.quantity) {
+                Some(v) => fmt_quantity(v, unit, kind == Kind::Volume),
+                None => "no scale".to_string(),
+            },
         };
     }
     if kind == Kind::Count {
-        format!("{} ea", summary.count_total(id))
+        format!("{} ea", totals.count_total(id))
     } else if kind != Kind::Length {
-        let (v, missing) = summary.area_total(id);
+        let (v, missing) = totals.area_total(id);
         let text = fmt_quantity(v, unit, kind == Kind::Volume);
         if missing > 0 {
             format!("{text} +?")
@@ -809,13 +829,12 @@ fn quantity_text(
             text
         }
     } else {
-        let (v, missing) = summary.length_total(id);
+        let (v, missing) = totals.length_total(id);
         // Runs on sheets without a scale have no real length yet: show them as
         // drawn rather than as zero.
-        let unscaled: f64 = summary
-            .lengths
-            .iter()
-            .filter(|r| r.item == id && r.length.is_none())
+        let unscaled: f64 = totals
+            .length_rows(id)
+            .filter(|r| r.length.is_none())
             .map(|r| r.points / 72.0)
             .sum();
         if missing > 0 && v == 0.0 {
@@ -826,23 +845,6 @@ fn quantity_text(
             fmt_length(v, unit)
         }
     }
-}
-
-/// Whether an item has anything counted or measured on a sheet.
-fn on_sheet(summary: &takeoff::job::Summary, id: u64, sheet: u64) -> bool {
-    let here = |item: u64, s: u64| item == id && s == sheet;
-    summary
-        .counts
-        .iter()
-        .any(|r| here(r.item, r.sheet) && r.total + r.excluded + r.outside > 0)
-        || summary
-            .lengths
-            .iter()
-            .any(|r| here(r.item, r.sheet) && r.runs > 0)
-        || summary
-            .areas
-            .iter()
-            .any(|r| here(r.item, r.sheet) && r.shapes > 0)
 }
 
 /// A part of the takeoff list under one heading.
@@ -856,7 +858,7 @@ struct Section {
 }
 
 /// The takeoff list as it is to be shown: what passes the filter, under its headings.
-fn sections(app: &App, summary: &takeoff::job::Summary) -> Vec<Section> {
+fn sections(app: &App, totals: &Totals) -> Vec<Section> {
     let view = &app.list;
     let needle = view.filter.trim().to_lowercase();
     let shown: Vec<usize> = (0..app.job.items.len())
@@ -866,7 +868,7 @@ fn sections(app: &App, summary: &takeoff::job::Summary) -> Vec<Section> {
                 || item.name.to_lowercase().contains(&needle)
                 || item.group.to_lowercase().contains(&needle))
                 && view.kind.is_none_or(|k| item.what() == k)
-                && (!view.on_sheet || app.current.is_some_and(|s| on_sheet(summary, item.id, s)))
+                && (!view.on_sheet || app.current.is_some_and(|s| totals.on_sheet(item.id, s)))
         })
         .collect();
     let section = |title: &str, rows: Vec<usize>| Section {
@@ -917,13 +919,13 @@ fn sections(app: &App, summary: &takeoff::job::Summary) -> Vec<Section> {
                     rows: shown
                         .iter()
                         .copied()
-                        .filter(|i| on_sheet(summary, app.job.items[*i].id, s.id))
+                        .filter(|i| totals.on_sheet(app.job.items[*i].id, s.id))
                         .collect(),
                 })
                 .collect();
             let nowhere = |i: &usize| {
                 let id = app.job.items[*i].id;
-                !app.job.sheets.iter().any(|s| on_sheet(summary, id, s.id))
+                !app.job.sheets.iter().any(|s| totals.on_sheet(id, s.id))
             };
             out.push(section(
                 "Not on any sheet",
@@ -1022,18 +1024,12 @@ fn list_controls(app: &mut App, ui: &mut egui::Ui) {
         ui.add(
             egui::TextEdit::singleline(&mut app.list.filter)
                 .hint_text("Filter by name or group")
-                .desired_width(170.0),
+                .desired_width(150.0),
         );
-        if app.list.filtering()
-            && ui
-                .button("Clear")
-                .on_hover_text("List every item again")
-                .clicked()
-        {
-            app.list.filter.clear();
-            app.list.kind = None;
-            app.list.on_sheet = false;
-        }
+        ui.checkbox(&mut app.list.on_sheet, "On this sheet")
+            .on_hover_text(
+                "List only items with something counted or measured on the sheet on screen",
+            );
     });
     ui.horizontal_wrapped(|ui| {
         let kinds = [
@@ -1067,8 +1063,17 @@ fn list_controls(app: &mut App, ui: &mut egui::Ui) {
             })
             .response
             .on_hover_text("List the items under headings: the group each is in, its kind, or the sheets with what is on each");
-        ui.checkbox(&mut app.list.on_sheet, "On this sheet")
-            .on_hover_text("List only items with something counted or measured on the sheet on screen");
+        // Here rather than beside the filter, where it would not fit at the docked width.
+        if app.list.filtering()
+            && ui
+                .button("Clear")
+                .on_hover_text("List every item again")
+                .clicked()
+        {
+            app.list.filter.clear();
+            app.list.kind = None;
+            app.list.on_sheet = false;
+        }
     });
 }
 
@@ -1088,6 +1093,22 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
             if ui.small_button(label).on_hover_text(hint).clicked() {
                 app.list.popped = !app.list.popped;
                 app.view.fit();
+            }
+            if !app.job.items.is_empty() {
+                let all_shown = app.job.items.iter().all(|i| !i.hidden);
+                let label = if all_shown { "Hide all" } else { "Show all" };
+                if ui
+                    .small_button(label)
+                    .on_hover_text(
+                        "Show or hide every item on the sheets. Hidden items are still counted.",
+                    )
+                    .clicked()
+                {
+                    let ids: Vec<u64> = app.job.items.iter().map(|i| i.id).collect();
+                    for id in ids {
+                        app.set_hidden(id, all_shown);
+                    }
+                }
             }
         });
     });
@@ -1151,24 +1172,12 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
             .on_hover_text("Count a tag written on the sheets, such as LP-1, on every sheet")
             .clicked()
         {
+            // The dialog shows the status as what went wrong, so it starts clear.
+            app.status.clear();
             app.dialog = Some(Dialog::Text {
                 text: String::new(),
                 whole_word: true,
             });
-        }
-        if !app.job.items.is_empty() {
-            let all_shown = app.job.items.iter().all(|i| !i.hidden);
-            let label = if all_shown { "Hide all" } else { "Show all" };
-            if ui
-                .button(label)
-                .on_hover_text("Show or hide every item on the sheets. Hidden items are still counted.")
-                .clicked()
-            {
-                let ids: Vec<u64> = app.job.items.iter().map(|i| i.id).collect();
-                for id in ids {
-                    app.set_hidden(id, all_shown);
-                }
-            }
         }
     });
     if !app.job.items.is_empty() {
@@ -1176,18 +1185,30 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
         list_controls(app, ui);
     }
     ui.add_space(4.0);
-    let summary = app.job.summary();
+    let totals = app.totals();
+    let summary = totals.summary.clone();
     let unit = app.job.unit;
     let groups = app.job.group_names();
-    let listed = sections(app, &summary);
+    let listed = sections(app, &totals);
     let mut acts: Vec<Act> = Vec::new();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    let selected = app
+        .active
+        .and_then(|id| app.job.items.iter().position(|i| i.id == id));
+    // With an item selected the list takes at most a little under half the height, so its
+    // details below are on screen however long the list is.
+    let mut list = egui::ScrollArea::vertical()
+        .id_salt("takeoff-rows")
+        .auto_shrink([false, true]);
+    if selected.is_some() {
+        list = list.max_height(ui.available_height() * 0.45);
+    }
+    list.show(ui, |ui| {
         // An item being renamed has its field in the first row it is listed in.
         let mut renaming = true;
         let mut rows = |app: &mut App, ui: &mut egui::Ui, section: &Section, acts: &mut Vec<Act>| {
             for i in &section.rows {
                 let (id, kind) = (app.job.items[*i].id, app.job.items[*i].what());
-                let total = quantity_text(&summary, unit, id, kind, section.sheet);
+                let total = quantity_text(&totals, unit, id, kind, section.sheet);
                 let being_renamed = app.rename.as_ref().is_some_and(|r| r.what == Named::Item(id));
                 item_row(app, ui, *i, total, &groups, renaming || !being_renamed, acts);
                 if being_renamed {
@@ -1211,12 +1232,8 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
                 .map(|i| {
                     let id = app.job.items[*i].id;
                     match section.sheet {
-                        Some(sheet) => summary
-                            .counts
-                            .iter()
-                            .find(|r| r.item == id && r.sheet == sheet)
-                            .map_or(0, |r| r.total),
-                        None => summary.count_total(id),
+                        Some(sheet) => totals.count(id, sheet).map_or(0, |r| r.total),
+                        None => totals.count_total(id),
                     }
                 })
                 .sum();
@@ -1261,12 +1278,17 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
                     .small(),
             );
         }
-        ui.add_space(6.0);
-        if let Some(index) = app.active.and_then(|id| app.job.items.iter().position(|i| i.id == id)) {
-            ui.separator();
-            details(app, ui, index, &summary, &mut acts);
-        }
     });
+    if let Some(index) = selected {
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("takeoff-details")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.separator();
+                details(app, ui, index, &summary, &mut acts);
+            });
+    }
     // Count items whose settings were changed are counted again once the mouse is let go
     // and typing has stopped.
     let settled = !ui.input(|i| i.pointer.any_down()) && !ui.ctx().egui_wants_keyboard_input();
@@ -1331,58 +1353,66 @@ fn details(
     let id = app.job.items[index].id;
     let unit = app.job.unit;
     let mut name = app.job.items[index].name.clone();
-    ui.horizontal(|ui| {
-        ui.label("Name");
-        if ui.text_edit_singleline(&mut name).changed() {
-            app.job.items[index].name = name.clone();
-            app.dirty = true;
-        }
-    });
     let mut group = app.job.items[index].group.clone();
-    ui.horizontal(|ui| {
-        ui.label("Group");
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut group)
-                    .hint_text("none")
-                    .desired_width(150.0),
-            )
-            .on_hover_text("A heading to list this item under, such as Lighting or Fire alarm. Choose By group above the list to see the items under their groups.")
-            .changed()
-        {
-            app.job.items[index].group = group.clone();
-            app.dirty = true;
-        }
-        let known = app.job.group_names();
-        if !known.is_empty() {
-            ui.menu_button("Choose", |ui| {
-                for name in known {
-                    if ui.button(&name).clicked() {
-                        acts.push(Act::Group(id, name));
-                    }
+    let mut code = app.job.items[index].code.clone();
+    // One grid, so the three fields start at the same place.
+    egui::Grid::new("item-fields")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("Name");
+            if ui
+                .add(egui::TextEdit::singleline(&mut name).desired_width(150.0))
+                .changed()
+            {
+                app.job.items[index].name = name.clone();
+                app.dirty = true;
+            }
+            ui.end_row();
+            ui.label("Group");
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut group)
+                            .hint_text("none")
+                            .desired_width(150.0),
+                    )
+                    .on_hover_text("A heading to list this item under, such as Lighting or Fire alarm. Choose By group above the list to see the items under their groups.")
+                    .changed()
+                {
+                    app.job.items[index].group = group.clone();
+                    app.dirty = true;
                 }
-                if ui.button("No group").clicked() {
-                    acts.push(Act::Group(id, String::new()));
+                let known = app.job.group_names();
+                if !known.is_empty() {
+                    ui.menu_button("Choose", |ui| {
+                        for name in known {
+                            if ui.button(&name).clicked() {
+                                acts.push(Act::Group(id, name));
+                            }
+                        }
+                        if ui.button("No group").clicked() {
+                            acts.push(Act::Group(id, String::new()));
+                        }
+                    });
                 }
             });
-        }
-    });
-    let mut code = app.job.items[index].code.clone();
-    ui.horizontal(|ui| {
-        ui.label("Code");
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut code)
-                    .hint_text("none")
-                    .desired_width(150.0),
-            )
-            .on_hover_text("This item's code in your estimating program's database (its part or item number). It is written in the Part column of the Accubid export, so each row can be matched to a database item.")
-            .changed()
-        {
-            app.job.items[index].code = code.clone();
-            app.dirty = true;
-        }
-    });
+            ui.end_row();
+            ui.label("Code");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut code)
+                        .hint_text("none")
+                        .desired_width(150.0),
+                )
+                .on_hover_text("This item's code in your estimating program's database (its part or item number). It is written in the Part column of the Accubid export, so each row can be matched to a database item.")
+                .changed()
+            {
+                app.job.items[index].code = code.clone();
+                app.dirty = true;
+            }
+            ui.end_row();
+        });
     let sheet_names: Vec<(u64, String)> = app
         .job
         .sheets
@@ -1505,7 +1535,9 @@ fn details(
         if outside > 0 {
             ui.label(
                 RichText::new(format!(
-                    "{outside} found symbol(s) are not counted because of the sheets' count regions."
+                    "{} {} not counted because of the sheets' count regions.",
+                    crate::count(outside, "found symbol"),
+                    if outside == 1 { "is" } else { "are" }
                 ))
                 .small()
                 .color(Color32::from_rgb(200, 120, 0)),
@@ -1753,7 +1785,9 @@ fn details(
                 }
             });
     }
-    ui.add_space(8.0);
+    // Set apart from the item's data.
+    ui.add_space(12.0);
+    ui.separator();
     if ui.button("Delete item").clicked() {
         acts.push(Act::Delete(id));
     }
@@ -1856,11 +1890,46 @@ fn preview(ui: &mut egui::Ui, template: &takeoff::symbol::Template) {
     }
 }
 
+/// What went wrong with what was typed in a dialog, under the field it is about, in a colour
+/// that is seen.
+fn dialog_message(app: &App, ui: &mut egui::Ui) {
+    if !app.status.is_empty() {
+        ui.label(RichText::new(&app.status).color(Color32::from_rgb(200, 120, 0)));
+    }
+}
+
+/// Where the title of the dialog on screen is kept, to tell its first frame.
+fn dialog_shown() -> egui::Id {
+    egui::Id::new("dialog shown")
+}
+
+/// Whether this is the first frame the dialog is shown on. Its text field takes the keyboard
+/// then, and only then, so that Tab can move on from it.
+fn first_frame(ctx: &egui::Context, title: &'static str) -> bool {
+    ctx.data_mut(|d| {
+        let first = d.get_temp::<&'static str>(dialog_shown()) != Some(title);
+        d.insert_temp(dialog_shown(), title);
+        first
+    })
+}
+
+/// Whether Enter answers a dialog with this one text field. Not when the keyboard is on a
+/// button, a tick box or a number being dragged: Enter there means that control. A single-line
+/// field lets go of the keyboard on the frame Enter is pressed in it, so that counts too.
+fn entered(ctx: &egui::Context, enter: bool, field: &egui::Response) -> bool {
+    let focus = ctx.memory(|m| m.focused());
+    enter && (field.lost_focus() || focus.is_none() || focus == Some(field.id))
+}
+
 pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let Some(mut dialog) = app.dialog.take() else {
+        ctx.data_mut(|d| d.remove::<&'static str>(dialog_shown()));
         return;
     };
+    // Enter answers the dialog when the keyboard is on its text field or on nothing (the canvas
+    // and the shortcuts leave keys alone while a dialog is open): see [`entered`].
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
     let mut keep = true;
     match &mut dialog {
         Dialog::Calibrate { a, b, text, scope } => {
@@ -1878,7 +1947,8 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     if !field.has_focus() && text.is_empty() {
                         field.request_focus();
                     }
-                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let entered = entered(&ctx, enter, &field);
+                    dialog_message(app, ui);
                     ui.label(
                         RichText::new(format!("A bare number is in {}.", app.job.unit.name()))
                             .small()
@@ -1891,10 +1961,13 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.radio_value(scope, Scope::All, "Every sheet");
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Set scale").clicked() || entered)
-                            && app.apply_calibration(*a, *b, text, *scope)
-                        {
-                            keep = false;
+                        if ui.button("Set scale").clicked() || entered {
+                            if app.apply_calibration(*a, *b, text, *scope) {
+                                keep = false;
+                            } else if entered {
+                                // Typed wrong: the keyboard goes back to the field to fix it.
+                                field.request_focus();
+                            }
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
@@ -1902,12 +1975,9 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                             keep = false;
                         }
                     });
-                    if !app.status.is_empty() && keep {
-                        ui.label(RichText::new(&app.status).small().weak());
-                    }
                 });
         }
-        Dialog::Found { list } => {
+        Dialog::Found { list, left_out } => {
             let mut add = false;
             egui::Window::new("Repeated symbols")
                 .collapsible(false)
@@ -1920,6 +1990,20 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                             .small()
                             .weak(),
                     );
+                    if !left_out.is_empty() {
+                        let (was, them) = if left_out.len() == 1 {
+                            ("was", "it")
+                        } else {
+                            ("were", "them")
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {was} too large to search together with the rest: symbols you add are still counted on {them}.",
+                                crate::count(left_out.len(), "sheet"),
+                            ))
+                            .small(),
+                        );
+                    }
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                         egui::Grid::new("found").striped(true).num_columns(3).show(ui, |ui| {
@@ -1934,8 +2018,8 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                                     ui.strong(format!("{} found", f.count_given(&wanted)));
                                     ui.label(
                                         RichText::new(format!(
-                                            "on {} sheet(s), {:.2} x {:.2} in on the sheet",
-                                            f.sheets(),
+                                            "on {}, {:.2} x {:.2} in on the sheet",
+                                            crate::count(f.sheets(), "sheet"),
                                             f.template.width / 72.0,
                                             f.template.height / 72.0
                                         ))
@@ -1969,7 +2053,8 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     });
                 });
             if add {
-                app.add_found(std::mem::take(list));
+                let left_out = std::mem::take(left_out);
+                app.add_found(std::mem::take(list), &left_out);
                 keep = false;
             }
         }
@@ -1985,10 +2070,11 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                             .hint_text("8ft, 6in, 2.5m")
                             .desired_width(180.0),
                     );
-                    if !field.has_focus() && !field.lost_focus() {
+                    if first_frame(&ctx, "Height or depth") {
                         field.request_focus();
                     }
-                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let entered = entered(&ctx, enter, &field);
+                    dialog_message(app, ui);
                     ui.label(
                         RichText::new(format!("A bare number is in {}.", app.job.unit.name()))
                             .small()
@@ -1996,19 +2082,19 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Add volume").clicked() || entered)
-                            && app.add_shape(outline.clone(), Some(text))
-                        {
-                            keep = false;
+                        if ui.button("Add volume").clicked() || entered {
+                            if app.add_shape(outline.clone(), Some(text)) {
+                                keep = false;
+                            } else if entered {
+                                // Typed wrong: the keyboard goes back to the field to fix it.
+                                field.request_focus();
+                            }
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
                     });
-                    if !app.status.is_empty() && keep {
-                        ui.label(RichText::new(&app.status).small().weak());
-                    }
                 });
         }
         Dialog::Zone { target, text } => {
@@ -2027,10 +2113,11 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                             .hint_text("Level 2, Plant room, Phase 1")
                             .desired_width(200.0),
                     );
-                    if !field.has_focus() && !field.lost_focus() {
+                    if first_frame(&ctx, "Zone") {
                         field.request_focus();
                     }
-                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let entered = entered(&ctx, enter, &field);
+                    dialog_message(app, ui);
                     if !names.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             for name in &names {
@@ -2045,19 +2132,19 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Set zone").clicked() || entered)
-                            && app.set_zone(*target, text)
-                        {
-                            keep = false;
+                        if ui.button("Set zone").clicked() || entered {
+                            if app.set_zone(*target, text) {
+                                keep = false;
+                            } else if entered {
+                                // Typed wrong: the keyboard goes back to the field to fix it.
+                                field.request_focus();
+                            }
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
                     });
-                    if !app.status.is_empty() && keep {
-                        ui.label(RichText::new(&app.status).small().weak());
-                    }
                 });
         }
         Dialog::Revise {
@@ -2099,9 +2186,12 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                         all,
                         format!("Do the same for every sheet from {old_file}, page for page"),
                     );
+                    dialog_message(app, ui);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Replace").clicked()
+                        // No field here: Enter on the page number or the tick box is theirs.
+                        let entered = enter && ctx.memory(|m| m.focused()).is_none();
+                        if (ui.button("Replace").clicked() || entered)
                             && app.revise(*sheet, file, page.saturating_sub(1), *all)
                         {
                             keep = false;
@@ -2111,9 +2201,6 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                             keep = false;
                         }
                     });
-                    if !app.status.is_empty() && keep {
-                        ui.label(RichText::new(&app.status).small().weak());
-                    }
                 });
         }
         Dialog::Text { text, whole_word } => {
@@ -2128,10 +2215,11 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                             .hint_text("LP-1")
                             .desired_width(200.0),
                     );
-                    if !field.has_focus() && !field.lost_focus() {
+                    if first_frame(&ctx, "Count text") {
                         field.request_focus();
                     }
-                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let entered = entered(&ctx, enter, &field);
+                    dialog_message(app, ui);
                     ui.checkbox(whole_word, "Whole tags only")
                         .on_hover_text("Don't count it inside a longer word or number: 52 is not counted in 152");
                     ui.label(
@@ -2141,19 +2229,19 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Count").clicked() || entered)
-                            && app.count_text(text, *whole_word)
-                        {
-                            keep = false;
+                        if ui.button("Count").clicked() || entered {
+                            if app.count_text(text, *whole_word) {
+                                keep = false;
+                            } else if entered {
+                                // Typed wrong: the keyboard goes back to the field to fix it.
+                                field.request_focus();
+                            }
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
                     });
-                    if !app.status.is_empty() && keep {
-                        ui.label(RichText::new(&app.status).small().weak());
-                    }
                 });
         }
         Dialog::Tags { list } => {
@@ -2178,7 +2266,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                                 ui.checkbox(&mut t.add, RichText::new(&t.text).strong());
                                 ui.label(format!("{} found", t.count));
                                 ui.label(
-                                    RichText::new(format!("on {} sheet(s)", t.sheets))
+                                    RichText::new(format!("on {}", crate::count(t.sheets, "sheet")))
                                         .small()
                                         .weak(),
                                 );
@@ -2385,7 +2473,8 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                             app.allow_close = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
                             keep = false;
                         }
                     });
@@ -2394,5 +2483,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
     }
     if keep {
         app.dialog = Some(dialog);
+    } else {
+        ctx.data_mut(|d| d.remove::<&'static str>(dialog_shown()));
     }
 }

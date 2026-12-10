@@ -413,7 +413,7 @@ fn count_correct_calibrate_and_measure() {
     h.state_mut().find_symbols();
     settle(&mut h, "the symbol search", |a| !a.finding());
     let found = match &h.state().dialog {
-        Some(Dialog::Found { list }) => list.iter().map(|f| f.count()).collect::<Vec<_>>(),
+        Some(Dialog::Found { list, .. }) => list.iter().map(|f| f.count()).collect::<Vec<_>>(),
         _ => panic!("the found symbols should be offered: {}", h.state().status),
     };
     assert_eq!(found, vec![3]);
@@ -443,7 +443,14 @@ fn count_correct_calibrate_and_measure() {
     let job = dir.join("takeoff.json");
     assert!(h.state_mut().save_job(&job));
     let saved = h.state().job.clone();
+    // A dialog still on screen belongs to the takeoff being replaced: it is not left to be
+    // applied to the one opened.
+    h.state_mut().dialog = Some(Dialog::Found {
+        list: Vec::new(),
+        left_out: vec![sheet],
+    });
     h.state_mut().open_job(&job);
+    assert!(h.state().dialog.is_none());
     assert_eq!(h.state().job, saved);
     assert_eq!(h.state().current, Some(sheet));
     std::fs::remove_dir_all(&dir).ok();
@@ -575,7 +582,7 @@ fn parts_drawn_on_two_sheets_are_found_from_the_column_lines() {
     assert_eq!(h.state().job.regions.len(), 1);
     assert_eq!(h.state().job.regions[0].sheet, second);
     assert!(
-        h.state().status.contains("1 counted symbol(s) fewer"),
+        h.state().status.contains("1 counted symbol fewer"),
         "{}",
         h.state().status
     );
@@ -968,6 +975,7 @@ fn polygons_regions_text_and_revisions() {
     if let takeoff::job::ItemKind::Length(l) = &mut h.state_mut().job.item_mut(wire).unwrap().kind {
         l.multiplier = 3.0;
     }
+    h.state_mut().job_changed();
     h.run_steps(3);
     h.get_by_label("Length to order");
     let order = h.state().job.summary().order_total(wire);
@@ -1076,9 +1084,7 @@ fn polygons_regions_text_and_revisions() {
     h.state_mut().start_count(boxes);
     settle(&mut h, "the recount", |a| !a.busy());
     assert!(
-        h.state()
-            .status
-            .contains("1 sheet(s) could not be searched"),
+        h.state().status.contains("1 sheet could not be searched"),
         "{}",
         h.state().status
     );
@@ -1296,6 +1302,7 @@ fn the_takeoff_list_is_filtered_grouped_and_popped_out() {
     h.run_steps(3);
     let before = h.state().job.clone();
     h.state_mut().job.set_item_group(spare, "Spares").unwrap();
+    h.state_mut().job_changed();
     h.run_steps(3);
     h.get_by_label("Spares");
     assert_ne!(h.state().job, before);

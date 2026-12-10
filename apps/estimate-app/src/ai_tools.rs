@@ -6,17 +6,20 @@
 
 use std::{
     collections::HashMap,
+    ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use pdfcraft_render::{PageRenderer, RenderConfig, RenderRequest, RequestKind, Tile};
 use serde_json::{Value, json};
 use takeoff::{
     Page, Point, Rect,
+    discover::{Cluster, clusters},
+    grid::SegGrid,
     job::{Job, Kind, Outline, RegionKind, Symbol, path_length},
-    runs::{RunIndex, TraceOptions, lines, style_totals},
+    runs::{RunIndex, TraceOptions, lines, polylines, style_totals},
     snap::{SnapKind, Snapper},
     symbol::{Rotation, template_from_region},
 };
@@ -25,7 +28,7 @@ use crate::{
     App, FoundSymbol, MIN_SCORE, Msg, TOLERANCE,
     ai::{Call, Pending, Reply},
     ai_image::{Picture, grid_step},
-    fmt_length, search_symbols,
+    count, fmt_length, search_symbols,
 };
 
 /// Pages kept for the next tool call.
@@ -221,12 +224,22 @@ fn looking_and_measuring() -> Vec<Value> {
 /// A tool call in a few words, for the panel.
 pub fn describe(name: &str, args: &Value) -> String {
     let mut text = name.replace('_', " ");
+    // Read as `key: value`, not JSON: strings without their quotes.
     let args = match args {
-        Value::Object(o) if o.is_empty() => String::new(),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| match v {
+                Value::String(s) => format!("{k}: {s}"),
+                other => format!("{k}: {other}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Null => String::new(),
         other => other.to_string(),
     };
+    // A dash between the tool and what it was given: "set scale — scale: 1/8in=1ft".
     if !args.is_empty() {
-        text.push(' ');
+        text.push_str(" — ");
         text.extend(args.chars().take(90));
         if args.chars().count() > 90 {
             text.push('…');
@@ -276,6 +289,13 @@ impl Args<'_> {
         }
     }
 
+    /// Text that names something in the takeoff: an item, a sheet, a zone, a measurement.
+    pub(crate) fn name(&self, key: &str) -> Result<String, String> {
+        let text = self.text(key)?;
+        plain(key, &text)?;
+        Ok(text)
+    }
+
     pub(crate) fn point(&self, key: &str) -> Result<Point, String> {
         self.0
             .get(key)
@@ -308,6 +328,18 @@ impl Args<'_> {
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())
     }
+}
+
+/// Refuse a name with control characters in it, a line break among them. Names are written into
+/// the quantities, the exports and the list in the window, where a line break could pass for a
+/// row of its own; and the model may have copied them from text in a drawing.
+pub(crate) fn plain(key: &str, text: &str) -> Result<(), String> {
+    if text.chars().any(char::is_control) {
+        return Err(format!(
+            "`{key}` must be one line of plain text, without line breaks, tabs or other control characters."
+        ));
+    }
+    Ok(())
 }
 
 /// A coordinate as it is written in an answer: to a tenth of a point.
@@ -368,9 +400,72 @@ pub(crate) fn length_text(app: &App, sheet: u64, points: f64) -> String {
     }
 }
 
+/// A page read for the tools, with the indexes of it that tools search: each is built the first
+/// time a tool needs it and kept with the page, so that one call after another on a big sheet
+/// does not build them again every time.
+#[derive(Clone)]
+pub(crate) struct ToolPage {
+    pub page: Arc<Page>,
+    snapper: Arc<OnceLock<Arc<Snapper>>>,
+    runs: Arc<OnceLock<Arc<SegGrid>>>,
+    clusters: Arc<OnceLock<Arc<Vec<Cluster>>>>,
+}
+
+impl ToolPage {
+    fn new(page: Arc<Page>) -> ToolPage {
+        ToolPage {
+            page,
+            snapper: Arc::default(),
+            runs: Arc::default(),
+            clusters: Arc::default(),
+        }
+    }
+
+    /// A page the window has on screen or in memory, sharing the indexes it has built.
+    fn of(loaded: &crate::Loaded) -> ToolPage {
+        ToolPage {
+            page: loaded.page.clone(),
+            snapper: Arc::new(OnceLock::from(loaded.snapper.clone())),
+            runs: loaded.runs.clone(),
+            clusters: Arc::default(),
+        }
+    }
+
+    /// What snaps a point onto the linework.
+    pub fn snapper(&self) -> Arc<Snapper> {
+        self.snapper
+            .get_or_init(|| Arc::new(Snapper::new(&self.page)))
+            .clone()
+    }
+
+    /// What traces the run under a point.
+    pub fn runs(&self) -> RunIndex<'_> {
+        let grid = self
+            .runs
+            .get_or_init(|| Arc::new(RunIndex::grid(&self.page)))
+            .clone();
+        RunIndex::with_grid(&self.page, grid)
+    }
+
+    /// The page's pieces of connected linework.
+    pub fn clusters(&self) -> Arc<Vec<Cluster>> {
+        self.clusters
+            .get_or_init(|| Arc::new(clusters(&self.page)))
+            .clone()
+    }
+}
+
+impl Deref for ToolPage {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+
 impl App {
     /// Keep a page read for a tool, for the next call.
-    fn ai_keep(&mut self, source: (PathBuf, usize), page: Arc<Page>) {
+    fn ai_keep(&mut self, source: (PathBuf, usize), page: ToolPage) {
         self.ai.pages.retain(|p| p.0 != source);
         self.ai.pages.push_front((source, page));
         self.ai.pages.truncate(PAGE_CACHE);
@@ -383,7 +478,7 @@ pub(crate) fn with_page<R: Send + 'static>(
     app: &mut App,
     call: Call,
     sheet: u64,
-    work: impl FnOnce(&Page) -> Result<R, String> + Send + 'static,
+    work: impl FnOnce(&ToolPage) -> Result<R, String> + Send + 'static,
     then: impl FnOnce(&mut App, R, Call) + Send + 'static,
 ) {
     let Some(source) = app.job.sheet(sheet).map(|s| (s.file.clone(), s.page)) else {
@@ -392,25 +487,27 @@ pub(crate) fn with_page<R: Send + 'static>(
         )));
         return;
     };
+    // A page kept from an earlier call has its indexes with it; else the window's own.
     let cached = app
+        .ai
         .pages
-        .get(&sheet)
-        .filter(|l| l.source == source)
-        .map(|l| l.page.clone())
+        .iter()
+        .find(|p| p.0 == source)
+        .map(|p| p.1.clone())
         .or_else(|| {
-            let kept = app.ai.pages.iter().find(|p| p.0 == source);
-            kept.map(|p| p.1.clone())
+            let loaded = app.pages.get(&sheet).filter(|l| l.source == source);
+            loaded.map(ToolPage::of)
         });
     let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
     std::thread::spawn(move || {
         let done = catch_unwind(AssertUnwindSafe(|| {
             let page = match cached {
                 Some(page) => page,
-                None => Arc::new(
+                None => ToolPage::new(Arc::new(
                     takeoff::open(&source.0)
                         .and_then(|doc| takeoff::extract_page(&doc, source.1))
                         .map_err(|e| format!("The sheet could not be read: {e}"))?,
-                ),
+                )),
             };
             let result = work(&page)?;
             Ok::<_, String>((page, result))
@@ -492,9 +589,10 @@ pub(crate) fn simple(result: Result<String, String>) -> Reply {
 
 // ---- looking ----
 
-pub(crate) fn get_takeoff(app: &App) -> Reply {
+pub(crate) fn get_takeoff(app: &mut App) -> Reply {
+    let totals = app.totals();
+    let summary = &totals.summary;
     let job = &app.job;
-    let summary = job.summary();
     let sheets: Vec<Value> = job
         .sheets
         .iter()
@@ -530,7 +628,7 @@ pub(crate) fn get_takeoff(app: &App) -> Reply {
                         .filter(|r| r.item == i.id && (r.total > 0 || r.outside > 0))
                         .map(|r| json!({"sheet": r.sheet, "count": r.total, "left_out_by_regions": r.outside}))
                         .collect();
-                    item["total"] = json!(summary.count_total(i.id));
+                    item["total"] = json!(totals.count_total(i.id));
                     item["by_sheet"] = json!(rows);
                     item["counts"] = json!(match i.count() {
                         Some(c) if c.symbol.is_some() => "a symbol",
@@ -545,7 +643,7 @@ pub(crate) fn get_takeoff(app: &App) -> Reply {
                         .filter(|r| r.item == i.id)
                         .map(|r| json!({"sheet": r.sheet, "runs": r.runs, "points": r1(r.points), "length": r.length.map(r1)}))
                         .collect();
-                    let (total, unscaled) = summary.length_total(i.id);
+                    let (total, unscaled) = totals.length_total(i.id);
                     item["total"] = json!(r1(total));
                     item["sheets_without_a_scale"] = json!(unscaled);
                     if let Some(l) = i.length().filter(|l| l.has_extras()) {
@@ -572,7 +670,7 @@ pub(crate) fn get_takeoff(app: &App) -> Reply {
                         .filter(|r| r.item == i.id)
                         .map(|r| json!({"sheet": r.sheet, "shapes": r.shapes, "quantity": r.quantity}))
                         .collect();
-                    let (total, unscaled) = summary.area_total(i.id);
+                    let (total, unscaled) = totals.area_total(i.id);
                     item["total"] = json!(r1(total));
                     item["sheets_without_a_scale"] = json!(unscaled);
                     item["by_sheet"] = json!(rows);
@@ -886,8 +984,8 @@ pub(crate) fn sheet_text(app: &mut App, args: &Args, call: Call) -> Started {
                 });
             }
             let mut out = format!(
-                "{} line(s) of text, each with its box [x0, y0, x1, y1]:\n",
-                found.len()
+                "{} of text, each with its box [x0, y0, x1, y1]:\n",
+                count(found.len(), "line")
             );
             for t in found.iter().take(LIST_LIMIT) {
                 out.push_str(&format!("{} {}\n", rc(t.rect), t.text));
@@ -1006,8 +1104,8 @@ pub(crate) fn find_lines(app: &mut App, args: &Args, call: Call) -> Started {
                 ));
             }
             let mut out = format!(
-                "{} line(s) of {min:.0} points or more on a sheet of {:.0} × {:.0}, longest first:\n",
-                found.len(),
+                "{} of {min:.0} points or more on a sheet of {:.0} × {:.0}, longest first:\n",
+                count(found.len(), "line"),
                 page.width,
                 page.height
             );
@@ -1095,7 +1193,7 @@ pub(crate) fn find_symbols(app: &mut App, call: Call) -> Started {
     let tasks = app.sheet_tasks();
     let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
     std::thread::spawn(move || {
-        let (skipped, result) = search_symbols(tasks);
+        let (skipped, left_out, result) = search_symbols(tasks);
         let picture = result
             .as_ref()
             .ok()
@@ -1109,21 +1207,31 @@ pub(crate) fn find_symbols(app: &mut App, call: Call) -> Started {
                     return;
                 }
             };
-            let unread = if skipped > 0 {
-                format!(" {skipped} sheet(s) could not be read and were NOT searched.")
+            let mut unread = if skipped > 0 {
+                format!(
+                    " {} could not be read and NOT searched.",
+                    count(skipped, "sheet")
+                )
             } else {
                 String::new()
             };
+            if !left_out.is_empty() {
+                let ids: Vec<String> = left_out.iter().map(u64::to_string).collect();
+                unread.push_str(&format!(
+                    " Sheets {} were too large to search together with the rest and were NOT searched for shapes; symbols added with add_symbols are counted on them afterwards.",
+                    ids.join(", ")
+                ));
+            }
             let mut text = format!(
-                "{} repeated shape(s) found.{unread} In the picture each is drawn with its number in red. For each: how many copies, on how many sheets, and one example to look at with view_sheet.\n",
-                list.len()
+                "{} found.{unread} In the picture each is drawn with its number in red. For each: how many copies, on how many sheets, and one example to look at with view_sheet.\n",
+                count(list.len(), "repeated shape")
             );
             for f in &list {
                 text.push_str(&format!(
-                    "{}: {} on {} sheet(s); {:.0} × {:.0} pt; example on sheet {} at {}{}\n",
+                    "{}: {} on {}; {:.0} × {:.0} pt; example on sheet {} at {}{}\n",
                     f.id,
                     f.count(),
-                    f.sheets(),
+                    count(f.sheets(), "sheet"),
                     f.template.width,
                     f.template.height,
                     f.sheet,
@@ -1143,6 +1251,7 @@ pub(crate) fn find_symbols(app: &mut App, call: Call) -> Started {
                 _ => Reply::text(text),
             };
             app.ai.found = list;
+            app.ai.found_left_out = left_out;
             call.answer(reply);
         })));
         if let Some(ctx) = ctx {
@@ -1153,8 +1262,9 @@ pub(crate) fn find_symbols(app: &mut App, call: Call) -> Started {
 }
 
 /// The count of an item by sheet, for an answer.
-pub(crate) fn count_report(app: &App, item: u64) -> Value {
-    let summary = app.job.summary();
+pub(crate) fn count_report(app: &mut App, item: u64) -> Value {
+    let totals = app.totals();
+    let summary = &totals.summary;
     let rows: Vec<Value> = summary
         .counts
         .iter()
@@ -1164,7 +1274,7 @@ pub(crate) fn count_report(app: &App, item: u64) -> Value {
     json!({
         "item": item,
         "name": app.job.item(item).map(|i| i.name.clone()),
-        "total": summary.count_total(item),
+        "total": totals.count_total(item),
         "by_sheet": rows,
     })
 }
@@ -1186,6 +1296,9 @@ pub(crate) fn add_symbols(app: &mut App, args: &Args) -> Reply {
     if wanted.is_empty() {
         return Reply::fail("`symbols` must list at least one {id, name}.");
     }
+    if let Err(e) = wanted.values().try_for_each(|name| plain("name", name)) {
+        return Reply::fail(e);
+    }
     let chosen: Vec<FoundSymbol> = app
         .ai
         .found
@@ -1204,17 +1317,25 @@ pub(crate) fn add_symbols(app: &mut App, args: &Args) -> Reply {
     }
     let missing = wanted.len() - chosen.len();
     let status = std::mem::take(&mut app.status);
-    let items = app.add_found_named(chosen, &wanted);
+    let left_out = app.ai.found_left_out.clone();
+    let items = app.add_found_named(chosen, &wanted, &left_out);
     if items.is_empty() {
         return Reply::fail(std::mem::replace(&mut app.status, status));
     }
     app.status = status;
     let added: Vec<Value> = items.iter().map(|i| count_report(app, *i)).collect();
     Reply::text(format!(
-        "Added {} count item(s){}: {}",
-        items.len(),
+        "Added {}{}: {}",
+        count(items.len(), "count item"),
         if missing > 0 {
-            format!(" ({missing} number(s) were not in the list)")
+            format!(
+                " ({} not in the list)",
+                if missing == 1 {
+                    "1 number was".to_string()
+                } else {
+                    format!("{missing} numbers were")
+                }
+            )
         } else {
             String::new()
         },
@@ -1241,7 +1362,7 @@ pub(crate) fn when_counted(app: &mut App, item: u64, call: Call) {
 pub(crate) fn count_symbol(app: &mut App, args: &Args, call: Call) -> Started {
     let sheet = arg!(call, args.id("sheet"));
     let rect = arg!(call, args.rect("rect"));
-    let name = arg!(call, args.text("name"));
+    let name = arg!(call, args.name("name"));
     let template_name = name.clone();
     with_page(
         app,
@@ -1284,7 +1405,7 @@ pub(crate) fn count_symbol(app: &mut App, args: &Args, call: Call) -> Started {
 }
 
 pub(crate) fn count_text(app: &mut App, args: &Args, call: Call) -> Started {
-    let text = arg!(call, args.text("text"));
+    let text = arg!(call, args.name("text"));
     if app.job.sheets.is_empty() {
         return Err(Box::new((
             call,
@@ -1356,14 +1477,14 @@ pub(crate) fn bounds(paths: &[Vec<Point>]) -> Rect {
 pub(crate) fn trace_run(app: &mut App, args: &Args, call: Call) -> Started {
     let sheet = arg!(call, args.id("sheet"));
     let at = arg!(call, args.point("at"));
-    let name = arg!(call, args.text("item"));
+    let name = arg!(call, args.name("item"));
     let whole_style = args.flag("whole_style", false);
     with_page(
         app,
         call,
         sheet,
         move |page| {
-            let index = RunIndex::new(page);
+            let index = page.runs();
             let Some(seed) = index.pick(at, 4.0) else {
                 let any = page
                     .segments
@@ -1385,11 +1506,14 @@ pub(crate) fn trace_run(app: &mut App, args: &Args, call: Call) -> Started {
             } else {
                 index.trace(seed, &TraceOptions::default())
             };
-            let paths: Vec<Vec<Point>> = lines(page, ids).into_iter().map(|l| l.to_vec()).collect();
+            // Joined into paths the same way as a click with Trace, so the same run traced
+            // either way is seen to be already measured.
+            let paths = polylines(&lines(page, ids));
             Ok((paths, style))
         },
         move |app, (paths, style), call| {
-            let (pieces, points, around) = (paths.len(), path_length(&paths), bounds(&paths));
+            let pieces: usize = paths.iter().map(|p| p.len().saturating_sub(1)).sum();
+            let (points, around) = (path_length(&paths), bounds(&paths));
             call.answer(simple(add_run(app, &name, sheet, paths, true).map(
                 |(item, run)| {
                     json!({
@@ -1410,7 +1534,7 @@ pub(crate) fn trace_run(app: &mut App, args: &Args, call: Call) -> Started {
 
 pub(crate) fn measure_run(app: &mut App, args: &Args, call: Call) -> Started {
     let sheet = arg!(call, args.id("sheet"));
-    let name = arg!(call, args.text("item"));
+    let name = arg!(call, args.name("item"));
     let points: Vec<Point> = args
         .0
         .get("points")
@@ -1425,7 +1549,6 @@ pub(crate) fn measure_run(app: &mut App, args: &Args, call: Call) -> Started {
     }
     let snap = args.flag("snap", true);
     let radius = args.number("radius").unwrap_or(5.0).clamp(0.0, 50.0);
-    let ready = app.pages.get(&sheet).map(|l| l.snapper.clone());
     with_page(
         app,
         call,
@@ -1434,7 +1557,7 @@ pub(crate) fn measure_run(app: &mut App, args: &Args, call: Call) -> Started {
             if !snap {
                 return Ok((points, Vec::new()));
             }
-            let snapper = ready.unwrap_or_else(|| Arc::new(Snapper::new(page)));
+            let snapper = page.snapper();
             let mut kinds = Vec::new();
             let snapped = points
                 .iter()
@@ -1501,8 +1624,8 @@ pub(crate) fn set_scale(app: &mut App, args: &Args) -> Result<String, String> {
     edited(app, |job| job.set_scale(&known, &text))?;
     app.scale_text_for = None;
     Ok(format!(
-        "Scale {text} set on {} sheet(s): {}.",
-        known.len(),
+        "Scale {text} set on {}: {}.",
+        count(known.len(), "sheet"),
         scale_said(app, first)
     ))
 }
@@ -1515,7 +1638,6 @@ pub(crate) fn calibrate(app: &mut App, args: &Args, call: Call) -> Started {
         .text("apply_to")
         .unwrap_or_else(|_| "sheet".to_string());
     let snap = args.flag("snap", true);
-    let ready = app.pages.get(&sheet).map(|l| l.snapper.clone());
     with_page(
         app,
         call,
@@ -1524,7 +1646,7 @@ pub(crate) fn calibrate(app: &mut App, args: &Args, call: Call) -> Started {
             if !snap {
                 return Ok((a, b));
             }
-            let snapper = ready.unwrap_or_else(|| Arc::new(Snapper::new(page)));
+            let snapper = page.snapper();
             Ok((
                 snapper.snap(page, a, 4.0).point,
                 snapper.snap(page, b, 4.0).point,
@@ -1547,8 +1669,8 @@ pub(crate) fn calibrate(app: &mut App, args: &Args, call: Call) -> Started {
                 app.scale_text_for = None;
                 show(app, sheet);
                 format!(
-                    "Calibrated {} sheet(s) from {} to {} = {length}: {}.",
-                    sheets.len(),
+                    "Calibrated {} from {} to {} = {length}: {}.",
+                    count(sheets.len(), "sheet"),
                     pt(a),
                     pt(b),
                     scale_said(app, sheet)
@@ -1568,18 +1690,17 @@ pub(crate) fn add_region(app: &mut App, args: &Args) -> Result<String, String> {
     let kind = match args.text("kind")?.as_str() {
         "exclude" => RegionKind::Exclude,
         "only" => RegionKind::Only,
+        "zone" if args.text("name").is_err() => return Err("A zone needs a `name`.".to_string()),
         "zone" => RegionKind::Zone {
-            name: args
-                .text("name")
-                .map_err(|_| "A zone needs a `name`.".to_string())?,
+            name: args.name("name")?,
         },
         other => return Err(format!("`kind` is exclude, only or zone, not {other}.")),
     };
-    let total = |job: &Job| job.summary().counts.iter().map(|r| r.total).sum::<usize>();
-    let before = total(&app.job);
+    let total = |app: &mut App| app.summary().counts.iter().map(|r| r.total).sum::<usize>();
+    let before = total(app);
     let id = edited(app, |job| job.add_region(sheet, rect, kind))?;
     show(app, sheet);
-    let after = total(&app.job);
+    let after = total(app);
     Ok(format!(
         "Region {id} added on {}. Counted symbols and tags went from {before} to {after}.",
         sheet_name(app, sheet)

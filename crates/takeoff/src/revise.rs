@@ -48,7 +48,10 @@ impl Diff {
 
 /// The segments of `of` that `other` has no linework under.
 fn lone<'a>(of: &'a Page, other: &Page, tol: f64) -> Vec<&'a Segment> {
-    let grid = SegGrid::build(&other.segments, 4.0, |_| true);
+    // A broken file's absurdly long segment would fill every cell of the grid; none that
+    // long is linework on the sheet.
+    let limit = (other.width.hypot(other.height) * 4.0).max(1.0);
+    let grid = SegGrid::build(&other.segments, 4.0, |s| s.length() <= limit);
     let covered = |p: Point| {
         let mut hit = false;
         grid.near(p, tol, |j| {
