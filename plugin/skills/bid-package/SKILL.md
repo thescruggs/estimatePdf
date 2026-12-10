@@ -28,6 +28,10 @@ StubUp's tools must be full paths.
 
 1. `save_takeoff`: `<folder>/takeoff.json`, or where it already lives.
 2. `export_csv`: `<folder>/quantities.csv`.
+   If the user estimates in Accubid, also `export_accubid`: `<folder>/accubid.csv`, a flat
+   list (Item, Qty, Unit, Part, Location, Group, Note) for Accubid's import, where they say
+   which column is which. `Part` is each item's `code`: ask for their Accubid item codes, or
+   a file that has them, and set them with `update_item`. Never make a code up.
 3. `export_marked_pdf`: `<folder>/marked`. One `<drawing>-takeoff.pdf` per drawing file, with
    every counted symbol boxed, every run and area in its item's colour, excluded areas clouded
    in red, and a legend of quantities at the top left. The originals are not changed.

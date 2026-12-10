@@ -56,6 +56,17 @@ fn export(app: &mut App) {
     }
 }
 
+fn export_accubid(app: &mut App) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_title("Export for Accubid")
+        .add_filter("CSV", &["csv"])
+        .set_file_name("takeoff-accubid.csv")
+        .save_file()
+    {
+        app.export_accubid(&path);
+    }
+}
+
 fn export_marked(app: &mut App) {
     if let Some(dir) = rfd::FileDialog::new()
         .set_title("Folder for the marked-up PDFs")
@@ -275,9 +286,22 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Save as…").clicked() {
                 save_as(app);
             }
-            if ui.button("Export CSV…").clicked() {
-                export(app);
-            }
+            ui.menu_button("Export CSV", |ui| {
+                if ui
+                    .button("Quantities…")
+                    .on_hover_text("Every item by sheet with totals, named measurements and quantities by zone, for a spreadsheet")
+                    .clicked()
+                {
+                    export(app);
+                }
+                if ui
+                    .button("For Accubid…")
+                    .on_hover_text("A flat list to import into Accubid: one row per item (and zone) with Item, Qty, Unit, Part, Location, Group and Note. Accubid's import asks which column is which. Part is the code you give an item in its details.")
+                    .clicked()
+                {
+                    export_accubid(app);
+                }
+            });
             if ui
                 .button("Export marked PDF…")
                 .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
@@ -696,223 +720,605 @@ enum Act {
     /// Select a measurement: `(item, run, sheet)`.
     Select(u64, u64, u64),
     RemoveRun(u64, u64),
+    /// Put an item in a group; an empty name is no group.
+    Group(u64, String),
 }
 
 pub fn items(app: &mut App, ui: &mut egui::Ui) {
-    tracked(app, ui, items_panel);
+    if !app.list.popped {
+        egui::Panel::right("items")
+            .default_size(300.0)
+            .show(ui, |ui| tracked(app, ui, items_body));
+        return;
+    }
+    // In a window of its own, to put on another screen or beside the sheet.
+    let ctx = ui.ctx().clone();
+    let window = egui::ViewportBuilder::default()
+        .with_title("Takeoff — StubUp")
+        .with_inner_size([380.0, 720.0])
+        .with_min_inner_size([280.0, 300.0]);
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("takeoff-list"),
+        window,
+        |ui, class| {
+            if class == egui::ViewportClass::EmbeddedWindow {
+                // Where a second window can't be opened it floats inside this one.
+                tracked(app, ui, items_body);
+                return;
+            }
+            egui::CentralPanel::default().show(ui, |ui| tracked(app, ui, items_body));
+            // Closing the window puts the list back at the side.
+            if ui.input(|i| i.viewport().close_requested()) {
+                app.list.popped = false;
+                app.view.fit();
+            }
+        },
+    );
 }
 
-fn items_panel(app: &mut App, ui: &mut egui::Ui) {
-    egui::Panel::right("items").default_size(300.0).show(ui, |ui| {
-        ui.add_space(4.0);
-        ui.strong("Takeoff");
-        ui.separator();
-        ui.horizontal(|ui| {
-            let kinds = [
-                (Kind::Count, "+ Count", "A new symbol to count"),
-                (Kind::Length, "+ Length", "A new size or type of run to measure"),
-                (Kind::Area, "+ Area", "A new area to measure: a slab, a pad, a floor finish"),
-                (Kind::Volume, "+ Volume", "A new volume to measure: areas with a height or depth"),
-            ];
-            for (kind, label, hint) in kinds {
-                if ui.button(label).on_hover_text(hint).clicked() && app.may_switch() {
-                    let id = app.new_item(kind);
-                    match app.mode_for(kind) {
-                        Some(mode) => app.set_mode(mode),
-                        None => app.set_tool(Tool::Symbol),
-                    }
-                    app.active = id.or(app.active);
-                    if let Some(id) = id {
-                        app.start_rename(Named::Item(id));
-                    }
+/// An item's quantity for its row: over all sheets, or on one sheet.
+fn quantity_text(
+    summary: &takeoff::job::Summary,
+    unit: Unit,
+    id: u64,
+    kind: Kind,
+    sheet: Option<u64>,
+) -> String {
+    if let Some(sheet) = sheet {
+        return match kind {
+            Kind::Count => {
+                let row = summary
+                    .counts
+                    .iter()
+                    .find(|r| r.item == id && r.sheet == sheet);
+                format!("{} ea", row.map_or(0, |r| r.total))
+            }
+            Kind::Length => {
+                let row = summary
+                    .lengths
+                    .iter()
+                    .find(|r| r.item == id && r.sheet == sheet);
+                match row {
+                    Some(r) => match r.length {
+                        Some(v) => fmt_length(v, unit),
+                        None => format!("{:.2} in on sheet", r.points / 72.0),
+                    },
+                    None => fmt_length(0.0, unit),
                 }
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!app.finding(), egui::Button::new("Find symbols…"))
-                .on_hover_text("Look through every sheet for shapes that repeat, and choose which to add as counts")
-                .clicked()
-            {
-                app.find_symbols();
-            }
-            if app.finding() {
-                ui.spinner();
-            }
-            if ui
-                .add_enabled(!app.tagging(), egui::Button::new("Find tags…"))
-                .on_hover_text("Look through every sheet for tags written on it, such as LP-1 or EF-3, and choose which to count")
-                .clicked()
-            {
-                app.find_tags();
-            }
-            if app.tagging() {
-                ui.spinner();
-            }
-            if ui
-                .button("Count text…")
-                .on_hover_text("Count a tag written on the sheets, such as LP-1, on every sheet")
-                .clicked()
-            {
-                app.dialog = Some(Dialog::Text {
-                    text: String::new(),
-                    whole_word: true,
-                });
-            }
-            if !app.job.items.is_empty() {
-                let all_shown = app.job.items.iter().all(|i| !i.hidden);
-                let label = if all_shown { "Hide all" } else { "Show all" };
-                if ui
-                    .button(label)
-                    .on_hover_text("Show or hide every item on the sheets. Hidden items are still counted.")
-                    .clicked()
-                {
-                    let ids: Vec<u64> = app.job.items.iter().map(|i| i.id).collect();
-                    for id in ids {
-                        app.set_hidden(id, all_shown);
-                    }
+            Kind::Area | Kind::Volume => {
+                let row = summary
+                    .areas
+                    .iter()
+                    .find(|r| r.item == id && r.sheet == sheet);
+                match row.and_then(|r| r.quantity) {
+                    Some(v) => fmt_quantity(v, unit, kind == Kind::Volume),
+                    None => "no scale".to_string(),
                 }
             }
-        });
-        ui.add_space(4.0);
-        let summary = app.job.summary();
-        let unit = app.job.unit;
-        let mut acts: Vec<Act> = Vec::new();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for i in 0..app.job.items.len() {
-                let (id, name, kind) = {
-                    let item = &app.job.items[i];
-                    (item.id, item.name.clone(), item.what())
-                };
-                let total = if kind == Kind::Count {
-                    format!("{} ea", summary.count_total(id))
-                } else if kind != Kind::Length {
-                    let (v, missing) = summary.area_total(id);
-                    let text = fmt_quantity(v, unit, kind == Kind::Volume);
-                    if missing > 0 {
-                        format!("{text} +?")
-                    } else {
-                        text
-                    }
-                } else {
-                    let (v, missing) = summary.length_total(id);
-                    // Runs on sheets without a scale have no real length yet: show them as
-                    // drawn rather than as zero.
-                    let unscaled: f64 = summary
-                        .lengths
-                        .iter()
-                        .filter(|r| r.item == id && r.length.is_none())
-                        .map(|r| r.points / 72.0)
-                        .sum();
-                    if missing > 0 && v == 0.0 {
-                        format!("{unscaled:.2} in on sheet")
-                    } else if missing > 0 {
-                        format!("{} + {unscaled:.2} in on sheet", fmt_length(v, unit))
-                    } else {
-                        fmt_length(v, unit)
-                    }
-                };
-                ui.horizontal(|ui| {
-                    let mut shown = !app.job.items[i].hidden;
-                    if ui
-                        .checkbox(&mut shown, "")
-                        .on_hover_text("Show on the sheets. A hidden item is still counted.")
-                        .changed()
-                    {
-                        app.set_hidden(id, !shown);
-                    }
-                    let mut color = app.job.items[i].color;
-                    if ui.color_edit_button_srgb(&mut color).changed() {
-                        app.job.items[i].color = color;
-                        app.dirty = true;
-                    }
-                    if app.rename.as_ref().is_some_and(|r| r.what == Named::Item(id)) {
-                        rename_field(app, ui);
-                    } else {
-                        let row = ui
-                            .selectable_label(app.active == Some(id), &name)
-                            .on_hover_text("Double-click to rename");
-                        if row.double_clicked() {
-                            acts.push(Act::Rename(id));
-                        } else if row.clicked() {
-                            acts.push(Act::Activate(id));
-                        }
-                        row.context_menu(|ui| {
-                            if ui.button("Rename").clicked() {
-                                acts.push(Act::Rename(id));
-                            }
-                            if ui.button("Delete item").clicked() {
-                                acts.push(Act::Delete(id));
-                            }
-                        });
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if app.counting(id) {
-                            ui.spinner();
-                        }
-                        ui.strong(total);
-                    });
-                });
-            }
-            if app.job.items.is_empty() {
-                ui.label(RichText::new("Nothing yet. Add a count or a length, or choose a tool and click on the sheet.").weak());
-            }
-            ui.add_space(6.0);
-            if let Some(index) = app.active.and_then(|id| app.job.items.iter().position(|i| i.id == id)) {
-                ui.separator();
-                details(app, ui, index, &summary, &mut acts);
-            }
-        });
-        // Count items whose settings were changed are counted again once the mouse is let go
-        // and typing has stopped.
-        let settled = !ui.input(|i| i.pointer.any_down()) && !ui.ctx().egui_wants_keyboard_input();
-        if settled && !app.stale.is_empty() {
-            let stale: Vec<u64> = app.stale.drain().collect();
-            for id in stale {
-                if app.job.item(id).is_some() {
-                    app.start_count(id);
-                }
-            }
+        };
+    }
+    if kind == Kind::Count {
+        format!("{} ea", summary.count_total(id))
+    } else if kind != Kind::Length {
+        let (v, missing) = summary.area_total(id);
+        let text = fmt_quantity(v, unit, kind == Kind::Volume);
+        if missing > 0 {
+            format!("{text} +?")
+        } else {
+            text
         }
-        for act in acts {
-            match act {
-                Act::Activate(id) => {
-                    if !app.may_switch() {
-                        continue;
-                    }
-                    app.active = Some(id);
-                    // Keep the tool usable with the newly active item.
-                    let Some(kind) = app.job.item(id).map(|i| i.what()) else {
-                        continue;
-                    };
-                    match (app.mode_for(kind), app.tool) {
-                        (None, Tool::Measure | Tool::Trace) => app.set_tool(Tool::Count),
-                        (Some(mode), Tool::Trace) if kind == Kind::Length => app.mode = mode,
-                        (Some(mode), Tool::Symbol | Tool::Count | Tool::Measure | Tool::Trace) => {
-                            app.set_mode(mode)
+    } else {
+        let (v, missing) = summary.length_total(id);
+        // Runs on sheets without a scale have no real length yet: show them as
+        // drawn rather than as zero.
+        let unscaled: f64 = summary
+            .lengths
+            .iter()
+            .filter(|r| r.item == id && r.length.is_none())
+            .map(|r| r.points / 72.0)
+            .sum();
+        if missing > 0 && v == 0.0 {
+            format!("{unscaled:.2} in on sheet")
+        } else if missing > 0 {
+            format!("{} + {unscaled:.2} in on sheet", fmt_length(v, unit))
+        } else {
+            fmt_length(v, unit)
+        }
+    }
+}
+
+/// Whether an item has anything counted or measured on a sheet.
+fn on_sheet(summary: &takeoff::job::Summary, id: u64, sheet: u64) -> bool {
+    let here = |item: u64, s: u64| item == id && s == sheet;
+    summary
+        .counts
+        .iter()
+        .any(|r| here(r.item, r.sheet) && r.total + r.excluded + r.outside > 0)
+        || summary
+            .lengths
+            .iter()
+            .any(|r| here(r.item, r.sheet) && r.runs > 0)
+        || summary
+            .areas
+            .iter()
+            .any(|r| here(r.item, r.sheet) && r.shapes > 0)
+}
+
+/// A part of the takeoff list under one heading.
+struct Section {
+    /// The heading; none for a list that is not grouped.
+    title: Option<String>,
+    /// The sheet its quantities are for, when the list is by sheet.
+    sheet: Option<u64>,
+    /// Indexes into the job's items.
+    rows: Vec<usize>,
+}
+
+/// The takeoff list as it is to be shown: what passes the filter, under its headings.
+fn sections(app: &App, summary: &takeoff::job::Summary) -> Vec<Section> {
+    let view = &app.list;
+    let needle = view.filter.trim().to_lowercase();
+    let shown: Vec<usize> = (0..app.job.items.len())
+        .filter(|i| {
+            let item = &app.job.items[*i];
+            (needle.is_empty()
+                || item.name.to_lowercase().contains(&needle)
+                || item.group.to_lowercase().contains(&needle))
+                && view.kind.is_none_or(|k| item.what() == k)
+                && (!view.on_sheet || app.current.is_some_and(|s| on_sheet(summary, item.id, s)))
+        })
+        .collect();
+    let section = |title: &str, rows: Vec<usize>| Section {
+        title: Some(title.to_string()),
+        sheet: None,
+        rows,
+    };
+    let mut out = match view.group_by {
+        crate::GroupBy::Nothing => vec![Section {
+            title: None,
+            sheet: None,
+            rows: shown,
+        }],
+        crate::GroupBy::Group => {
+            let of = |i: &usize| app.job.items[*i].group.trim();
+            let mut out: Vec<Section> = app
+                .job
+                .group_names()
+                .iter()
+                .map(|g| section(g, shown.iter().copied().filter(|i| of(i) == g).collect()))
+                .collect();
+            out.push(section(
+                "No group",
+                shown.iter().copied().filter(|i| of(i).is_empty()).collect(),
+            ));
+            out
+        }
+        crate::GroupBy::Kind => [
+            (Kind::Count, "Counts"),
+            (Kind::Length, "Lengths"),
+            (Kind::Area, "Areas"),
+            (Kind::Volume, "Volumes"),
+        ]
+        .into_iter()
+        .map(|(kind, title)| {
+            let of_kind = |i: &usize| app.job.items[*i].what() == kind;
+            section(title, shown.iter().copied().filter(of_kind).collect())
+        })
+        .collect(),
+        crate::GroupBy::Sheet => {
+            let mut out: Vec<Section> = app
+                .job
+                .sheets
+                .iter()
+                .map(|s| Section {
+                    title: Some(s.name.clone()),
+                    sheet: Some(s.id),
+                    rows: shown
+                        .iter()
+                        .copied()
+                        .filter(|i| on_sheet(summary, app.job.items[*i].id, s.id))
+                        .collect(),
+                })
+                .collect();
+            let nowhere = |i: &usize| {
+                let id = app.job.items[*i].id;
+                !app.job.sheets.iter().any(|s| on_sheet(summary, id, s.id))
+            };
+            out.push(section(
+                "Not on any sheet",
+                shown.iter().copied().filter(nowhere).collect(),
+            ));
+            out
+        }
+    };
+    // A heading with nothing under it says nothing.
+    if view.group_by != crate::GroupBy::Nothing {
+        out.retain(|s| !s.rows.is_empty());
+    }
+    out
+}
+
+/// One item's row in the takeoff list. `rename` is whether its name is typed here if it is
+/// being renamed: an item listed under two sheets has one field, not two.
+fn item_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    i: usize,
+    total: String,
+    groups: &[String],
+    rename: bool,
+    acts: &mut Vec<Act>,
+) {
+    let (id, name) = (app.job.items[i].id, app.job.items[i].name.clone());
+    ui.horizontal(|ui| {
+        let mut shown = !app.job.items[i].hidden;
+        if ui
+            .checkbox(&mut shown, "")
+            .on_hover_text("Show on the sheets. A hidden item is still counted.")
+            .changed()
+        {
+            app.set_hidden(id, !shown);
+        }
+        let mut color = app.job.items[i].color;
+        if ui.color_edit_button_srgb(&mut color).changed() {
+            app.job.items[i].color = color;
+            app.dirty = true;
+        }
+        if rename
+            && app
+                .rename
+                .as_ref()
+                .is_some_and(|r| r.what == Named::Item(id))
+        {
+            rename_field(app, ui);
+        } else {
+            let row = ui
+                .selectable_label(app.active == Some(id), &name)
+                .on_hover_text("Double-click to rename");
+            if row.double_clicked() {
+                acts.push(Act::Rename(id));
+            } else if row.clicked() {
+                acts.push(Act::Activate(id));
+            }
+            row.context_menu(|ui| {
+                if ui.button("Rename").clicked() {
+                    acts.push(Act::Rename(id));
+                }
+                ui.menu_button("Put in group", |ui| {
+                    for group in groups {
+                        if ui.button(group).clicked() {
+                            acts.push(Act::Group(id, group.clone()));
                         }
-                        (Some(mode), _) => app.mode = mode,
-                        (None, _) => {}
                     }
-                    app.active = Some(id);
-                }
-                Act::Delete(id) => app.remove_item(id),
-                Act::Recount(id) => app.start_count(id),
-                Act::Show(id) => app.show_sheet(id),
-                Act::Rename(id) => app.start_rename(Named::Item(id)),
-                Act::Select(item, run, sheet) => {
-                    if app.current != Some(sheet) {
-                        app.show_sheet(sheet);
+                    if ui.button("No group").clicked() {
+                        acts.push(Act::Group(id, String::new()));
                     }
-                    app.selected = Some((item, run));
+                    ui.label(
+                        RichText::new(
+                            "For a new group, type its name under Group in the item's details.",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
+                if ui.button("Delete item").clicked() {
+                    acts.push(Act::Delete(id));
                 }
-                Act::RemoveRun(item, run) => {
-                    app.selected = Some((item, run));
-                    app.delete_selected();
+            });
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if app.counting(id) {
+                ui.spinner();
+            }
+            ui.strong(total);
+        });
+    });
+}
+
+/// The controls that say which items are listed and under what headings.
+fn list_controls(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.list.filter)
+                .hint_text("Filter by name or group")
+                .desired_width(170.0),
+        );
+        if app.list.filtering()
+            && ui
+                .button("Clear")
+                .on_hover_text("List every item again")
+                .clicked()
+        {
+            app.list.filter.clear();
+            app.list.kind = None;
+            app.list.on_sheet = false;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let kinds = [
+            (None, "All kinds"),
+            (Some(Kind::Count), "Counts"),
+            (Some(Kind::Length), "Lengths"),
+            (Some(Kind::Area), "Areas"),
+            (Some(Kind::Volume), "Volumes"),
+        ];
+        let chosen = kinds
+            .iter()
+            .find(|k| k.0 == app.list.kind)
+            .map_or("All kinds", |k| k.1);
+        egui::ComboBox::from_id_salt("list-kind")
+            .width(84.0)
+            .selected_text(chosen)
+            .show_ui(ui, |ui| {
+                for (kind, label) in kinds {
+                    ui.selectable_value(&mut app.list.kind, kind, label);
+                }
+            })
+            .response
+            .on_hover_text("List only items of one kind");
+        egui::ComboBox::from_id_salt("list-group")
+            .width(96.0)
+            .selected_text(app.list.group_by.label())
+            .show_ui(ui, |ui| {
+                for by in crate::GroupBy::ALL {
+                    ui.selectable_value(&mut app.list.group_by, by, by.label());
+                }
+            })
+            .response
+            .on_hover_text("List the items under headings: the group each is in, its kind, or the sheets with what is on each");
+        ui.checkbox(&mut app.list.on_sheet, "On this sheet")
+            .on_hover_text("List only items with something counted or measured on the sheet on screen");
+    });
+}
+
+fn items_body(app: &mut App, ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.strong("Takeoff");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (label, hint) = if app.list.popped {
+                ("Dock", "Put the list back at the side of the window")
+            } else {
+                (
+                    "Pop out",
+                    "Show the list in a window of its own, to put on another screen",
+                )
+            };
+            if ui.small_button(label).on_hover_text(hint).clicked() {
+                app.list.popped = !app.list.popped;
+                app.view.fit();
+            }
+        });
+    });
+    ui.separator();
+    ui.horizontal(|ui| {
+        let kinds = [
+            (Kind::Count, "+ Count", "A new symbol to count"),
+            (
+                Kind::Length,
+                "+ Length",
+                "A new size or type of run to measure",
+            ),
+            (
+                Kind::Area,
+                "+ Area",
+                "A new area to measure: a slab, a pad, a floor finish",
+            ),
+            (
+                Kind::Volume,
+                "+ Volume",
+                "A new volume to measure: areas with a height or depth",
+            ),
+        ];
+        for (kind, label, hint) in kinds {
+            if ui.button(label).on_hover_text(hint).clicked() && app.may_switch() {
+                let id = app.new_item(kind);
+                match app.mode_for(kind) {
+                    Some(mode) => app.set_mode(mode),
+                    None => app.set_tool(Tool::Symbol),
+                }
+                app.active = id.or(app.active);
+                if let Some(id) = id {
+                    app.start_rename(Named::Item(id));
                 }
             }
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!app.finding(), egui::Button::new("Find symbols…"))
+            .on_hover_text("Look through every sheet for shapes that repeat, and choose which to add as counts")
+            .clicked()
+        {
+            app.find_symbols();
+        }
+        if app.finding() {
+            ui.spinner();
+        }
+        if ui
+            .add_enabled(!app.tagging(), egui::Button::new("Find tags…"))
+            .on_hover_text("Look through every sheet for tags written on it, such as LP-1 or EF-3, and choose which to count")
+            .clicked()
+        {
+            app.find_tags();
+        }
+        if app.tagging() {
+            ui.spinner();
+        }
+        if ui
+            .button("Count text…")
+            .on_hover_text("Count a tag written on the sheets, such as LP-1, on every sheet")
+            .clicked()
+        {
+            app.dialog = Some(Dialog::Text {
+                text: String::new(),
+                whole_word: true,
+            });
+        }
+        if !app.job.items.is_empty() {
+            let all_shown = app.job.items.iter().all(|i| !i.hidden);
+            let label = if all_shown { "Hide all" } else { "Show all" };
+            if ui
+                .button(label)
+                .on_hover_text("Show or hide every item on the sheets. Hidden items are still counted.")
+                .clicked()
+            {
+                let ids: Vec<u64> = app.job.items.iter().map(|i| i.id).collect();
+                for id in ids {
+                    app.set_hidden(id, all_shown);
+                }
+            }
+        }
+    });
+    if !app.job.items.is_empty() {
+        ui.add_space(2.0);
+        list_controls(app, ui);
+    }
+    ui.add_space(4.0);
+    let summary = app.job.summary();
+    let unit = app.job.unit;
+    let groups = app.job.group_names();
+    let listed = sections(app, &summary);
+    let mut acts: Vec<Act> = Vec::new();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // An item being renamed has its field in the first row it is listed in.
+        let mut renaming = true;
+        let mut rows = |app: &mut App, ui: &mut egui::Ui, section: &Section, acts: &mut Vec<Act>| {
+            for i in &section.rows {
+                let (id, kind) = (app.job.items[*i].id, app.job.items[*i].what());
+                let total = quantity_text(&summary, unit, id, kind, section.sheet);
+                let being_renamed = app.rename.as_ref().is_some_and(|r| r.what == Named::Item(id));
+                item_row(app, ui, *i, total, &groups, renaming || !being_renamed, acts);
+                if being_renamed {
+                    renaming = false;
+                }
+            }
+        };
+        for section in &listed {
+            let Some(title) = &section.title else {
+                rows(app, ui, section, &mut acts);
+                continue;
+            };
+            // What the heading adds up: symbols counted, when everything under it is a count.
+            let counts = section
+                .rows
+                .iter()
+                .all(|i| app.job.items[*i].what() == Kind::Count);
+            let each: usize = section
+                .rows
+                .iter()
+                .map(|i| {
+                    let id = app.job.items[*i].id;
+                    match section.sheet {
+                        Some(sheet) => summary
+                            .counts
+                            .iter()
+                            .find(|r| r.item == id && r.sheet == sheet)
+                            .map_or(0, |r| r.total),
+                        None => summary.count_total(id),
+                    }
+                })
+                .sum();
+            let state = ui.make_persistent_id(("takeoff-section", app.list.group_by.label(), title));
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state, true)
+                .show_header(ui, |ui| {
+                    // By sheet an item is under several headings: hiding it under one would
+                    // hide it under all of them, so the tick box is left off there.
+                    if section.sheet.is_none() && app.list.group_by != crate::GroupBy::Sheet {
+                        let mut shown = section.rows.iter().all(|i| !app.job.items[*i].hidden);
+                        if ui
+                            .checkbox(&mut shown, "")
+                            .on_hover_text("Show or hide everything under this heading on the sheets")
+                            .changed()
+                        {
+                            for i in &section.rows {
+                                let id = app.job.items[*i].id;
+                                app.set_hidden(id, !shown);
+                            }
+                        }
+                    }
+                    ui.strong(title);
+                    ui.label(RichText::new(format!("{}", section.rows.len())).weak());
+                    if counts {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{each} ea")).weak());
+                        });
+                    }
+                })
+                .body_unindented(|ui| rows(app, ui, section, &mut acts));
+        }
+        if app.job.items.is_empty() {
+            ui.label(RichText::new("Nothing yet. Add a count or a length, or choose a tool and click on the sheet.").weak());
+        } else if listed.iter().all(|s| s.rows.is_empty()) {
+            ui.label(RichText::new("No item matches the filter.").weak());
+        } else if app.list.filtering() {
+            let shown: std::collections::HashSet<usize> =
+                listed.iter().flat_map(|s| s.rows.iter().copied()).collect();
+            ui.label(
+                RichText::new(format!("{} of {} items listed", shown.len(), app.job.items.len()))
+                    .weak()
+                    .small(),
+            );
+        }
+        ui.add_space(6.0);
+        if let Some(index) = app.active.and_then(|id| app.job.items.iter().position(|i| i.id == id)) {
+            ui.separator();
+            details(app, ui, index, &summary, &mut acts);
+        }
+    });
+    // Count items whose settings were changed are counted again once the mouse is let go
+    // and typing has stopped.
+    let settled = !ui.input(|i| i.pointer.any_down()) && !ui.ctx().egui_wants_keyboard_input();
+    if settled && !app.stale.is_empty() {
+        let stale: Vec<u64> = app.stale.drain().collect();
+        for id in stale {
+            if app.job.item(id).is_some() {
+                app.start_count(id);
+            }
+        }
+    }
+    for act in acts {
+        match act {
+            Act::Activate(id) => {
+                if !app.may_switch() {
+                    continue;
+                }
+                app.active = Some(id);
+                // Keep the tool usable with the newly active item.
+                let Some(kind) = app.job.item(id).map(|i| i.what()) else {
+                    continue;
+                };
+                match (app.mode_for(kind), app.tool) {
+                    (None, Tool::Measure | Tool::Trace) => app.set_tool(Tool::Count),
+                    (Some(mode), Tool::Trace) if kind == Kind::Length => app.mode = mode,
+                    (Some(mode), Tool::Symbol | Tool::Count | Tool::Measure | Tool::Trace) => {
+                        app.set_mode(mode)
+                    }
+                    (Some(mode), _) => app.mode = mode,
+                    (None, _) => {}
+                }
+                app.active = Some(id);
+            }
+            Act::Delete(id) => app.remove_item(id),
+            Act::Recount(id) => app.start_count(id),
+            Act::Show(id) => app.show_sheet(id),
+            Act::Rename(id) => app.start_rename(Named::Item(id)),
+            Act::Select(item, run, sheet) => {
+                if app.current != Some(sheet) {
+                    app.show_sheet(sheet);
+                }
+                app.selected = Some((item, run));
+            }
+            Act::Group(id, group) => {
+                app.edit(|job| job.set_item_group(id, &group));
+            }
+            Act::RemoveRun(item, run) => {
+                app.selected = Some((item, run));
+                app.delete_selected();
+            }
+        }
+    }
 }
 
 fn details(
@@ -929,6 +1335,51 @@ fn details(
         ui.label("Name");
         if ui.text_edit_singleline(&mut name).changed() {
             app.job.items[index].name = name.clone();
+            app.dirty = true;
+        }
+    });
+    let mut group = app.job.items[index].group.clone();
+    ui.horizontal(|ui| {
+        ui.label("Group");
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut group)
+                    .hint_text("none")
+                    .desired_width(150.0),
+            )
+            .on_hover_text("A heading to list this item under, such as Lighting or Fire alarm. Choose By group above the list to see the items under their groups.")
+            .changed()
+        {
+            app.job.items[index].group = group.clone();
+            app.dirty = true;
+        }
+        let known = app.job.group_names();
+        if !known.is_empty() {
+            ui.menu_button("Choose", |ui| {
+                for name in known {
+                    if ui.button(&name).clicked() {
+                        acts.push(Act::Group(id, name));
+                    }
+                }
+                if ui.button("No group").clicked() {
+                    acts.push(Act::Group(id, String::new()));
+                }
+            });
+        }
+    });
+    let mut code = app.job.items[index].code.clone();
+    ui.horizontal(|ui| {
+        ui.label("Code");
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut code)
+                    .hint_text("none")
+                    .desired_width(150.0),
+            )
+            .on_hover_text("This item's code in your estimating program's database (its part or item number). It is written in the Part column of the Accubid export, so each row can be matched to a database item.")
+            .changed()
+        {
+            app.job.items[index].code = code.clone();
             app.dirty = true;
         }
     });

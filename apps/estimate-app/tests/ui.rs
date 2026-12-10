@@ -1182,3 +1182,184 @@ fn a_real_drawing() {
         shot(&mut h, "real-found");
     }
 }
+
+/// The takeoff list: filtered by name, kind and sheet, laid out under headings, and shown in a
+/// window of its own.
+#[test]
+fn the_takeoff_list_is_filtered_grouped_and_popped_out() {
+    use estimate_app::GroupBy;
+    let dir = std::env::temp_dir().join(format!("takeoff-list-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (one, two) = (dir.join("E-101.pdf"), dir.join("E-102.pdf"));
+    std::fs::write(&one, drawing()).unwrap();
+    // A second sheet with one copy of the symbol and a line of its own.
+    std::fs::write(
+        &two,
+        pdf_bytes(
+            "",
+            &format!("{}0.5 w 40 60 m 200 60 l S", symbol_at(80.0, 150.0)),
+        ),
+    )
+    .unwrap();
+    let files = vec![one, two];
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&files);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    let (first, second) = (h.state().job.sheets[0].id, h.state().job.sheets[1].id);
+
+    // A symbol counted on both sheets, a hand count on the first, a run on the second.
+    h.state_mut().set_tool(Tool::Symbol);
+    h.state_mut().pick_symbol([48.0, 88.0, 62.0, 110.0]);
+    settle(&mut h, "the count", |a| !a.busy());
+    h.state_mut().rename = None;
+    let symbol = h.state().active.unwrap();
+    let app = h.state_mut();
+    app.job.rename_item(symbol, "Receptacle").unwrap();
+    app.job.set_item_group(symbol, "Power").unwrap();
+    let boxes = app.job.add_count("Junction box");
+    app.job.toggle_mark(boxes, first, [300.0, 200.0]).unwrap();
+    app.job.set_item_group(boxes, "Power").unwrap();
+    let emt = app.job.add_length("3/4 in EMT");
+    app.job
+        .add_run(
+            emt,
+            second,
+            vec![vec![[40.0, 240.0], [200.0, 240.0]]],
+            false,
+        )
+        .unwrap();
+    app.job.set_item_group(emt, "Conduit").unwrap();
+    let spare = app.job.add_count("Spare");
+    h.run_steps(3);
+    for name in ["Receptacle", "Junction box", "3/4 in EMT", "Spare"] {
+        h.get_by_label(name);
+    }
+    shot(&mut h, "list-1-plain");
+
+    // By name or group.
+    h.state_mut().list.filter = "junc".into();
+    h.run_steps(3);
+    h.get_by_label("Junction box");
+    assert!(h.query_by_label("Receptacle").is_none());
+    h.get_by_label("1 of 4 items listed");
+    h.state_mut().list.filter = "power".into();
+    h.run_steps(3);
+    h.get_by_label("Receptacle");
+    h.get_by_label("Junction box");
+    assert!(h.query_by_label("3/4 in EMT").is_none());
+    // By kind, and what is on the sheet on screen (the first: the run is on the second).
+    h.state_mut().list.filter.clear();
+    h.state_mut().list.kind = Some(Kind::Length);
+    h.run_steps(3);
+    h.get_by_label("3/4 in EMT");
+    assert!(h.query_by_label("Spare").is_none());
+    h.state_mut().list.on_sheet = true;
+    h.run_steps(3);
+    h.get_by_label("No item matches the filter.");
+    h.get_by_label("Clear").click();
+    h.run_steps(3);
+    assert!(!h.state().list.filtering());
+    h.get_by_label("Spare");
+
+    // Under the groups the items were put in, each heading with its count.
+    h.state_mut().list.group_by = GroupBy::Group;
+    h.run_steps(3);
+    for heading in ["Power", "Conduit", "No group"] {
+        h.get_by_label(heading);
+    }
+    h.get_by_label("5 ea");
+    shot(&mut h, "list-2-groups");
+    h.state_mut().list.group_by = GroupBy::Kind;
+    h.run_steps(3);
+    h.get_by_label("Counts");
+    h.get_by_label("Lengths");
+    assert!(h.query_by_label("Areas").is_none());
+    // By sheet an item is listed on every sheet it is on, with what is on that sheet.
+    h.state_mut().list.group_by = GroupBy::Sheet;
+    h.run_steps(3);
+    h.get_by_label("Not on any sheet");
+    assert_eq!(h.query_all_by_label("Receptacle").count(), 2);
+    h.get_by_label("3 ea");
+    shot(&mut h, "list-3-sheets");
+
+    // A group typed in the item's details moves it there.
+    h.state_mut().list.group_by = GroupBy::Group;
+    h.state_mut().active = Some(spare);
+    h.run_steps(3);
+    let before = h.state().job.clone();
+    h.state_mut().job.set_item_group(spare, "Spares").unwrap();
+    h.run_steps(3);
+    h.get_by_label("Spares");
+    assert_ne!(h.state().job, before);
+
+    // Popped out it is in a window of its own (here, where there is only one window, one
+    // floating inside it), with everything still in it; Dock puts it back.
+    h.get_by_label("Pop out").click();
+    h.run_steps(4);
+    assert!(h.state().list.popped);
+    h.get_by_label("Receptacle");
+    h.get_by_label("Spares");
+    shot(&mut h, "list-4-popped");
+    h.get_by_label("Dock").click();
+    h.run_steps(4);
+    assert!(!h.state().list.popped);
+    h.get_by_label("Pop out");
+
+    // The groups, and how the list is filtered and grouped, are kept with the takeoff. They
+    // are not edits: filtering makes no undo step and leaves a saved takeoff saved.
+    h.state_mut().list.filter = "rec".into();
+    h.state_mut().list.kind = Some(Kind::Count);
+    h.run_steps(3);
+    let saved = dir.join("takeoff.json");
+    assert!(h.state_mut().save_job(&saved));
+    assert!(!h.state().dirty);
+    let reopened = takeoff::job::Job::load(&saved).unwrap();
+    assert_eq!(reopened.group_names(), ["Power", "Conduit", "Spares"]);
+    assert_eq!(reopened.list.filter, "rec");
+    assert_eq!(reopened.list.group_by, GroupBy::Group);
+
+    // Changed on screen, then the takeoff opened again: the list is as it was saved.
+    let app = h.state_mut();
+    app.list.filter.clear();
+    app.list.kind = None;
+    app.list.on_sheet = true;
+    app.list.group_by = GroupBy::Sheet;
+    h.run_steps(3);
+    assert!(!h.state().dirty, "filtering is not an edit");
+    h.state_mut().open_job(&saved);
+    h.run_steps(3);
+    let list = &h.state().list;
+    assert_eq!(list.filter, "rec");
+    assert_eq!(list.kind, Some(Kind::Count));
+    assert!(!list.on_sheet);
+    assert_eq!(list.group_by, GroupBy::Group);
+    h.get_by_label("Receptacle");
+    assert!(h.query_by_label("Junction box").is_none());
+    h.get_by_label("Power");
+
+    // A takeoff saved without a layout opens with the plain list.
+    h.state_mut().list = Default::default();
+    let plain = dir.join("plain.json");
+    assert!(h.state_mut().save_job(&plain));
+    h.state_mut().list.group_by = GroupBy::Kind;
+    h.state_mut().open_job(&plain);
+    assert_eq!(h.state().list.group_by, GroupBy::Nothing);
+
+    // The CSV has the group as its first column, since items are in groups.
+    let csv = dir.join("quantities.csv");
+    h.state_mut().export_csv(&csv);
+    let text = std::fs::read_to_string(&csv).unwrap();
+    assert!(text.starts_with("group,item,type,"), "{text}");
+    assert!(
+        text.contains("\nPower,Receptacle,count,TOTAL,4,ea"),
+        "{text}"
+    );
+}

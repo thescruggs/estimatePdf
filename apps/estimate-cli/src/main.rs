@@ -95,6 +95,9 @@ struct Report {
     /// Write the quantities as CSV instead of printing them.
     #[arg(long)]
     csv: Option<PathBuf>,
+    /// Write a flat list for Accubid to import: Item, Qty, Unit, Part, Location, Group, Note.
+    #[arg(long)]
+    accubid: Option<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -1017,6 +1020,13 @@ fn report(args: &Report) -> Res<()> {
     let job = takeoff::job::Job::load(&args.job)?;
     if args.json {
         return print_json(&job.summary());
+    }
+    if let Some(path) = &args.accubid {
+        write(path, &job.accubid_csv())?;
+        // On its own it is the whole request; with --csv both files are written.
+        if args.csv.is_none() {
+            return Ok(());
+        }
     }
     match &args.csv {
         Some(path) => write(path, &job.csv()),

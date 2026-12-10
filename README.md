@@ -10,7 +10,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.10. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.11. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -50,7 +50,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.10-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.11-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -59,15 +59,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\StubUp\takeoff-0.1.0-alpha.10-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.11-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.10-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.10-linux-x64
+tar -xzf takeoff-0.1.0-alpha.11-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.11-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -176,6 +176,30 @@ schedule) are not read as tags.
 **Show and hide.** The tick box at the start of each item shows or hides it on the sheets; **Hide
 all** / **Show all** does every item. A hidden item is still counted and exported. Working on a
 hidden item with a tool shows it again.
+
+**The takeoff list.** The list on the right can be narrowed and laid out, which matters once
+a job has dozens of items:
+
+- **Filter:** type part of a name or a group in the box above the list. **All kinds** lists
+  only counts, lengths, areas or volumes, and **On this sheet** only what has something counted
+  or measured on the sheet on screen. **Clear** lists everything again.
+- **Group:** give an item a group in its details (**Group**: "Lighting", "Power", "Fire
+  alarm"), or right-click it and choose **Put in group**. Then choose **By group** above the
+  list: each group is a heading with its number of items, the symbols counted under it, and a
+  tick box that shows or hides the whole group on the sheets. **By kind** lists counts,
+  lengths, areas and volumes under headings; **By sheet** lists each sheet with what is taken
+  off on it and how much. Click a heading's arrow to fold it away.
+- **Pop out** puts the list in a window of its own, to keep on a second screen while the
+  sheet has the whole main window. **Dock**, or closing that window, puts it back.
+
+Filtering and grouping only change what is listed: the quantities are the same. Groups, the
+filter and the grouping are saved with the takeoff, so it opens listed as you left it (a
+takeoff saved before this opens with the plain list). Changing the filter or the grouping is
+not an edit: it makes no undo step and does not ask to be saved.
+
+Where items are in groups, **Export CSV** writes the group as the first column of each table
+(`group,item,type,…`), empty for an item in no group, so a spreadsheet can sort and subtotal
+by it. With no groups the CSV is as before.
 
 ### 3. Correct the count by hand
 
@@ -328,7 +352,19 @@ changed everywhere. Undo puts the earlier drawing back.
 - **Save** (Ctrl+S) writes the takeoff as a `.json` file. Keep it beside the drawings: they are
   then stored by relative path, so the folder can be moved or shared.
 - **Open takeoff…** reopens it, or pass it on the command line: `estimate-app takeoff.json`.
-- **Export CSV…** writes quantities by item and sheet, with totals, for a spreadsheet.
+- **Export CSV…** writes quantities by item and sheet, with totals, for a spreadsheet. Where items are
+  in groups, each table has the group as its first column.
+- **Export CSV ▸ For Accubid…** writes a flat list to import into Accubid: one row per item,
+  or per item and zone where the takeoff has zones, with the columns `Item`, `Qty`, `Unit`,
+  `Part`, `Location`, `Group` and `Note`. `Qty` is what is bought: the length to order where
+  an item has conductors, drops or waste. `Part` is the **Code** you give an item in its
+  details (its item number in your Accubid database), so a row can be matched to a database
+  item; `Location` is the zone. Items with nothing taken off are left out, and `Note` says
+  when runs or areas on a sheet without a scale are not in the quantity.
+  Trimble publishes no fixed layout for this: Accubid's import asks which column is which, so
+  choose them there once. The first five columns follow the Accubid template of the
+  open-source [Trade BOM Normalizer](https://github.com/cincinnatus-management/trade-bom-normalizer).
+  It has not been tried against Accubid itself.
 - **Export marked PDF…** writes a copy of each drawing into a folder you choose, named
   `<drawing>-takeoff.pdf`, with every counted symbol boxed, every run and area drawn in its
   item's colour, and a legend of the quantities at the top left of each sheet. The original
@@ -459,6 +495,7 @@ estimate tags --lines drawings/E-101.pdf      # every line of text as read, with
 # The quantities of a takeoff saved by the viewer.
 estimate report takeoff.json
 estimate report takeoff.json --csv quantities.csv
+estimate report takeoff.json --accubid accubid.csv   # a flat list for Accubid to import
 
 # Count a symbol. The region is the symbol's box on --page of the first file (or --from).
 estimate count drawings/*.pdf --page 2 --region 350,257,376,284 --name relay \

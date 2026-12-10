@@ -505,7 +505,7 @@ pub enum ItemKind {
 }
 
 /// What an item measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Count,
@@ -523,6 +523,14 @@ pub struct Item {
     /// Not drawn on the sheets. It is still counted and reported.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// The group it is listed under ("Lighting", "Fire alarm"); empty for none. Only how the
+    /// list is laid out: quantities are the same whatever group an item is in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// The item's code in an estimating program's database (its part or item number), for
+    /// exports that program imports; empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
     pub kind: ItemKind,
 }
 
@@ -710,6 +718,62 @@ fn valid_point(p: Point) -> bool {
     p[0].is_finite() && p[1].is_finite()
 }
 
+/// What the list of items is laid out by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupBy {
+    /// One list, in the order the items were made.
+    #[default]
+    Nothing,
+    /// The group each item was put in ("Lighting").
+    Group,
+    /// Counts, lengths, areas, volumes.
+    Kind,
+    /// The sheets, each with what is taken off on it and how much.
+    Sheet,
+}
+
+impl GroupBy {
+    pub const ALL: [GroupBy; 4] = [
+        GroupBy::Nothing,
+        GroupBy::Group,
+        GroupBy::Kind,
+        GroupBy::Sheet,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GroupBy::Nothing => "No grouping",
+            GroupBy::Group => "By group",
+            GroupBy::Kind => "By kind",
+            GroupBy::Sheet => "By sheet",
+        }
+    }
+}
+
+/// How the list of items was last shown: what was filtered out of it and how it was grouped.
+/// Kept with the takeoff so it opens as it was left. It changes nothing that is counted.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListLayout {
+    /// Only items whose name or group has this in it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter: String,
+    /// Only items of this kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// Only items with something on the sheet on screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_sheet: bool,
+    #[serde(default)]
+    pub group_by: GroupBy,
+}
+
+impl ListLayout {
+    fn is_plain(&self) -> bool {
+        *self == ListLayout::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub version: u32,
@@ -722,6 +786,9 @@ pub struct Job {
     /// Zones and count limits drawn on the sheets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<Region>,
+    /// How the list of items was shown when the takeoff was saved.
+    #[serde(default, skip_serializing_if = "ListLayout::is_plain")]
+    pub list: ListLayout,
     #[serde(default)]
     next_id: u64,
 }
@@ -734,6 +801,7 @@ impl Default for Job {
             sheets: Vec::new(),
             items: Vec::new(),
             regions: Vec::new(),
+            list: ListLayout::default(),
             next_id: 1,
         }
     }
@@ -1046,6 +1114,8 @@ impl Job {
             name: name.to_string(),
             color,
             hidden: false,
+            group: String::new(),
+            code: String::new(),
             kind,
         });
         id
@@ -1076,6 +1146,34 @@ impl Job {
     }
 
     /// Rename an item. A name can't be empty.
+    /// Put an item in a group, or in none with an empty name.
+    pub fn set_item_group(&mut self, id: u64, group: &str) -> Result<()> {
+        self.item_mut(id)
+            .ok_or_else(|| TakeoffError::Invalid("no such item".into()))?
+            .group = group.trim().to_string();
+        Ok(())
+    }
+
+    /// Set an item's code in an estimating program's database, or clear it with an empty one.
+    pub fn set_item_code(&mut self, id: u64, code: &str) -> Result<()> {
+        self.item_mut(id)
+            .ok_or_else(|| TakeoffError::Invalid("no such item".into()))?
+            .code = code.trim().to_string();
+        Ok(())
+    }
+
+    /// The groups items are in, in the order they first appear in the list.
+    pub fn group_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for item in &self.items {
+            let group = item.group.trim();
+            if !group.is_empty() && !names.iter().any(|n| n == group) {
+                names.push(group.to_string());
+            }
+        }
+        names
+    }
+
     pub fn rename_item(&mut self, id: u64, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
@@ -1828,10 +1926,20 @@ impl Job {
     pub fn csv(&self) -> String {
         let s = self.summary();
         let unit = self.unit.name();
-        let mut out = String::from("item,type,drawing,quantity,unit,found,added,excluded,note\n");
+        // Where items are in groups, every table has the group as its first column; where
+        // none is, the tables are as they always were.
+        let grouped = self.items.iter().any(|i| !i.group.trim().is_empty());
+        let lead = |item: Option<&Item>| match (grouped, item) {
+            (true, Some(i)) => format!("{},", csv_field(i.group.trim())),
+            (true, None) => ",".to_string(),
+            (false, _) => String::new(),
+        };
+        let heading = if grouped { "group," } else { "" };
+        let mut out =
+            format!("{heading}item,type,drawing,quantity,unit,found,added,excluded,note\n");
         let sheet_name = |id: u64| self.sheet(id).map_or(String::new(), |s| s.name.clone());
         for item in &self.items {
-            let name = csv_field(&item.name);
+            let name = format!("{}{}", lead(Some(item)), csv_field(&item.name));
             if item.is_count() {
                 for r in s.counts.iter().filter(|r| r.item == item.id) {
                     out.push_str(&format!(
@@ -1951,7 +2059,8 @@ impl Job {
                     None => ",,sheet has no scale".to_string(),
                 };
                 named.push_str(&format!(
-                    "{},{},{},{row}\n",
+                    "{}{},{},{},{row}\n",
+                    lead(Some(item)),
                     csv_field(&shape.name),
                     csv_field(&item.name),
                     csv_field(&sheet_name(shape.sheet)),
@@ -1964,7 +2073,8 @@ impl Job {
                     None => (run.length() / 72.0, "in on sheet", "sheet has no scale"),
                 };
                 named.push_str(&format!(
-                    "{},{},{},{quantity:.2},{unit},{note}\n",
+                    "{}{},{},{},{quantity:.2},{unit},{note}\n",
+                    lead(Some(item)),
                     csv_field(&run.name),
                     csv_field(&item.name),
                     csv_field(&sheet_name(run.sheet)),
@@ -1972,11 +2082,13 @@ impl Job {
             }
         }
         if !named.is_empty() {
-            out.push_str("\nmeasurement,item,drawing,quantity,unit,note\n");
+            out.push_str(&format!(
+                "\n{heading}measurement,item,drawing,quantity,unit,note\n"
+            ));
             out.push_str(&named);
         }
         if !s.zones.is_empty() {
-            out.push_str("\nzone,item,type,quantity,unit,note\n");
+            out.push_str(&format!("\n{heading}zone,item,type,quantity,unit,note\n"));
             for z in &s.zones {
                 let name = self.item(z.item).map_or("", |i| i.name.as_str());
                 let zone = if z.zone.is_empty() {
@@ -2005,12 +2117,88 @@ impl Job {
                     String::new()
                 };
                 out.push_str(&format!(
-                    "{},{},{kind},{quantity},{unit},{}\n",
+                    "{}{},{},{kind},{quantity},{unit},{}\n",
+                    lead(self.item(z.item)),
                     csv_field(zone),
                     csv_field(name),
                     csv_field(&note)
                 ));
             }
+        }
+        out
+    }
+
+    /// The quantities as a flat list for an estimating program to import, in the layout
+    /// commonly used for Accubid: `Item,Qty,Unit,Part,Location`, then `Group` and `Note`.
+    ///
+    /// One row per item, or per item and zone where the takeoff has zones (`Location` is the
+    /// zone). `Qty` is what is bought: a count, a length to order where the item has
+    /// conductors, drops or waste and the measured length otherwise, an area or a volume.
+    /// `Part` is the item's code. What is on sheets without a scale has no real quantity:
+    /// it is not in `Qty`, and `Note` says so.
+    ///
+    /// Accubid publishes no fixed layout: its import asks which column is which. The first
+    /// five columns follow the open-source Trade BOM Normalizer's Accubid template.
+    pub fn accubid_csv(&self) -> String {
+        let s = self.summary();
+        let unit = self.unit.name();
+        let mut out = String::from("Item,Qty,Unit,Part,Location,Group,Note\n");
+        let unit_of = |kind: Kind| match kind {
+            Kind::Count => "ea".to_string(),
+            Kind::Length => unit.to_string(),
+            Kind::Area => format!("sq {unit}"),
+            Kind::Volume => format!("cu {unit}"),
+        };
+        let amount = |kind: Kind, v: f64| match kind {
+            Kind::Count => format!("{v:.0}"),
+            _ => format!("{v:.2}"),
+        };
+        let mut row = |item: &Item, quantity: f64, zone: &str, unscaled: usize| {
+            if quantity <= 0.0 && unscaled == 0 {
+                return;
+            }
+            let mut notes = Vec::new();
+            if item.length().is_some_and(LengthItem::has_extras) {
+                notes.push("length to order: with conductors, drops and waste".to_string());
+            }
+            if unscaled > 0 {
+                notes.push(format!(
+                    "{unscaled} on sheets without a scale are NOT included"
+                ));
+            }
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{}\n",
+                csv_field(&item.name),
+                amount(item.what(), quantity),
+                unit_of(item.what()),
+                csv_field(item.code.trim()),
+                csv_field(zone),
+                csv_field(item.group.trim()),
+                csv_field(&notes.join("; "))
+            ));
+        };
+        for item in &self.items {
+            if !s.zones.is_empty() {
+                for z in s.zones.iter().filter(|z| z.item == item.id) {
+                    row(item, z.quantity, &z.zone, z.unscaled);
+                }
+                continue;
+            }
+            let (quantity, unscaled) = match item.what() {
+                Kind::Count => (s.count_total(item.id) as f64, 0),
+                Kind::Length => {
+                    let (measured, unscaled) = s.length_total(item.id);
+                    let extras = item.length().is_some_and(LengthItem::has_extras);
+                    let quantity = if extras {
+                        s.order_total(item.id)
+                    } else {
+                        measured
+                    };
+                    (quantity, unscaled)
+                }
+                Kind::Area | Kind::Volume => s.area_total(item.id),
+            };
+            row(item, quantity, "", unscaled);
         }
         out
     }

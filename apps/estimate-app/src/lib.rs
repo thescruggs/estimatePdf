@@ -473,6 +473,48 @@ impl FoundSymbol {
     }
 }
 
+pub use takeoff::job::GroupBy;
+
+/// How the takeoff list is shown: what is filtered out of it, how it is grouped, and whether
+/// it is in a window of its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListView {
+    /// Only items whose name or group has this in it.
+    pub filter: String,
+    /// Only items of this kind.
+    pub kind: Option<Kind>,
+    /// Only items with something on the sheet on screen.
+    pub on_sheet: bool,
+    pub group_by: GroupBy,
+    /// Shown in a window of its own instead of at the side.
+    pub popped: bool,
+}
+
+impl ListView {
+    /// What is kept with the takeoff: everything but where the list's window is.
+    fn layout(&self) -> takeoff::job::ListLayout {
+        takeoff::job::ListLayout {
+            filter: self.filter.trim().to_string(),
+            kind: self.kind,
+            on_sheet: self.on_sheet,
+            group_by: self.group_by,
+        }
+    }
+
+    /// Show the list as a takeoff was saved with it.
+    fn restore(&mut self, layout: &takeoff::job::ListLayout) {
+        self.filter = layout.filter.clone();
+        self.kind = layout.kind;
+        self.on_sheet = layout.on_sheet;
+        self.group_by = layout.group_by;
+    }
+
+    /// Whether anything is filtered out.
+    pub fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty() || self.kind.is_some() || self.on_sheet
+    }
+}
+
 /// How symbols are matched unless the user changes it on the item.
 const TOLERANCE: f64 = 0.6;
 const MIN_SCORE: f64 = 0.9;
@@ -733,6 +775,8 @@ pub struct App {
     tweaking: bool,
     /// Draw what a revision changed over the sheet.
     pub show_changes: bool,
+    /// How the takeoff list is filtered, grouped and placed.
+    pub list: ListView,
     /// The assistant panel and its session.
     pub ai: ai::Assistant,
     ctx: Option<egui::Context>,
@@ -816,6 +860,7 @@ impl App {
             diff_failed: HashSet::new(),
             tweaking: false,
             show_changes: true,
+            list: ListView::default(),
             ai: ai::Assistant::new(),
             ctx: None,
         }
@@ -2779,6 +2824,8 @@ impl App {
     pub fn open_job(&mut self, path: &Path) {
         match Job::load(path) {
             Ok(job) => {
+                // The list is filtered and grouped as it was when the takeoff was saved.
+                self.list.restore(&job.list);
                 self.job = job;
                 self.epoch += 1;
                 self.stale.clear();
@@ -2813,7 +2860,11 @@ impl App {
     }
 
     pub fn save_job(&mut self, path: &Path) -> bool {
-        match self.job.save(path) {
+        // How the list is filtered and grouped goes into the file, not into the job being
+        // worked on: there it would make an undo step of every letter typed in the filter.
+        let mut saved = self.job.clone();
+        saved.list = self.list.layout();
+        match saved.save(path) {
             Ok(()) => {
                 self.job_path = Some(path.to_path_buf());
                 self.dirty = false;
@@ -2842,6 +2893,17 @@ impl App {
     pub fn export_csv(&mut self, path: &Path) {
         match std::fs::write(path, self.job.csv()) {
             Ok(()) => self.say(format!("Exported {}", path.display())),
+            Err(e) => self.say(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// Write the quantities as a flat list for Accubid to import.
+    pub fn export_accubid(&mut self, path: &Path) {
+        match std::fs::write(path, self.job.accubid_csv()) {
+            Ok(()) => self.say(format!(
+                "Exported {}. In Accubid's import, say which column is which.",
+                path.display()
+            )),
             Err(e) => self.say(format!("{}: {e}", path.display())),
         }
     }

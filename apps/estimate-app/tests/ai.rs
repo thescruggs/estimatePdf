@@ -603,12 +603,14 @@ fn counts_are_made_named_and_corrected_by_hand() {
     // Named, coloured and hidden.
     let shown: Value = serde_json::from_str(&b.ok(
         "update_item",
-        json!({"item": symbol, "name": "GFCI receptacle", "color": "#112233", "hidden": true}),
+        json!({"item": symbol, "name": "GFCI receptacle", "group": "Power", "color": "#112233", "hidden": true}),
     ))
     .expect("json");
     assert_eq!(shown["name"], "GFCI receptacle");
     let it = b.app.job.item(symbol).expect("item");
     assert!(it.hidden && it.color == [0x11, 0x22, 0x33]);
+    assert_eq!(it.group, "Power");
+    assert_eq!(shown["group"], "Power");
     let (text, failed) = b.tool(
         "add_marks",
         json!({"item": 9999, "sheet": sheet, "points": [[1, 1]]}),
@@ -701,6 +703,24 @@ fn quantities_are_ordered_exported_and_saved() {
     let csv_path = dir.join("quantities.csv");
     b.ok("export_csv", json!({"path": csv_path}));
     assert_eq!(std::fs::read_to_string(&csv_path).expect("the CSV"), csv);
+    // The flat list for Accubid, with the code given to an item in its Part column.
+    b.ok("update_item", json!({"item": count, "code": "REC-20"}));
+    let accubid_path = dir.join("accubid.csv");
+    let written = b.ok("export_accubid", json!({"path": accubid_path}));
+    assert!(written.contains("item(s) have no code"), "{written}");
+    let accubid = std::fs::read_to_string(&accubid_path).expect("the list");
+    assert!(
+        accubid.starts_with("Item,Qty,Unit,Part,Location,Group,Note\n"),
+        "{accubid}"
+    );
+    assert!(
+        accubid.contains("\nReceptacle,4,ea,REC-20,Level 1,,\n"),
+        "{accubid}"
+    );
+    assert!(
+        accubid.contains("\n3/4 in EMT,211.93,ft,,Level 1,,"),
+        "{accubid}"
+    );
     let marked = b.ok("export_marked_pdf", json!({"folder": dir.join("marked")}));
     assert!(marked.contains("Wrote 1 marked-up PDF(s)"), "{marked}");
     assert!(

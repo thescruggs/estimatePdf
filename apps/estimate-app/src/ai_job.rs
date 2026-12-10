@@ -57,13 +57,19 @@ pub fn definitions() -> Vec<Value> {
         // ---- quantities and files ----
         tool(
             "quantities",
-            "The takeoff's quantities as CSV, the same as Export CSV writes: every item by sheet with totals, lengths to order with how they were worked out, named measurements, and quantities by zone. This is what an estimate is priced from. Sheets without a scale are left out of length and area totals and noted.",
+            "The takeoff's quantities as CSV, the same as Export CSV writes: every item by sheet with totals, lengths to order with how they were worked out, named measurements, and quantities by zone. Where items are in groups each table has a `group` column first: read the tables by their headings. This is what an estimate is priced from. Sheets without a scale are left out of length and area totals and noted.",
             json!({}),
             &[],
         ),
         tool(
             "export_csv",
             "Write the quantities to a CSV file, for a spreadsheet.",
+            json!({"path": path("The file to write")}),
+            &["path"],
+        ),
+        tool(
+            "export_accubid",
+            "Write the quantities as a flat CSV for Accubid to import: one row per item, or per item and zone, with the columns Item, Qty, Unit, Part, Location, Group, Note. Qty is what is bought (a length to order where the item has conductors, drops or waste). Part is the item's `code`: set it with update_item so rows match the user's Accubid database. Accubid has no fixed layout; its import asks which column is which.",
             json!({"path": path("The file to write")}),
             &["path"],
         ),
@@ -164,10 +170,12 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "update_item",
-            "Change an item's name, its colour on the sheets, or whether it is hidden. A hidden item is still counted and exported, but not drawn.",
+            "Change an item's name, the group it is listed under, its colour on the sheets, or whether it is hidden. A hidden item is still counted and exported, but not drawn. Groups (Lighting, Power, Fire alarm) only lay out the list in StubUp; quantities are the same.",
             json!({
                 "item": item,
                 "name": {"type": "string"},
+                "group": {"type": "string", "description": "The group to list it under; empty for none"},
+                "code": {"type": "string", "description": "Its code in the user's estimating database (part or item number), written to the Part column of the Accubid export; empty for none. Only use a code the user gave you or that is in their files."},
                 "color": {"type": "string", "description": "As #rrggbb"},
                 "hidden": {"type": "boolean"},
             }),
@@ -294,6 +302,7 @@ pub(crate) fn call(app: &mut App, args: &Args, call: Call) -> Started {
             answered(call, Reply::text(csv))
         }
         "export_csv" => now(call, export_csv(app, args)),
+        "export_accubid" => now(call, export_accubid(app, args)),
         "export_marked_pdf" => export_marked(app, args, call),
         "save_takeoff" => now(call, save_takeoff(app, args)),
         "open_takeoff" => now(call, open_takeoff(app, args)),
@@ -427,6 +436,28 @@ fn export_csv(app: &mut App, args: &Args) -> Result<String, String> {
     let path = path_arg(args, "path")?;
     std::fs::write(&path, app.job.csv()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(format!("Quantities written to {}.", path.display()))
+}
+
+fn export_accubid(app: &mut App, args: &Args) -> Result<String, String> {
+    let path = path_arg(args, "path")?;
+    let csv = app.job.accubid_csv();
+    std::fs::write(&path, &csv).map_err(|e| format!("{}: {e}", path.display()))?;
+    let uncoded = app
+        .job
+        .items
+        .iter()
+        .filter(|i| i.code.trim().is_empty())
+        .count();
+    Ok(format!(
+        "{} row(s) written to {}.{}",
+        csv.lines().count().saturating_sub(1),
+        path.display(),
+        if uncoded > 0 {
+            format!(" {uncoded} item(s) have no code, so their Part column is empty.")
+        } else {
+            String::new()
+        }
+    ))
 }
 
 fn export_marked(app: &mut App, args: &Args, call: Call) -> Started {
@@ -892,12 +923,30 @@ fn update_item(app: &mut App, args: &Args) -> Result<String, String> {
         None => None,
     };
     let hidden = args.0.get("hidden").and_then(Value::as_bool);
-    if name.is_none() && color.is_none() && hidden.is_none() {
-        return Err("Give a `name`, a `color` or `hidden` to change.".to_string());
+    let group = args
+        .0
+        .get("group")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let code = args
+        .0
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if name.is_none() && color.is_none() && hidden.is_none() && group.is_none() && code.is_none() {
+        return Err(
+            "Give a `name`, a `group`, a `code`, a `color` or `hidden` to change.".to_string(),
+        );
     }
     edited(app, |job| {
         if let Some(name) = &name {
             job.rename_item(id, name)?;
+        }
+        if let Some(group) = &group {
+            job.set_item_group(id, group)?;
+        }
+        if let Some(code) = &code {
+            job.set_item_code(id, code)?;
         }
         if let Some(item) = job.item_mut(id) {
             if let Some(color) = color {
@@ -916,6 +965,8 @@ fn update_item(app: &mut App, args: &Args) -> Result<String, String> {
     Ok(json!({
         "item": id,
         "name": item.name,
+        "group": item.group,
+        "code": item.code,
         "color": format!("#{:02x}{:02x}{:02x}", item.color[0], item.color[1], item.color[2]),
         "hidden": item.hidden,
     })

@@ -1892,4 +1892,161 @@ mod job {
         assert!(Job::load(&file).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Groups: a column of the CSV where any item has one, and none where no item has. How
+    /// the list was filtered and grouped is kept in the takeoff file.
+    #[test]
+    fn groups_are_a_csv_column_and_the_list_layout_is_saved() {
+        use crate::job::{GroupBy, Kind, ListLayout, RegionKind};
+        let dir = std::env::temp_dir().join(format!("takeoff-groups-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut job = Job::new();
+        let sheet = job.add_sheet(&dir.join("E-1.pdf"), 0, "E-1");
+        job.set_scale(&[sheet], "1in=10ft").unwrap();
+        let lights = job.add_count("Light, type A");
+        job.toggle_mark(lights, sheet, [100.0, 100.0]).unwrap();
+        let emt = job.add_length("EMT");
+        let run = job
+            .add_run(emt, sheet, vec![vec![[0.0, 0.0], [72.0, 0.0]]], false)
+            .unwrap();
+        job.name_measurement(emt, run, "Feeder").unwrap();
+        let zone = RegionKind::Zone {
+            name: "Level 1".into(),
+        };
+        job.add_region(sheet, [0.0, 0.0, 300.0, 300.0], zone)
+            .unwrap();
+
+        // No groups: the tables as they always were.
+        let plain = job.csv();
+        assert!(plain.starts_with("item,type,drawing,"), "{plain}");
+        assert!(plain.contains("\nmeasurement,item,drawing,"), "{plain}");
+        assert!(plain.contains("\nzone,item,type,"), "{plain}");
+
+        // One item in a group: every table leads with the group, empty where an item has none.
+        job.set_item_group(lights, " Lighting ").unwrap();
+        assert_eq!(job.group_names(), ["Lighting"]);
+        let csv = job.csv();
+        assert!(csv.starts_with("group,item,type,drawing,"), "{csv}");
+        assert!(
+            csv.contains("\nLighting,\"Light, type A\",count,TOTAL,1,ea"),
+            "{csv}"
+        );
+        assert!(csv.contains("\n,EMT,length,TOTAL,10.00,ft"), "{csv}");
+        assert!(csv.contains("\ngroup,measurement,item,drawing,"), "{csv}");
+        assert!(csv.contains("\n,Feeder,EMT,E-1,10.00,ft"), "{csv}");
+        assert!(csv.contains("\ngroup,zone,item,type,"), "{csv}");
+        assert!(
+            csv.contains("\nLighting,Level 1,\"Light, type A\",count,1,ea"),
+            "{csv}"
+        );
+        // Every row of a table has as many columns as its heading.
+        for table in csv.split("\n\n") {
+            let mut rows = table.lines();
+            let columns = |row: &str| {
+                let mut quoted = false;
+                row.chars()
+                    .filter(|c| {
+                        quoted ^= *c == '"';
+                        *c == ',' && !quoted
+                    })
+                    .count()
+            };
+            let heading = columns(rows.next().unwrap());
+            for row in rows {
+                assert_eq!(columns(row), heading, "{row}");
+            }
+        }
+        job.set_item_group(lights, "").unwrap();
+        assert_eq!(job.csv(), plain);
+
+        // The list's layout: not written while it is plain, and read back as it was saved.
+        let file = dir.join("takeoff.json");
+        job.save(&file).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("\"list\""));
+        assert_eq!(Job::load(&file).unwrap().list, ListLayout::default());
+        job.set_item_group(lights, "Lighting").unwrap();
+        job.list = ListLayout {
+            filter: "light".into(),
+            kind: Some(Kind::Count),
+            on_sheet: true,
+            group_by: GroupBy::Group,
+        };
+        job.save(&file).unwrap();
+        let back = Job::load(&file).unwrap();
+        assert_eq!(back.list, job.list);
+        assert_eq!(back.item(lights).unwrap().group, "Lighting");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The list for Accubid: one row per item with what is bought, by zone where there are
+    /// zones, and saying what a missing scale leaves out.
+    #[test]
+    fn the_accubid_list_has_what_is_bought() {
+        use crate::job::RegionKind;
+        let mut job = Job::new();
+        let (one, two) = (
+            job.add_sheet(Path::new("/d/E-1.pdf"), 0, "E-1"),
+            job.add_sheet(Path::new("/d/E-2.pdf"), 0, "E-2"),
+        );
+        job.set_scale(&[one], "1in=10ft").unwrap();
+        let lights = job.add_count("Light, type A");
+        job.toggle_mark(lights, one, [100.0, 100.0]).unwrap();
+        job.toggle_mark(lights, one, [500.0, 100.0]).unwrap();
+        job.set_item_code(lights, " LT-A ").unwrap();
+        job.set_item_group(lights, "Lighting").unwrap();
+        let emt = job.add_length("3/4 in EMT");
+        job.add_run(emt, one, vec![vec![[0.0, 0.0], [72.0, 0.0]]], false)
+            .unwrap();
+        // A run on the sheet without a scale has no real length.
+        job.add_run(emt, two, vec![vec![[0.0, 0.0], [72.0, 0.0]]], false)
+            .unwrap();
+        let wire = job.add_length("#12 THHN");
+        job.add_run(wire, one, vec![vec![[0.0, 0.0], [72.0, 0.0]]], false)
+            .unwrap();
+        if let Some(ItemKind::Length(l)) = job.item_mut(wire).map(|i| &mut i.kind) {
+            l.multiplier = 3.0;
+            l.waste = 10.0;
+        }
+        let slab = job.add_area("Slab");
+        let rect = Outline::Rect {
+            rect: [0.0, 0.0, 72.0, 144.0],
+        };
+        job.add_shape(slab, one, rect, None).unwrap();
+        let unused = job.add_count("Unused");
+
+        let csv = job.accubid_csv();
+        let rows: Vec<&str> = csv.lines().collect();
+        assert_eq!(rows[0], "Item,Qty,Unit,Part,Location,Group,Note");
+        assert_eq!(rows[1], "\"Light, type A\",2,ea,LT-A,,Lighting,");
+        assert_eq!(
+            rows[2],
+            "3/4 in EMT,10.00,ft,,,,1 on sheets without a scale are NOT included"
+        );
+        assert_eq!(
+            rows[3],
+            "#12 THHN,33.00,ft,,,,\"length to order: with conductors, drops and waste\""
+        );
+        assert_eq!(rows[4], "Slab,200.00,sq ft,,,,");
+        // Nothing counted, nothing to import.
+        assert_eq!(rows.len(), 5, "{csv}");
+        assert!(job.item(unused).is_some());
+
+        // With zones each item is a row per zone, and the rows add up to the item's total.
+        let zone = RegionKind::Zone {
+            name: "East".into(),
+        };
+        job.add_region(one, [300.0, 0.0, 700.0, 300.0], zone)
+            .unwrap();
+        job.set_sheet_zone(one, "Level 1").unwrap();
+        let csv = job.accubid_csv();
+        assert!(
+            csv.contains("\n\"Light, type A\",1,ea,LT-A,Level 1,Lighting,\n"),
+            "{csv}"
+        );
+        assert!(
+            csv.contains("\n\"Light, type A\",1,ea,LT-A,East,Lighting,\n"),
+            "{csv}"
+        );
+        assert!(csv.contains("\n#12 THHN,33.00,ft,,Level 1,,"), "{csv}");
+    }
 }

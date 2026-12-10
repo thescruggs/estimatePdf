@@ -15,6 +15,10 @@ worse than a blank.
 Call `quantities` (CSV, the same as StubUp's Export CSV). If the StubUp tools are missing or
 StubUp is not open, tell the user to open StubUp and choose **Claude → Connect Claude Code**.
 
+The tables are read by their headings, not by column position: where items are in groups
+(Lighting, Power) every table has a `group` column first, and an estimate laid out by group
+should follow it.
+
 Use these rows:
 
 - `count` rows, `TOTAL`: each.

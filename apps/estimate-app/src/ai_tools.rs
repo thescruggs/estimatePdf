@@ -517,6 +517,8 @@ pub(crate) fn get_takeoff(app: &App) -> Reply {
                 "id": i.id,
                 "name": i.name,
                 "kind": i.what(),
+                "group": i.group,
+                "code": i.code,
                 "color": format!("#{:02x}{:02x}{:02x}", i.color[0], i.color[1], i.color[2]),
                 "hidden": i.hidden,
             });
