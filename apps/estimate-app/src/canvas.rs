@@ -102,6 +102,8 @@ pub struct View {
     lens_since: Option<f64>,
     /// The key is held for a shortcut (another key came with it), not for the magnifier.
     lens_quiet: bool,
+    /// The magnifier is shown clear of the finger or pencil that holds it up, not under it.
+    lens_lifted: bool,
 }
 
 impl Default for View {
@@ -120,6 +122,7 @@ impl Default for View {
             lens_power: LENS_POWER,
             lens_since: None,
             lens_quiet: false,
+            lens_lifted: false,
         }
     }
 }
@@ -473,8 +476,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     } else {
         ui.ctx().request_repaint_after_secs(LENS_WAIT as f32);
     }
+    // Fingers and a pencil: who draws, what two fingers do, and the magnifier under a touch
+    // that rests.
+    let touch = if app.platform.touch && app.dialog.is_none() {
+        let at = ui.input(|i| i.pointer.latest_pos());
+        // A box is dragged out with these, so a touch that rests is the start of one.
+        let rests = !matches!(app.tool, Tool::Symbol | Tool::Region);
+        app.touch.frame(ui, app.view.pressed, at, rests)
+    } else {
+        crate::touch::Frame::default()
+    };
+    app.view.lens_lifted = touch.loupe.is_some();
+    if touch.loupe.is_some() {
+        app.view.lens = touch.loupe;
+    }
+    if let Some((centre, moved, spread)) = touch.two {
+        app.view.offset += moved;
+        app.view.zoom_about(centre, spread);
+    }
     let lens = app.view.lens;
-    if hovered {
+    if hovered && touch.two.is_none() {
         // Shift turns the wheel sideways, so with the magnifier up either way counts.
         let (scroll, pinch, pos) = ui.input(|i| {
             let d = i.smooth_scroll_delta;
@@ -496,7 +517,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let space = app.keys.held(Action::Pan, ui);
     let panning = resp.dragged_by(PointerButton::Middle)
         || resp.dragged_by(PointerButton::Secondary)
-        || (resp.dragged_by(PointerButton::Primary) && (app.tool == Tool::Select || space));
+        || (resp.dragged_by(PointerButton::Primary)
+            && (app.tool == Tool::Select || space || touch.finger_pan));
+    // Two fingers have moved the sheet already, and a touch holding the magnifier up aims.
+    let panning = panning && touch.two.is_none() && touch.loupe.is_none();
     if panning {
         app.view.offset += resp.drag_delta();
     }
@@ -512,14 +536,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ---- pointer ----
-    let pointer = if hovered {
+    let pointer = if hovered && !touch.tools_off {
         ui.input(|i| i.pointer.latest_pos())
     } else {
         None
     };
-    let snapping =
-        matches!(app.tool, Tool::Measure | Tool::Calibrate) && !app.keys.held(Action::NoSnap, ui);
-    let square_held = app.keys.held(Action::Square, ui);
+    let snapping = matches!(app.tool, Tool::Measure | Tool::Calibrate)
+        && !app.keys.held(Action::NoSnap, ui)
+        && !app.sticky_no_snap;
+    let square_held = app.keys.held(Action::Square, ui) || app.sticky_square;
     // With the magnifier up the pointer is aimed in what it shows, so how near counts as
     // "on" a point or a line is measured there: points can be set as close as they look.
     let fine = app.view.aim();
@@ -550,10 +575,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ---- tools ----
-    let click = resp
-        .clicked()
-        .then(|| resp.interact_pointer_pos())
-        .flatten();
+    if touch.tools_off {
+        // Fingers are moving the sheet: what a first finger began is not carried through.
+        if app.view.drag_from.take().is_some() && app.tool == Tool::Measure {
+            app.measure.clear();
+        }
+        app.moving = None;
+        return;
+    }
+    // A click, or a touch lifted with the magnifier up: it was aiming, however far it went.
+    let click = touch.lifted.or_else(|| {
+        resp.clicked()
+            .then(|| resp.interact_pointer_pos())
+            .flatten()
+    });
     match app.tool {
         Tool::Select => {
             if let Some(pos) = click {
@@ -804,6 +839,32 @@ fn paint_page(
     }
 }
 
+/// Where the magnifier goes when a finger or pencil holds it up: clear of the hand, above the
+/// touch where there is room, else beside it or below, and within the sheet's part of the
+/// window.
+fn lifted(at: Pos2, canvas: egui::Rect) -> Pos2 {
+    let half = LENS_SIDE / 2.0 + 4.0;
+    let away = LENS_SIDE / 2.0 + 44.0;
+    let room = canvas.shrink(half);
+    let within = |p: Pos2| {
+        pos2(
+            p.x.clamp(room.left(), room.right().max(room.left())),
+            p.y.clamp(room.top(), room.bottom().max(room.top())),
+        )
+    };
+    [
+        vec2(0.0, -away),
+        vec2(-away, 0.0),
+        vec2(away, 0.0),
+        vec2(0.0, away),
+    ]
+    .into_iter()
+    .map(|by| at + by)
+    .find(|p| room.contains(*p))
+    // Nowhere clear of it (a small window): as far above as it will go.
+    .unwrap_or_else(|| within(at + vec2(0.0, -away)))
+}
+
 /// The magnifier: what is around the pointer, sheet and takeoff alike, drawn larger in a
 /// frame centred on it. The point under the pointer stays under it.
 fn magnify(
@@ -815,7 +876,14 @@ fn magnify(
     at: Pos2,
 ) {
     let ppp = ui.ctx().pixels_per_point();
-    let frame = egui::Rect::from_center_size(at, Vec2::splat(LENS_SIDE));
+    // Under the pointer, or clear of the finger that holds it up: above it where there is
+    // room, below it where there is not, and within the sheet's part of the window.
+    let centre = if app.view.lens_lifted {
+        lifted(at, app.view.rect)
+    } else {
+        at
+    };
+    let frame = egui::Rect::from_center_size(centre, Vec2::splat(LENS_SIDE));
     let frame = egui::Rect::from_min_max(
         ((frame.min.to_vec2() * ppp).round() / ppp).to_pos2(),
         ((frame.max.to_vec2() * ppp).round() / ppp).to_pos2(),
@@ -825,12 +893,25 @@ fn magnify(
     // Everything is placed by the view, so the view is the magnifier's while it is drawn.
     let (zoom, offset) = (app.view.zoom, app.view.offset);
     app.view.zoom_about(at, app.view.lens_power);
+    app.view.offset += centre - at;
     paint_page(app, &inside, frame, size, ppp, true);
     overlays(app, &inside, sheet);
     let power = app.view.zoom / zoom;
     app.view.zoom = zoom;
     app.view.offset = offset;
     let dark = ui.visuals().dark_mode;
+    if app.view.lens_lifted {
+        // The point that is aimed at, since the fingertip is not there to show it.
+        let stroke = Stroke::new(1.0, accent(dark));
+        for (a, b) in [
+            (vec2(-14.0, 0.0), vec2(-4.0, 0.0)),
+            (vec2(4.0, 0.0), vec2(14.0, 0.0)),
+            (vec2(0.0, -14.0), vec2(0.0, -4.0)),
+            (vec2(0.0, 4.0), vec2(0.0, 14.0)),
+        ] {
+            inside.line_segment([frame.center() + a, frame.center() + b], stroke);
+        }
+    }
     painter.rect_stroke(
         frame.expand(1.5),
         2.0,

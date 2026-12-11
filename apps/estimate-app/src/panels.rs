@@ -149,6 +149,27 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// What a keyboard's held keys and Delete do, as buttons: on a screen that is touched.
+fn touch_bar(app: &mut App, ui: &mut egui::Ui) {
+    if matches!(app.tool, Tool::Measure | Tool::Calibrate) {
+        ui.separator();
+        if app.tool == Tool::Measure {
+            ui.toggle_value(&mut app.sticky_square, "Square")
+                .on_hover_text("Keep measured lines straight across or straight up");
+        }
+        ui.toggle_value(&mut app.sticky_no_snap, "No snap")
+            .on_hover_text("Place points exactly where touched, not on the nearest line end");
+    }
+    if (app.selected.is_some() || app.selected_region.is_some())
+        && ui
+            .button("Delete")
+            .on_hover_text("Remove the selected measurement or region")
+            .clicked()
+    {
+        app.delete_selected();
+    }
+}
+
 /// The settings window: the dark sheet, and the key for each thing done from the keyboard.
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     if !app.settings_open {
@@ -198,6 +219,22 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                 .changed()
             {
                 app.set_dark(dark);
+            }
+            if app.platform.touch {
+                ui.separator();
+                ui.label(RichText::new("Pencil and fingers").strong());
+                for mode in crate::touch::PencilMode::ALL {
+                    ui.radio_value(&mut app.touch.mode, mode, mode.label());
+                }
+                ui.label(
+                    RichText::new(
+                        "When the pencil draws, one finger moves the sheet. Two fingers always \
+                         move and zoom it. Rest a touch on the sheet to magnify under it, then \
+                         slide to aim and lift to place.",
+                    )
+                    .small()
+                    .weak(),
+                );
             }
             ui.separator();
             ui.label(RichText::new("Keys").strong());
@@ -328,48 +365,58 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
     tracked(app, ui, top_panel);
 }
 
+/// Adding, opening, saving and exporting: buttons along the toolbar, or under one File menu
+/// where room is short.
+fn file_buttons(app: &mut App, ui: &mut egui::Ui) {
+    if ui.button("Add drawings…").clicked() {
+        files::ask(app, Ask::AddDrawings);
+    }
+    if ui.button("Open takeoff…").clicked() {
+        files::ask(app, Ask::OpenTakeoff);
+    }
+    if ui
+        .button("Save")
+        .on_hover_text(format!("Save the takeoff{}", app.keys.hint(Action::Save)))
+        .clicked()
+    {
+        files::save(app, Then::Nothing);
+    }
+    if ui.button("Save as…").clicked() {
+        files::ask(app, Ask::SaveTakeoff(Then::Nothing));
+    }
+    ui.menu_button("Export CSV", |ui| {
+        if ui
+            .button("Quantities…")
+            .on_hover_text("Every item by sheet with totals, named measurements and quantities by zone, for a spreadsheet")
+            .clicked()
+        {
+            files::ask(app, Ask::ExportCsv);
+        }
+        if ui
+            .button("For Accubid…")
+            .on_hover_text("A flat list to import into Accubid: one row per item (and zone) with Item, Qty, Unit, Part, Location, Group and Note. Accubid's import asks which column is which. Part is the code you give an item in its details.")
+            .clicked()
+        {
+            files::ask(app, Ask::ExportAccubid);
+        }
+    });
+    if ui
+        .button("Export marked PDF…")
+        .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
+        .clicked()
+    {
+        files::ask(app, Ask::ExportMarked);
+    }
+}
+
 fn top_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::top("toolbar").show(ui, |ui| {
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Add drawings…").clicked() {
-                files::ask(app, Ask::AddDrawings);
-            }
-            if ui.button("Open takeoff…").clicked() {
-                files::ask(app, Ask::OpenTakeoff);
-            }
-            if ui
-                .button("Save")
-                .on_hover_text(format!("Save the takeoff{}", app.keys.hint(Action::Save)))
-                .clicked()
-            {
-                files::save(app, Then::Nothing);
-            }
-            if ui.button("Save as…").clicked() {
-                files::ask(app, Ask::SaveTakeoff(Then::Nothing));
-            }
-            ui.menu_button("Export CSV", |ui| {
-                if ui
-                    .button("Quantities…")
-                    .on_hover_text("Every item by sheet with totals, named measurements and quantities by zone, for a spreadsheet")
-                    .clicked()
-                {
-                    files::ask(app, Ask::ExportCsv);
-                }
-                if ui
-                    .button("For Accubid…")
-                    .on_hover_text("A flat list to import into Accubid: one row per item (and zone) with Item, Qty, Unit, Part, Location, Group and Note. Accubid's import asks which column is which. Part is the code you give an item in its details.")
-                    .clicked()
-                {
-                    files::ask(app, Ask::ExportAccubid);
-                }
-            });
-            if ui
-                .button("Export marked PDF…")
-                .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
-                .clicked()
-            {
-                files::ask(app, Ask::ExportMarked);
+            if app.platform.touch {
+                ui.menu_button("File", |ui| file_buttons(app, ui));
+            } else {
+                file_buttons(app, ui);
             }
             ui.separator();
             if ui
@@ -395,7 +442,9 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 app.view.fit();
             }
             let mut dark = app.dark;
-            if ui
+            // On a tablet it is in Settings, to leave the toolbar room.
+            if !app.platform.touch
+                && ui
                 .checkbox(&mut dark, "Dark sheet")
                 .on_hover_text(format!("Show the drawing as light lines on a dark background{}. Colours keep their hue. Only the view changes, not the PDF.", app.keys.hint(Action::Dark)))
                 .changed()
@@ -419,6 +468,13 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 app.ai.open = !app.ai.open;
                 // The sheet has more or less room now.
                 app.view.fit();
+            }
+            if app.platform.touch {
+                // Room for the sheet where the screen is small.
+                ui.toggle_value(&mut app.show_sheets, "Sheets")
+                    .on_hover_text("Show or put away the list of sheets");
+                ui.toggle_value(&mut app.show_list, "List")
+                    .on_hover_text("Show or put away the takeoff list");
             }
             if app.revised() {
                 ui.separator();
@@ -465,6 +521,13 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 if ui.button("Cancel").on_hover_text("Discard this run (Esc)").clicked() {
                     app.measure.clear();
                 }
+                // What Backspace does, where there is no keyboard.
+                if app.platform.touch && ui.button("Undo point").clicked() {
+                    app.measure.pop();
+                }
+            }
+            if app.platform.touch {
+                touch_bar(app, ui);
             }
             if app.tool == Tool::Trace {
                 ui.checkbox(&mut app.trace_whole_style, "Whole line style on the sheet");
@@ -690,6 +753,9 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
 }
 
 pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
+    if !app.show_sheets {
+        return;
+    }
     egui::Panel::left("sheets")
         .default_size(190.0)
         .show(ui, |ui| {
@@ -830,6 +896,9 @@ enum Act {
 }
 
 pub fn items(app: &mut App, ui: &mut egui::Ui) {
+    if !app.show_list {
+        return;
+    }
     if !app.list.popped || !app.platform.popout {
         egui::Panel::right("items")
             .default_size(300.0)

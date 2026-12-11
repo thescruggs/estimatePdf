@@ -109,10 +109,13 @@ pub fn ask(app: &mut App, ask: Ask) {
                 app.say(format!("Can't use {}: {e}", folder.display()));
                 return;
             }
-            // Start where the takeoff is, when it is in the folder.
+            // Start where the takeoff is, or beside its first drawing, when that is in the
+            // folder.
+            let drawing = app.job.sheets.first().map(|s| s.file.as_path());
             let dir = app
                 .job_path
                 .as_deref()
+                .or(drawing)
                 .and_then(Path::parent)
                 .filter(|d| d.starts_with(&folder) && d.is_dir())
                 .map_or(folder, Path::to_path_buf);
@@ -338,7 +341,7 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                         }
                         for folder in folders {
                             if ui
-                                .selectable_label(false, format!("📁  {}", file_name(folder)))
+                                .selectable_label(false, format!("{}  ›", file_name(folder)))
                                 .clicked()
                             {
                                 b.dir = folder.clone();

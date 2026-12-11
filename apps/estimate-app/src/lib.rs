@@ -11,6 +11,7 @@ mod canvas;
 pub mod files;
 pub mod keys;
 mod panels;
+pub mod touch;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -703,6 +704,8 @@ const UNDO_LIMIT: usize = 100;
 pub const DARK_KEY: &str = "dark-sheet";
 /// The name the chosen keys are remembered under between runs.
 pub const KEYS_KEY: &str = "keys";
+/// The name the choice of who draws (pencil or fingers) is remembered under.
+pub const PENCIL_KEY: &str = "pencil";
 
 pub struct App {
     pub job: Job,
@@ -813,6 +816,15 @@ pub struct App {
     pub platform: Platform,
     /// The app's own file browser, when it is open on a question.
     pub browser: Option<files::Browser>,
+    /// What is touching the screen.
+    pub touch: touch::Touch,
+    /// Lines are kept square, and snapping is off, without a key held: buttons where there
+    /// is no keyboard.
+    pub sticky_square: bool,
+    pub sticky_no_snap: bool,
+    /// The lists at the sides are shown (they can be put away where room is short).
+    pub show_sheets: bool,
+    pub show_list: bool,
 }
 
 /// What the computer the window is on is like. A desktop to begin with.
@@ -968,6 +980,11 @@ impl App {
             ctx: None,
             platform: Platform::desktop(),
             browser: None,
+            touch: touch::Touch::default(),
+            sticky_square: false,
+            sticky_no_snap: false,
+            show_sheets: true,
+            show_list: true,
         }
     }
 
@@ -981,15 +998,39 @@ impl App {
         if let Some(keys) = storage.get_string(KEYS_KEY) {
             self.keys = keys::Keys::from_text(&keys);
         }
+        if let Some(mode) = storage.get_string(PENCIL_KEY) {
+            self.touch.mode = touch::PencilMode::from_text(&mode);
+        }
     }
 
     pub fn set_context(&mut self, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
         // Small text carries the caveats (what a dialog does, the privacy note, a sheet's
         // scale), so it is kept readable rather than egui's 9 point default.
+        let touch = self.platform.touch;
         ctx.all_styles_mut(|s| {
             s.text_styles
                 .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+            if touch {
+                // Sized for a fingertip: larger text, and buttons with room around them.
+                for (style, size) in [
+                    (egui::TextStyle::Small, 12.5),
+                    (egui::TextStyle::Body, 15.0),
+                    (egui::TextStyle::Button, 15.0),
+                    (egui::TextStyle::Monospace, 14.0),
+                    (egui::TextStyle::Heading, 20.0),
+                ] {
+                    s.text_styles
+                        .insert(style, egui::FontId::proportional(size));
+                }
+                s.spacing.button_padding = egui::vec2(10.0, 7.0);
+                s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+                s.spacing.interact_size = egui::vec2(44.0, 34.0);
+                s.spacing.icon_width = 22.0;
+                s.spacing.icon_width_inner = 12.0;
+                s.spacing.scroll.bar_width = 12.0;
+                s.spacing.menu_margin = egui::Margin::same(8);
+            }
         });
     }
 
@@ -3290,6 +3331,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(DARK_KEY, self.dark.to_string());
         storage.set_string(KEYS_KEY, self.keys.to_text());
+        storage.set_string(PENCIL_KEY, self.touch.mode.to_text().to_string());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
