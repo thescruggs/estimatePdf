@@ -494,6 +494,14 @@ next time you start.
 A tool key does nothing while a run, polygon or calibration is half drawn, so a stray key can't
 throw the points away: finish with Enter or cancel with Esc first.
 
+## iPad
+
+An iPad version is being built as a separate app, `stubup-ipad`: touch and Apple Pencil, a
+magnifier under a resting touch, files in the app's own folder, and the takeoff saved by
+itself. It is written and tested on Linux and type-checks for the iPad, but has not yet been
+built or run on one. What it does, how to try it in a desktop window, and how to build it on
+a Mac are in [apps/stubup-ipad/README.md](apps/stubup-ipad/README.md).
+
 ## Command line
 
 `estimate` (`estimate.exe` on Windows) runs the engine without the window. It is useful for
@@ -572,6 +580,7 @@ bring `licenses/THIRD-PARTY-CRATES.txt` and the notice up to date before packagi
 | `crates/takeoff` | The engine. No UI. Page → styled segments and text, symbol matching, run lengths, scales, zones, revision compare, PDF markup, SVG overlay. |
 | `apps/estimate-app` | `estimate-app`, the takeoff viewer: count, correct by hand, set scales, measure. `src/ai.rs` serves the takeoff to Claude Code as MCP tools; `src/ai_tools.rs`, `src/ai_read.rs` and `src/ai_job.rs` are the tools. |
 | `apps/estimate-cli` | `estimate`, a command line over the engine, for testing on real drawings. |
+| `apps/stubup-ipad` | StubUp for iPad: the same window set up for touch and Apple Pencil, with its files in its own folder. Not yet built on a Mac; see its [README](apps/stubup-ipad/README.md). |
 | `plugin/` | The Claude Code plugin: skills for takeoffs and estimates. `.claude-plugin/marketplace.json` lets Claude Code install it from this repository. |
 | `samples/` | Drawings to test with. Git-ignored: work sets are confidential and web samples aren't ours to redistribute. |
 
