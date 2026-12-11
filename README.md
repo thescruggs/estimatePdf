@@ -10,7 +10,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.12. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.13. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -50,7 +50,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.12-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.13-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -59,15 +59,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\StubUp\takeoff-0.1.0-alpha.12-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.13-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.12-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.12-linux-x64
+tar -xzf takeoff-0.1.0-alpha.13-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.13-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
@@ -90,6 +90,10 @@ every PDF becomes a sheet in the list on the left; click a sheet to show it.
 
 - **Zoom:** scroll the mouse wheel. **Fit** shows the whole sheet.
 - **Pan:** drag with the middle or right mouse button, or hold Space and drag.
+- **Magnify:** hold Ctrl, and what is under the pointer is shown three times larger in a frame
+  that follows it, measurements and counts included. Scroll while holding it to magnify more
+  or less. Let go and it is gone; the view itself doesn't change, and clicks land where the
+  pointer is, so it helps to place a point exactly.
 - **Dark sheet:** tick it in the toolbar to show drawings as light lines on a dark background.
   Colours keep their hue (a red line stays red). Only the view changes, never the PDF, and the
   choice is remembered the next time you start.
@@ -467,6 +471,7 @@ Single keys work when no text field has the cursor. Choose **Keys** in the toolb
 | `D` | Dark sheet |
 | `H` | Hide or show the selected item |
 | `Space` + drag | Pan |
+| Hold `Ctrl` | Magnify what is under the pointer; scroll to magnify more or less |
 | `Enter` | Finish a run or polygon |
 | `Backspace` | Undo the last point |
 | `Esc` | Cancel what is being drawn, then deselect, then back to Select |

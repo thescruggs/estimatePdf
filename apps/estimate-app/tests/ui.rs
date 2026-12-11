@@ -603,6 +603,68 @@ fn parts_drawn_on_two_sheets_are_found_from_the_column_lines() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Holding Ctrl holds a magnifier up under the pointer; a shortcut does not.
+#[test]
+fn ctrl_holds_up_a_magnifier() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ui-lens-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("E-101.pdf");
+    std::fs::write(&pdf, drawing()).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&[pdf]);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    // Over the third symbol.
+    let at = screen(&h, [256.0, 76.0]);
+    h.hover_at(at);
+    h.run_steps(2);
+    assert!(!h.state().view.magnifying());
+
+    // Held: the magnifier comes up, and what is under it is rendered for it.
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+    settle(&mut h, "the magnifier", |a| a.view.magnifying());
+    settle(&mut h, "its render", |a| a.view.lens_sharp());
+    shot(&mut h, "magnifier");
+    // The view is as it was, and scrolling sets the magnifier, not the view.
+    let (zoom, power) = (h.state().view.zoom, h.state().view.lens_power);
+    h.event(egui::Event::Zoom(1.5));
+    h.run_steps(2);
+    assert_eq!(h.state().view.zoom, zoom);
+    assert!(h.state().view.lens_power > power);
+    // It follows the pointer.
+    h.hover_at(at + egui::vec2(-300.0, 320.0));
+    settle(&mut h, "its render there", |a| a.view.lens_sharp());
+
+    // A key with Ctrl is a shortcut: the magnifier goes, and stays away until Ctrl is let go.
+    h.event(egui::Event::Key {
+        key: egui::Key::Y,
+        pressed: true,
+        modifiers: egui::Modifiers::CTRL,
+        repeat: false,
+        physical_key: None,
+    });
+    h.run_steps(2);
+    assert!(!h.state().view.magnifying());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    h.run_steps(2);
+    assert!(!h.state().view.magnifying());
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+    settle(&mut h, "the magnifier again", |a| a.view.magnifying());
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    assert!(!h.state().view.magnifying());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Zoomed in, the sheet is drawn sharply from tiles that stay while it is panned.
 #[test]
 fn sharp_tiles_are_kept_while_panning() {

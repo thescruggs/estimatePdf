@@ -318,6 +318,7 @@ View\n\
   D  Dark sheet\n\
   H  Hide or show the selected item\n\
   Space + drag  Pan\n\
+  Hold Ctrl  Magnify under the pointer (scroll for more or less)\n\
 Drawing\n\
   Enter  Finish a run or polygon\n\
   Backspace  Undo the last point\n\
@@ -573,6 +574,8 @@ struct Doc {
     /// Renderers for the sharp tiles of the sheet on screen, one thread each; started when the
     /// first tile is wanted and let go when another drawing is shown.
     lanes: Vec<Lane>,
+    /// The renderer for what is under the magnifier, started when it is first held up.
+    lens: Option<RenderPool>,
 }
 
 /// One tile renderer and the tile it is busy with: (level tag, column, row).
@@ -1151,6 +1154,7 @@ impl App {
                     pool,
                     bytes,
                     lanes: Vec::new(),
+                    lens: None,
                 },
             );
         }

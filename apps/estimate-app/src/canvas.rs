@@ -29,6 +29,16 @@ const TILE_LIMIT: usize = 27;
 /// Tiles taken in per frame, so a burst of finished ones doesn't make a frame late.
 const TILES_PER_FRAME: usize = 3;
 
+/// The side of the magnifier held up with Ctrl, in screen points.
+const LENS_SIDE: f32 = 280.0;
+/// How far the magnifier enlarges to begin with, and the least and most it can be set to.
+const LENS_POWER: f32 = 3.0;
+const LENS_RANGE: (f32, f32) = (1.5, 12.0);
+/// How long Ctrl is held before the magnifier shows, so Ctrl+S or Ctrl+Z doesn't flash it.
+const LENS_WAIT: f64 = 0.12;
+/// The tag of the magnifier's render requests.
+const LENS_TAG: u64 = u64::MAX;
+
 /// The sheet rendered sharply at one zoom, as a grid of tiles kept while the view moves.
 struct Level {
     /// The tag of this level's render requests.
@@ -56,6 +66,12 @@ struct Raster {
     zoom_seen: Option<f32>,
     zoomed_at: f64,
     error: Option<String>,
+    /// What is under the magnifier, rendered for it: the part of the page (page points) and its
+    /// pixels per point.
+    lens: Option<(TextureHandle, egui::Rect, f32)>,
+    /// What the magnifier's renderer was last asked for, and whether it is still at it.
+    lens_asked: Option<(egui::Rect, f32)>,
+    lens_pending: bool,
 }
 
 /// How the current sheet is placed on screen.
@@ -75,6 +91,14 @@ pub struct View {
     pub hover: Option<Snap>,
     /// A mouse button is held down on the sheet (panning, drawing).
     pub pressed: bool,
+    /// Where the magnifier is held up (Ctrl), on screen.
+    lens: Option<Pos2>,
+    /// How many times the magnifier enlarges what is on screen.
+    pub lens_power: f32,
+    /// Since when Ctrl has been held over the sheet.
+    lens_since: Option<f64>,
+    /// Ctrl is held for a shortcut (another key came with it), not for the magnifier.
+    lens_quiet: bool,
 }
 
 impl Default for View {
@@ -89,6 +113,10 @@ impl Default for View {
             drag_from: None,
             hover: None,
             pressed: false,
+            lens: None,
+            lens_power: LENS_POWER,
+            lens_since: None,
+            lens_quiet: false,
         }
     }
 }
@@ -139,6 +167,16 @@ impl View {
     /// Whether the visible part has been rendered at the current zoom.
     pub fn sharp(&self) -> bool {
         self.raster.sharp
+    }
+
+    /// Whether the magnifier is held up.
+    pub fn magnifying(&self) -> bool {
+        self.lens.is_some()
+    }
+
+    /// Whether the magnifier shows a render made for it.
+    pub fn lens_sharp(&self) -> bool {
+        self.lens.is_some() && self.raster.lens.is_some() && !self.raster.lens_pending
     }
 
     /// How many sharp tiles are held, and whether more are being rendered.
@@ -394,6 +432,36 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- pan and zoom ----
     let hovered = ui.rect_contains_pointer(rect);
+    let mods = ui.input(|i| i.modifiers);
+    // Ctrl held on its own holds a magnifier up under the pointer. A key pressed with it makes
+    // it a shortcut instead, until Ctrl is let go.
+    let shortcut = ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+            )
+        })
+    });
+    if !mods.ctrl {
+        app.view.lens_quiet = false;
+    } else if shortcut {
+        app.view.lens_quiet = true;
+    }
+    let now = ui.input(|i| i.time);
+    let held = mods.ctrl && !app.view.lens_quiet && hovered && app.dialog.is_none();
+    app.view.lens = None;
+    if !held {
+        app.view.lens_since = None;
+    } else if now - *app.view.lens_since.get_or_insert(now) >= LENS_WAIT {
+        app.view.lens = ui.input(|i| i.pointer.latest_pos());
+    } else {
+        ui.ctx().request_repaint_after_secs(LENS_WAIT as f32);
+    }
+    let lens = app.view.lens;
     if hovered {
         let (scroll, pinch, pos) = ui.input(|i| {
             (
@@ -403,9 +471,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             )
         });
         let factor = pinch * (scroll * 0.004).exp();
-        if (factor - 1.0).abs() > 1e-4
-            && let Some(pos) = pos
-        {
+        if (factor - 1.0).abs() <= 1e-4 || !factor.is_finite() {
+        } else if lens.is_some() {
+            // With the magnifier up, scrolling sets how far it enlarges.
+            app.view.lens_power = (app.view.lens_power * factor).clamp(LENS_RANGE.0, LENS_RANGE.1);
+        } else if let Some(pos) = pos {
             app.view.zoom_about(pos, factor);
         }
     }
@@ -418,44 +488,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ---- the page ----
-    raster(app, ui, sheet, size);
-    let page_rect = egui::Rect::from_min_size(rect.min + app.view.offset, size * app.view.zoom);
-    let paper = if app.dark {
-        Color32::from_gray(DARK_PAPER)
-    } else {
-        Color32::WHITE
-    };
-    painter.rect_filled(page_rect, 0.0, paper);
-    let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    if let Some(tex) = &app.view.raster.base {
-        painter.image(tex.id(), page_rect, uv, Color32::WHITE);
-    } else if let Some(e) = &app.view.raster.error {
-        message(&painter, rect, &format!("Couldn't draw this sheet: {e}"));
-    }
-    // Sharp tiles over it. At their own zoom they are set on whole pixels, so they show exactly
-    // as rendered and meet without a seam.
+    raster(app, ui, sheet, size, lens);
     let ppp = ui.ctx().pixels_per_point();
-    let whole = ((page_rect.min.to_vec2() * ppp).round() / ppp).to_pos2();
-    for level in [&app.view.raster.stale, &app.view.raster.level]
-        .into_iter()
-        .flatten()
+    paint_page(app, &painter, rect, size, ppp, false);
+    if app.view.raster.base.is_none()
+        && let Some(e) = &app.view.raster.error
     {
-        let scale = app.view.zoom * ppp;
-        let exact = (level.scale - scale).abs() <= level.scale * 1e-5;
-        let origin = if exact { whole } else { page_rect.min };
-        for (tex, part) in level.tiles.values() {
-            let on_screen = egui::Rect::from_min_max(
-                origin + part.min.to_vec2() * app.view.zoom,
-                origin + part.max.to_vec2() * app.view.zoom,
-            );
-            if on_screen.intersects(rect) {
-                painter.image(tex.id(), on_screen, uv, Color32::WHITE);
-            }
-        }
+        message(&painter, rect, &format!("Couldn't draw this sheet: {e}"));
     }
 
     // ---- pointer ----
-    let mods = ui.input(|i| i.modifiers);
     let pointer = if hovered {
         ui.input(|i| i.pointer.latest_pos())
     } else {
@@ -484,6 +526,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     overlays(app, &painter, sheet);
+    if let Some(at) = lens {
+        magnify(app, ui, &painter, sheet, size, at);
+    }
 
     // ---- tools ----
     let click = resp
@@ -687,8 +732,106 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// Ask the renderer for what the view needs and take in what it has finished.
-fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
+/// The sheet as rendered so far, placed by the view: the paper, the whole-page render, and
+/// the sharp tiles over it (and, in the magnifier, the render made for it). Only what
+/// touches `seen` is drawn.
+fn paint_page(
+    app: &App,
+    painter: &egui::Painter,
+    seen: egui::Rect,
+    size: Vec2,
+    ppp: f32,
+    lens: bool,
+) {
+    let view = &app.view;
+    let page_rect = egui::Rect::from_min_size(view.rect.min + view.offset, size * view.zoom);
+    let paper = if app.dark {
+        Color32::from_gray(DARK_PAPER)
+    } else {
+        Color32::WHITE
+    };
+    painter.rect_filled(page_rect, 0.0, paper);
+    let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    if let Some(tex) = &view.raster.base {
+        painter.image(tex.id(), page_rect, uv, Color32::WHITE);
+    }
+    // At their own zoom the sharp parts are set on whole pixels, so they show exactly as
+    // rendered and meet without a seam.
+    let whole = ((page_rect.min.to_vec2() * ppp).round() / ppp).to_pos2();
+    let scale = view.zoom * ppp;
+    let tiles = [&view.raster.stale, &view.raster.level]
+        .into_iter()
+        .flatten()
+        .flat_map(|l| l.tiles.values().map(|(tex, part)| (tex, part, l.scale)));
+    let patch = view
+        .raster
+        .lens
+        .as_ref()
+        .filter(|_| lens)
+        .map(|(tex, part, s)| (tex, part, *s));
+    for (tex, part, s) in tiles.chain(patch) {
+        let exact = (s - scale).abs() <= s * 1e-5;
+        let origin = if exact { whole } else { page_rect.min };
+        let on_screen = egui::Rect::from_min_max(
+            origin + part.min.to_vec2() * view.zoom,
+            origin + part.max.to_vec2() * view.zoom,
+        );
+        if on_screen.intersects(seen) {
+            painter.image(tex.id(), on_screen, uv, Color32::WHITE);
+        }
+    }
+}
+
+/// The magnifier: what is around the pointer, sheet and takeoff alike, drawn larger in a
+/// frame centred on it. The point under the pointer stays under it.
+fn magnify(
+    app: &mut App,
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    sheet: u64,
+    size: Vec2,
+    at: Pos2,
+) {
+    let ppp = ui.ctx().pixels_per_point();
+    let frame = egui::Rect::from_center_size(at, Vec2::splat(LENS_SIDE));
+    let frame = egui::Rect::from_min_max(
+        ((frame.min.to_vec2() * ppp).round() / ppp).to_pos2(),
+        ((frame.max.to_vec2() * ppp).round() / ppp).to_pos2(),
+    );
+    let inside = painter.with_clip_rect(frame.intersect(app.view.rect));
+    inside.rect_filled(frame, 0.0, ui.visuals().panel_fill);
+    // Everything is placed by the view, so the view is the magnifier's while it is drawn.
+    let (zoom, offset) = (app.view.zoom, app.view.offset);
+    app.view.zoom_about(at, app.view.lens_power);
+    paint_page(app, &inside, frame, size, ppp, true);
+    overlays(app, &inside, sheet);
+    let power = app.view.zoom / zoom;
+    app.view.zoom = zoom;
+    app.view.offset = offset;
+    let dark = ui.visuals().dark_mode;
+    painter.rect_stroke(
+        frame.expand(1.5),
+        2.0,
+        Stroke::new(1.0, Color32::from_black_alpha(if dark { 160 } else { 70 })),
+        StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        frame,
+        2.0,
+        Stroke::new(1.5, accent(dark)),
+        StrokeKind::Outside,
+    );
+    tag(
+        painter,
+        frame.left_bottom() + vec2(22.0, -14.0),
+        &format!("{power:.1}×"),
+        accent(dark),
+    );
+}
+
+/// Ask the renderer for what the view needs and take in what it has finished. `lens` is where
+/// the magnifier is held up, when it is.
+fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2, lens: Option<Pos2>) {
     let Some((file, index)) = app.job.sheet(sheet).map(|s| (s.file.clone(), s.page)) else {
         return;
     };
@@ -696,6 +839,7 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
     for (other, doc) in &mut app.docs {
         if *other != file {
             doc.lanes.clear();
+            doc.lens = None;
         }
     }
     // The drawing may have been let go while its page was still being read (a sheet removed
@@ -911,6 +1055,94 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2) {
                     }
                 }
             }
+        }
+    }
+
+    // ---- the magnifier ----
+    // What it shows is finer than the view's own tiles, so the part of the page around the
+    // pointer is rendered for it: three times its width, so it can move a way before the
+    // next render. Until that arrives it enlarges what the view has.
+    if let Some(pool) = &doc.lens {
+        while let Some(r) = pool.try_recv() {
+            let Some(t) = r.request.tile else { continue };
+            let s = r.request.scale;
+            let part = egui::Rect::from_min_size(
+                pos2(t.x as f32 / s, t.y as f32 / s),
+                vec2(t.w as f32, t.h as f32) / s,
+            );
+            if view.raster.lens_asked == Some((part, s)) {
+                view.raster.lens_pending = false;
+            }
+            if r.request.page == index
+                && r.error.is_none()
+                && let Some(tex) = texture(&r, "sheet-lens")
+            {
+                view.raster.lens = Some((tex, part, s));
+            }
+        }
+    }
+    match lens {
+        None => {
+            view.raster.lens = None;
+            view.raster.lens_asked = None;
+            view.raster.lens_pending = false;
+        }
+        Some(at) => {
+            let z = (view.zoom * view.lens_power).clamp(0.02, 300.0);
+            let s = (z * ctx.pixels_per_point()).min(400.0);
+            let centre = ((at - view.rect.min - view.offset) / view.zoom).to_pos2();
+            let page = egui::Rect::from_min_size(Pos2::ZERO, size);
+            let need =
+                egui::Rect::from_center_size(centre, Vec2::splat(LENS_SIDE / z)).intersect(page);
+            let side = ((LENS_SIDE / z * 3.0 * s).ceil() as u32).min(max_side);
+            // Nothing to render when the view's own renders are as fine, the pointer is off
+            // the page, or the graphics card can't take a texture the size of the magnifier.
+            let fine = s <= base_scale * 1.15 || s <= wanted;
+            let able = side as f32 >= LENS_SIDE / z * s;
+            let covers = |part: &egui::Rect, scale: f32| scale == s && part.contains_rect(need);
+            let have = |held: Option<(&egui::Rect, f32)>| held.is_some_and(|(p, ps)| covers(p, ps));
+            if need.is_positive()
+                && !fine
+                && able
+                && !have(view.raster.lens.as_ref().map(|(_, p, ps)| (p, *ps)))
+                && !have(view.raster.lens_asked.as_ref().map(|(p, ps)| (p, *ps)))
+            {
+                let px = [
+                    (size.x * s).ceil().max(1.0) as u32,
+                    (size.y * s).ceil().max(1.0) as u32,
+                ];
+                let c = [centre.x * s, centre.y * s];
+                let lo = [0, 1].map(|i| {
+                    let most = px[i].saturating_sub(side);
+                    ((c[i] - side as f32 / 2.0).floor().max(0.0) as u32).min(most)
+                });
+                let (w, h) = (side.min(px[0] - lo[0]), side.min(px[1] - lo[1]));
+                let bytes = &doc.bytes;
+                let pool = doc.lens.get_or_insert_with(|| {
+                    RenderPool::new(bytes.clone(), 1, RenderConfig::default())
+                });
+                pool.set_queue(vec![RenderRequest {
+                    page: index,
+                    kind: RequestKind::Pixels,
+                    tile: Some(Tile {
+                        x: lo[0],
+                        y: lo[1],
+                        w,
+                        h,
+                    }),
+                    scale: s,
+                    tag: LENS_TAG,
+                }]);
+                view.raster.lens_asked = Some((
+                    egui::Rect::from_min_size(
+                        pos2(lo[0] as f32 / s, lo[1] as f32 / s),
+                        vec2(w as f32, h as f32) / s,
+                    ),
+                    s,
+                ));
+                view.raster.lens_pending = true;
+            }
+            waiting |= view.raster.lens_pending;
         }
     }
     view.raster.waiting = waiting;
