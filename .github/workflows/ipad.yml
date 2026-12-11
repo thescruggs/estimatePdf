@@ -67,10 +67,16 @@ jobs:
           STUBUP_PROFILE: ${{ runner.temp }}/stubup.mobileprovision
           STUBUP_BUILD: ${{ github.run_number }}
         run: apps/stubup-ipad/ios/build.sh ipa
+      # An uploaded folder loses its files' permissions, and the app's program must stay
+      # runnable: the Simulator app goes up as one archive.
+      - name: Archive the Simulator app
+        if: inputs.kind == 'sim'
+        working-directory: estimatePdf/target/ipad/sim
+        run: tar -czf StubUp-simulator.tar.gz StubUp.app
       - uses: actions/upload-artifact@v4
         with:
           name: stubup-ipad-${{ inputs.kind }}
           path: |
-            estimatePdf/target/ipad/sim/StubUp.app
+            estimatePdf/target/ipad/sim/StubUp-simulator.tar.gz
             estimatePdf/target/ipad/ipa/StubUp.ipa
           if-no-files-found: error

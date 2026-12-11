@@ -483,17 +483,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // Fingers and a pencil: who draws, what two fingers do, and the magnifier under a touch
     // that rests.
-    let touch = if app.platform.touch && app.dialog.is_none() {
+    // On a touch screen the sheet takes its taps and drags from there too, not from the
+    // window (see [`crate::touch::Frame`]).
+    let driven = app.platform.touch;
+    let touch = if driven && app.dialog.is_none() {
         let at = ui.input(|i| i.pointer.latest_pos());
         // A box is dragged out with these, so a touch that rests is the start of one.
         let rests = !matches!(app.tool, Tool::Symbol | Tool::Region);
-        app.touch.frame(ui, app.view.pressed, at, rests)
+        app.touch.frame(ui, app.view.pressed, at, rests, rect)
     } else {
         crate::touch::Frame::default()
     };
-    app.view.lens_lifted = touch.loupe.is_some();
-    if touch.loupe.is_some() {
-        app.view.lens = touch.loupe;
+    app.view.pressed |= touch.held;
+    // The magnifier stays for the frame its touch is lifted, so the point is placed as it
+    // was aimed: as near to things as it looked.
+    let aimed = touch.loupe.or(touch.lifted);
+    app.view.lens_lifted = aimed.is_some();
+    if aimed.is_some() {
+        app.view.lens = aimed;
     }
     if let Some((centre, moved, spread)) = touch.two {
         app.view.offset += moved;
@@ -520,14 +527,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     let space = app.keys.held(Action::Pan, ui);
-    let panning = resp.dragged_by(PointerButton::Middle)
-        || resp.dragged_by(PointerButton::Secondary)
-        || (resp.dragged_by(PointerButton::Primary)
-            && (app.tool == Tool::Select || space || touch.finger_pan));
+    let other_button =
+        resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary);
+    let (held, went) = if driven {
+        (touch.held, touch.moved)
+    } else {
+        (resp.dragged_by(PointerButton::Primary), resp.drag_delta())
+    };
+    let primary = held && (app.tool == Tool::Select || space || touch.finger_pan);
     // Two fingers have moved the sheet already, and a touch holding the magnifier up aims.
-    let panning = panning && touch.two.is_none() && touch.loupe.is_none();
+    let panning = (other_button || primary) && touch.two.is_none() && aimed.is_none();
     if panning {
-        app.view.offset += resp.drag_delta();
+        app.view.offset += if other_button {
+            resp.drag_delta()
+        } else {
+            went
+        };
     }
 
     // ---- the page ----
@@ -541,10 +556,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ---- pointer ----
-    let pointer = if hovered && !touch.tools_off {
+    // A finger is nowhere once it is lifted: where it was let go stands in for that frame,
+    // so that what it was dragging ends there.
+    let pointer = if touch.tools_off {
+        None
+    } else if hovered {
         ui.input(|i| i.pointer.latest_pos())
     } else {
-        None
+        touch.released()
     };
     let snapping = matches!(app.tool, Tool::Measure | Tool::Calibrate)
         && !app.keys.held(Action::NoSnap, ui)
@@ -588,12 +607,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.moving = None;
         return;
     }
-    // A click, or a touch lifted with the magnifier up: it was aiming, however far it went.
-    let click = touch.lifted.or_else(|| {
-        resp.clicked()
-            .then(|| resp.interact_pointer_pos())
-            .flatten()
-    });
+    // A click: or a touch lifted with the magnifier up, which was aiming however far it went.
+    // And a drag of the tool: where it began, and whether it has just ended.
+    let (click, drag_start, drag_stop) = if driven {
+        (
+            touch.lifted.or(touch.tap),
+            touch.drag_started,
+            touch.drag_stopped.is_some(),
+        )
+    } else {
+        (
+            resp.clicked()
+                .then(|| resp.interact_pointer_pos())
+                .flatten(),
+            resp.drag_started_by(PointerButton::Primary)
+                .then(|| ui.input(|i| i.pointer.press_origin()))
+                .flatten(),
+            resp.drag_stopped_by(PointerButton::Primary),
+        )
+    };
     match app.tool {
         Tool::Select => {
             if let Some(pos) = click {
@@ -627,13 +659,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         Tool::Region if !space => {
-            if resp.drag_started_by(PointerButton::Primary) {
-                let origin = ui.input(|i| i.pointer.press_origin());
-                app.view.drag_from = origin.map(|p| app.view.to_page(p));
+            if let Some(origin) = drag_start {
+                app.view.drag_from = Some(app.view.to_page(origin));
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
-                && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover)
-            {
+            if drag_stop && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover) {
                 let b = b.point;
                 let r = [
                     a[0].min(b[0]),
@@ -659,13 +688,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         Tool::Symbol if !space => {
-            if resp.drag_started_by(PointerButton::Primary) {
-                let origin = ui.input(|i| i.pointer.press_origin());
-                app.view.drag_from = origin.map(|p| app.view.to_page(p));
+            if let Some(origin) = drag_start {
+                app.view.drag_from = Some(app.view.to_page(origin));
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
-                && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover)
-            {
+            if drag_stop && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover) {
                 let b = b.point;
                 let r = [
                     a[0].min(b[0]),
@@ -685,10 +711,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.click_count(app.view.to_page(pos));
             }
             // Dragging a highlight moves it.
-            if resp.drag_started_by(PointerButton::Primary)
-                && !space
+            if !space
                 && let Some(item) = app.active
-                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && let Some(from) = drag_start
             {
                 let at = app.view.to_page(from);
                 let reach = app.job.mark_radius(item);
@@ -698,7 +723,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .filter(|m| !m.excluded)
                     .map(|m| (m.id, [m.at[0] - at[0], m.at[1] - at[1]]));
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
+            if drag_stop
                 && let Some((mark, grab)) = app.moving.take()
                 && let Some(h) = app.view.hover
             {
@@ -738,16 +763,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     None => app.measure.push(p),
                 }
             }
-            if resp.drag_started_by(PointerButton::Primary)
-                && !space
+            if !space
                 && app.measure.is_empty()
-                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && let Some(from) = drag_start
             {
                 let p = place(app, from).point;
                 app.measure.push(p);
                 app.view.drag_from = Some(p);
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
+            if drag_stop
                 && let Some(a) = app.view.drag_from.take()
                 && let Some(h) = app.view.hover
             {

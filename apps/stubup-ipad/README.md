@@ -95,6 +95,11 @@ In the order that would change the most if it fails:
 - The share sheet for exports: they are written to the folder.
 - Pencil hover and double-tap.
 - A box dragged out (Pick symbol, Regions) has no magnifier: a resting touch starts the box.
+- A palm that touches the screen before the pencil does is taken for a finger moving the
+  sheet, and the pencil then does nothing until both are lifted. A palm that lands after
+  the pencil is ignored.
+- Whether the takeoff is saved in time when the app is left depends on the app being told so
+  before it is suspended; the 20-second save does not depend on it.
 - The icon is a placeholder.
 
 ## Where the code is

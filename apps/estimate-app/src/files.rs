@@ -98,6 +98,8 @@ pub struct Browser {
     /// The files ticked, where several can be chosen.
     ticked: BTreeSet<PathBuf>,
     problem: Option<String>,
+    /// The file there already that was asked about: choosing it again writes over it.
+    replacing: Option<PathBuf>,
 }
 
 /// Ask for a file. The answer is acted on at once from a system dialog, or when the app's
@@ -120,7 +122,18 @@ pub fn ask(app: &mut App, ask: Ask) {
                 .filter(|d| d.starts_with(&folder) && d.is_dir())
                 .map_or(folder, Path::to_path_buf);
             let name = match (&ask, app.job_path.as_deref().and_then(Path::file_stem)) {
-                (Ask::SaveTakeoff(_), _) | (_, None) => ask.offered().to_string(),
+                // Its own name, to save it again; a name nothing has yet, for a new one.
+                (Ask::SaveTakeoff(_), Some(_)) => {
+                    app.job_path.as_deref().map_or_else(String::new, file_name)
+                }
+                (Ask::SaveTakeoff(_), None) => (1..)
+                    .map(|n| match n {
+                        1 => "takeoff.json".to_string(),
+                        n => format!("takeoff {n}.json"),
+                    })
+                    .find(|name| !dir.join(name).exists())
+                    .unwrap_or_default(),
+                (_, None) => ask.offered().to_string(),
                 (Ask::ExportCsv, Some(stem)) => format!("{}.csv", stem.to_string_lossy()),
                 (Ask::ExportAccubid, Some(stem)) => {
                     format!("{}-accubid.csv", stem.to_string_lossy())
@@ -134,6 +147,7 @@ pub fn ask(app: &mut App, ask: Ask) {
                 name,
                 ticked: BTreeSet::new(),
                 problem: None,
+                replacing: None,
             });
         }
         None => system(app, ask),
@@ -248,7 +262,9 @@ fn listing(dir: &Path, extension: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), 
         let hidden = path
             .file_name()
             .is_none_or(|n| n.to_string_lossy().starts_with('.'));
-        if hidden {
+        // A link could lead out of the app's folder.
+        let link = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
+        if hidden || link {
             continue;
         }
         if path.is_dir() {
@@ -414,9 +430,23 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                     Kind::Write => {
                         let target = named(&b.dir, &b.name, Some(extension));
                         let exists = target.as_ref().is_ok_and(|p| p.exists());
+                        let own = matches!(b.ask, Ask::SaveTakeoff(_))
+                            && target.as_ref().ok() == app.job_path.as_ref();
                         let label = if exists { "Replace" } else { "Save here" };
                         if ui.button(label).clicked() {
                             match target {
+                                // What is there is written over on the second asking,
+                                // unless it is the takeoff's own file being saved again.
+                                Ok(path)
+                                    if exists && !own && b.replacing.as_ref() != Some(&path) =>
+                                {
+                                    b.problem = Some(format!(
+                                        "{} is there already. Choose Replace again to write \
+                                         over it.",
+                                        file_name(&path)
+                                    ));
+                                    b.replacing = Some(path);
+                                }
                                 Ok(path) => chosen = Some(vec![path]),
                                 Err(e) => b.problem = Some(e),
                             }
@@ -427,6 +457,16 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                             match named(&b.dir, &b.name, None) {
                                 Ok(path) if path.is_file() => {
                                     b.problem = Some("There is a file of that name.".into());
+                                }
+                                // The marked-up PDFs go by the drawings' names: not in
+                                // among something else.
+                                Ok(path)
+                                    if std::fs::read_dir(&path)
+                                        .is_ok_and(|mut d| d.next().is_some()) =>
+                                {
+                                    b.problem = Some(
+                                        "That folder has things in it. Give a new name.".into(),
+                                    );
                                 }
                                 Ok(path) => match std::fs::create_dir_all(&path) {
                                     Ok(()) => chosen = Some(vec![path]),

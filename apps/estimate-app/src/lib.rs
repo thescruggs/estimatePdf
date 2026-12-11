@@ -825,9 +825,9 @@ pub struct App {
     /// The lists at the sides are shown (they can be put away where room is short).
     pub show_sheets: bool,
     pub show_list: bool,
-    /// When the takeoff was last saved by itself (the window's clock), and whether the
-    /// window was in front then.
-    autosaved_at: f64,
+    /// Since when the takeoff has had changes that are not saved (the window's clock), and
+    /// whether the window was in front last frame.
+    unsaved_since: Option<f64>,
     in_front: bool,
     /// The app's own file of what is remembered between runs, where it keeps one.
     settings: Option<SettingsFile>,
@@ -938,16 +938,21 @@ impl eframe::Storage for SettingsFile {
     }
 }
 
-/// A file that is not where a takeoff says, looked for in the app's folder by the end of its
-/// path: the most of it that is found there.
-fn refind(folder: &Path, file: &Path) -> Option<PathBuf> {
+/// A file that is not where a takeoff says, looked for where it may have gone: beside the
+/// takeoff, or in the app's folder under the end of its path (its own folder and name at the
+/// least, so that another job's drawing of the same name is not taken for it).
+fn refind(folder: &Path, beside: Option<&Path>, file: &Path) -> Option<PathBuf> {
     if file.exists() {
         return None;
     }
     let parts: Vec<_> = file.components().collect();
-    (1..parts.len())
+    let under = (1..parts.len().saturating_sub(1))
         .map(|skip| folder.join(parts[skip..].iter().collect::<PathBuf>()))
-        .find(|p| p.is_file())
+        .find(|p| p.is_file());
+    under.or_else(|| {
+        let here = beside?.join(file.file_name()?);
+        here.is_file().then_some(here)
+    })
 }
 
 /// A name in `dir` that nothing has yet: `stem.ext`, or `stem (2).ext` and so on.
@@ -1097,7 +1102,7 @@ impl App {
             sticky_no_snap: false,
             show_sheets: true,
             show_list: true,
-            autosaved_at: 0.0,
+            unsaved_since: None,
             in_front: true,
             settings: None,
             narrow: false,
@@ -3239,7 +3244,7 @@ impl App {
                         for file in std::iter::once(&mut sheet.file)
                             .chain(sheet.previous.as_mut().map(|p| &mut p.file))
                         {
-                            if let Some(found) = refind(folder, file) {
+                            if let Some(found) = refind(folder, path.parent(), file) {
                                 *file = found;
                             }
                         }
@@ -3322,17 +3327,24 @@ impl App {
         let (now, in_front) = ctx.input(|i| (i.time, i.viewport().focused.unwrap_or(true)));
         let left = self.in_front && !in_front;
         self.in_front = in_front;
-        // Not in the middle of something: a drag, a value being typed, a question open.
-        let busy = self.view.pressed || self.tweaking || self.dialog.is_some();
-        if !self.dirty || self.job.sheets.is_empty() || (busy && !left) {
+        if !self.dirty || self.job.sheets.is_empty() {
+            self.unsaved_since = None;
             return;
         }
-        let due = self.autosaved_at + every;
+        let since = *self.unsaved_since.get_or_insert(now);
+        // Not in the middle of something: a drag, a value being typed, a question open, a
+        // name being given to it.
+        let busy =
+            self.view.pressed || self.tweaking || self.dialog.is_some() || self.browser.is_some();
+        if busy && !left {
+            return;
+        }
+        let due = since + every;
         if !left && now < due {
             ctx.request_repaint_after_secs((due - now) as f32);
             return;
         }
-        self.autosaved_at = now;
+        self.unsaved_since = None;
         let path = self.job_path.clone().unwrap_or_else(|| {
             let dir = self
                 .job
@@ -3587,9 +3599,18 @@ mod tests {
         // Where the app's folder used to be.
         let old =
             Path::new("/var/mobile/Containers/Data/Application/OLD/Documents/Job 12/E-101.pdf");
-        assert_eq!(refind(&dir, old), Some(there.clone()));
-        assert_eq!(refind(&dir, &there), None, "it is where it says");
-        assert_eq!(refind(&dir, Path::new("/elsewhere/E-999.pdf")), None);
+        assert_eq!(refind(&dir, None, old), Some(there.clone()));
+        assert_eq!(refind(&dir, None, &there), None, "it is where it says");
+        assert_eq!(refind(&dir, None, Path::new("/elsewhere/E-999.pdf")), None);
+        // Another job's drawing of the same name is not taken for it: the folder it was in
+        // must match too, unless it is beside the takeoff itself.
+        std::fs::write(dir.join("E-101.pdf"), b"other").unwrap();
+        let other = Path::new("/old/Job 99/E-101.pdf");
+        assert_eq!(refind(&dir, None, other), None);
+        assert_eq!(
+            refind(&dir, Some(&dir.join("Job 12")), other),
+            Some(there.clone())
+        );
         // Names not taken yet.
         assert_eq!(
             fresh_name(&dir, "Takeoff", "json"),

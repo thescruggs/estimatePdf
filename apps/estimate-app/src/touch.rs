@@ -7,8 +7,9 @@ use egui::{Pos2, Vec2};
 
 /// How long a touch rests before the magnifier comes up, in seconds.
 const LONG_PRESS: f64 = 0.4;
-/// How far a touch may wander and still be resting, in screen points.
-const REST: f32 = 8.0;
+/// How far a touch may wander and still be a tap or a rest, in screen points; further is a
+/// drag.
+const REST: f32 = 6.0;
 
 /// Who draws on the sheet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -55,6 +56,19 @@ impl PencilMode {
     }
 }
 
+/// The pointer held down on the sheet: a finger, a pencil or a mouse button.
+struct Press {
+    /// Where and when it came down.
+    at: Pos2,
+    since: f64,
+    /// Where it last was.
+    last: Pos2,
+    /// It has gone too far to be a tap or a rest.
+    wandered: bool,
+    /// It is dragging the tool (a box, a mark, a shape).
+    dragging: bool,
+}
+
 /// What is touching the screen, and what the touch that moves the pointer is up to.
 #[derive(Default)]
 pub struct Touch {
@@ -67,17 +81,20 @@ pub struct Touch {
     primary: Option<bool>,
     /// Two fingers have been down since the pointer was pressed: a gesture, not the tool.
     gesture: bool,
-    /// Where and when the pointer was pressed on the sheet.
-    press: Option<(Pos2, f64)>,
-    /// It has moved too far since to be resting.
-    wandered: bool,
+    /// The press on the sheet, while it lasts.
+    press: Option<Press>,
     /// The magnifier is up under it.
     loupe: bool,
-    /// Where it last was.
-    last: Option<Pos2>,
+    /// Last frame no touch was left on the screen though the button was still down.
+    lifting: bool,
+    /// Frames since the sheet last looked at the touches: more than one, and it was not
+    /// shown (a question was open, a sheet was being read), so a press is not carried over.
+    unseen: u32,
 }
 
-/// What the touches mean for the sheet, this frame.
+/// What the touches mean for the sheet, this frame. The sheet takes its taps and drags from
+/// here, not from the window: the window gives up on a touch that rests (it is a right-click
+/// there) and forgets where a finger was the moment it lifts.
 #[derive(Default, Clone, Copy)]
 pub struct Frame {
     /// The tool is not to be used: the sheet is being moved by fingers.
@@ -86,10 +103,26 @@ pub struct Frame {
     pub finger_pan: bool,
     /// Two fingers: where they are centred, how far they moved, and how much they spread.
     pub two: Option<(Pos2, Vec2, f32)>,
+    /// The pointer is held down on the sheet, and how far it went this frame.
+    pub held: bool,
+    pub moved: Vec2,
+    /// It was let go where it came down: the tool's click.
+    pub tap: Option<Pos2>,
+    /// It has gone far enough to be dragging the tool: where it came down.
+    pub drag_started: Option<Pos2>,
+    /// It was let go after dragging: where.
+    pub drag_stopped: Option<Pos2>,
     /// The magnifier is up under a resting touch, here.
     pub loupe: Option<Pos2>,
     /// A touch with the magnifier up was lifted here: the tool's click.
     pub lifted: Option<Pos2>,
+}
+
+impl Frame {
+    /// Where the pointer was let go, if it was this frame.
+    pub fn released(&self) -> Option<Pos2> {
+        self.tap.or(self.drag_stopped).or(self.lifted)
+    }
 }
 
 impl Touch {
@@ -106,6 +139,7 @@ impl Touch {
     /// frame, whatever is shown, so that a touch lifted over a dialog is not thought still
     /// down.
     pub fn track(&mut self, ui: &egui::Ui) {
+        self.unseen += 1;
         ui.input(|i| {
             for e in &i.events {
                 let egui::Event::Touch {
@@ -143,74 +177,136 @@ impl Touch {
                 self.gesture = false;
             }
         });
-        if self.down.len() >= 2 {
+        // Two touches are a gesture. While the pencil draws, a palm resting beside it is not
+        // one: it takes two fingers.
+        let fingers = self.down.values().filter(|pencil| !**pencil).count();
+        let together = if self.pencil_draws() {
+            fingers
+        } else {
+            self.down.len()
+        };
+        if together >= 2 {
             self.gesture = true;
         }
     }
 
     /// What the touches mean for the sheet this frame. `began` is whether the pointer is
-    /// pressed on the sheet as the window sees it, `pointer` where it is, and `rests` whether
-    /// a touch that rests brings the magnifier up (not while a box is to be dragged).
+    /// pressed on the sheet as the window sees it, `pointer` where it is, `rests` whether a
+    /// touch that rests brings the magnifier up (not while a box is to be dragged), and
+    /// `sheet` the sheet's part of the window.
     pub fn frame(
         &mut self,
         ui: &egui::Ui,
         began: bool,
         pointer: Option<Pos2>,
         rests: bool,
+        sheet: egui::Rect,
     ) -> Frame {
-        // A touch that rests long enough is taken from the sheet by the window (it is a
-        // right-click there), so once it has begun on the sheet it lasts while it is down.
+        // The sheet was not shown for a while: whatever was pressed then is over.
+        if self.unseen > 1 {
+            self.press = None;
+            self.loupe = false;
+        }
+        self.unseen = 0;
+        let (now, down, released, moved) = ui.input(|i| {
+            (
+                i.time,
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.delta(),
+            )
+        });
+        // A touch taken away by the system (a swipe home, a notification) is gone without
+        // the button being let go.
+        // The touch's end can arrive a frame before the button's release, so it is gone
+        // only when the button is still down the frame after.
+        let lifting = self.primary.is_some() && self.down.is_empty() && down && !released;
+        let gone = lifting && self.lifting;
+        self.lifting = lifting;
+        // A touch that rests is taken from the sheet by the window, so once it has begun on
+        // the sheet it lasts while it is down.
         let pressed = match self.press {
-            Some(_) => ui.input(|i| i.pointer.primary_down()),
+            Some(_) => down && !gone,
             None => began,
         };
-        let now = ui.input(|i| i.time);
-        let fingers = self.down.values().filter(|pencil| !**pencil).count();
         let finger_pan = self.pencil_draws() && self.primary == Some(false);
         let tools_off = self.gesture || finger_pan;
-        let two = ui
-            .input(|i| i.multi_touch())
-            .filter(|_| fingers >= 2 || self.down.len() >= 2)
-            .map(|m| (m.center_pos, m.translation_delta, m.zoom_delta));
+        let mut frame = Frame {
+            tools_off,
+            finger_pan,
+            ..Frame::default()
+        };
+        // Two fingers move the sheet when the first of them came down on it.
+        let fingers = self.down.values().filter(|pencil| !**pencil).count();
+        let together = if self.pencil_draws() {
+            fingers
+        } else {
+            self.down.len()
+        };
+        if self.press.is_some() && together >= 2 {
+            frame.two = ui
+                .input(|i| i.multi_touch())
+                .map(|m| (m.center_pos, m.translation_delta, m.zoom_delta));
+        }
 
-        // The resting touch.
-        let mut lifted = None;
-        if pressed && !tools_off {
-            match self.press {
-                None => {
-                    self.press = pointer.map(|p| (p, now));
-                    self.wandered = false;
-                    self.last = pointer;
+        if pressed {
+            match (&mut self.press, pointer) {
+                (None, Some(at)) => {
+                    self.press = Some(Press {
+                        at,
+                        since: now,
+                        last: at,
+                        wandered: false,
+                        dragging: false,
+                    });
+                    self.loupe = false;
                 }
-                Some((at, since)) => {
+                (None, None) => {}
+                (Some(press), pointer) => {
+                    frame.moved = moved;
                     if let Some(p) = pointer {
-                        self.wandered |= !self.loupe && p.distance(at) > REST;
-                        self.last = Some(p);
+                        press.last = p;
+                        // With the magnifier up it is aiming, however far it goes.
+                        if !self.loupe && p.distance(press.at) > REST {
+                            press.wandered = true;
+                            if !tools_off && !press.dragging {
+                                press.dragging = true;
+                                frame.drag_started = Some(press.at);
+                            }
+                        }
                     }
-                    if rests && !self.wandered && !self.loupe {
-                        if now - since >= LONG_PRESS {
+                    if tools_off {
+                        press.dragging = false;
+                        self.loupe = false;
+                    } else if rests && !press.wandered && !self.loupe {
+                        if now - press.since >= LONG_PRESS {
                             self.loupe = true;
                         } else {
-                            ui.ctx()
-                                .request_repaint_after_secs((LONG_PRESS - (now - since)) as f32);
+                            let left = LONG_PRESS - (now - press.since);
+                            ui.ctx().request_repaint_after_secs(left as f32);
                         }
                     }
                 }
             }
-        } else {
-            if self.loupe && !tools_off {
-                lifted = self.last;
+            if let Some(press) = &self.press {
+                frame.held = true;
+                frame.loupe = self.loupe.then_some(press.last);
             }
-            self.press = None;
+        } else if let Some(press) = self.press.take() {
+            // Let go (or taken away, which does nothing). Off the sheet is a way to call it
+            // off: nothing is placed there.
+            let at = sheet.contains(press.last).then_some(press.last);
+            if released && !tools_off {
+                if self.loupe {
+                    frame.lifted = at;
+                } else if press.dragging {
+                    frame.drag_stopped = Some(press.last);
+                } else if !press.wandered {
+                    frame.tap = at;
+                }
+            }
             self.loupe = false;
-            self.last = None;
         }
-        Frame {
-            tools_off,
-            finger_pan,
-            two,
-            loupe: self.loupe.then_some(self.last).flatten(),
-            lifted,
-        }
+        frame
     }
 }

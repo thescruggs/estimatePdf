@@ -66,6 +66,27 @@ xcrun actool "$here/Assets.xcassets" --compile "$app" --platform "$platform" \
 	--output-partial-info-plist "$out/icon.plist" >/dev/null
 plist "Merge $out/icon.plist"
 
+# What Xcode writes into a bundle it builds, and an upload to the App Store is checked for.
+plist "Add :CFBundleSupportedPlatforms array"
+if [ "$platform" = iphoneos ]; then
+	plist "Add :CFBundleSupportedPlatforms:0 string iPhoneOS"
+else
+	plist "Add :CFBundleSupportedPlatforms:0 string iPhoneSimulator"
+fi
+sdk_version="$(xcrun --sdk "$platform" --show-sdk-version)"
+sdk_build="$(xcrun --sdk "$platform" --show-sdk-build-version)"
+xcode="$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\)\.\([0-9]*\).*/\1\2/p')"
+xcode_build="$(xcodebuild -version | sed -n 's/^Build version //p')"
+plist "Add :DTPlatformName string $platform"
+plist "Add :DTPlatformVersion string $sdk_version"
+plist "Add :DTPlatformBuild string $sdk_build"
+plist "Add :DTSDKName string $platform$sdk_version"
+plist "Add :DTSDKBuild string $sdk_build"
+plist "Add :DTXcode string ${xcode}0"
+plist "Add :DTXcodeBuild string $xcode_build"
+plist "Add :DTCompiler string com.apple.compilers.llvm.clang.1_0"
+plist "Add :BuildMachineOSBuild string $(sw_vers -buildVersion)"
+
 cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$app/"
 cp -R "$root/licenses" "$app/licenses"
 

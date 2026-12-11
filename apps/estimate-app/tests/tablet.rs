@@ -153,6 +153,25 @@ fn files_are_chosen_in_the_apps_own_folder() {
     h.run_steps(3);
     let csv = saved.with_extension("csv");
     assert!(csv.is_file(), "{}", csv.display());
+
+    // What is there already is written over only on the second asking.
+    std::fs::write(&csv, "old").unwrap();
+    file(&mut h, "Export CSV ⏵");
+    h.get_by_label("Quantities…").click();
+    h.run_steps(3);
+    h.get_by_label("Replace").click();
+    h.run_steps(3);
+    assert!(h.state().browser.is_some(), "asked first");
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "old");
+    h.get_by_label("Replace").click();
+    h.run_steps(3);
+    assert!(h.state().browser.is_none());
+    assert_ne!(std::fs::read_to_string(&csv).unwrap(), "old");
+    // Saving the takeoff again under its own name is not asked about.
+    file(&mut h, "Save as…");
+    h.get_by_label("Replace").click();
+    h.run_steps(3);
+    assert!(h.state().browser.is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -435,5 +454,112 @@ fn settings_are_kept_in_the_apps_own_file() {
     );
     assert_eq!(again.keys.label(Action::Select), "");
     assert_eq!(again.keys.label(Action::Fit), "F or 0");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A box is dragged out by a finger, even one that rested first; a finger is nowhere once
+/// lifted, and the box still ends where it was let go.
+#[test]
+fn a_finger_drags_a_box() {
+    let (mut h, dir) = measuring("box");
+    h.state_mut().set_tool(Tool::Region);
+    h.run_steps(2);
+    let centre = h.state().view.rect.center();
+    let from = centre + egui::vec2(-90.0, -60.0);
+    let to = centre + egui::vec2(70.0, 50.0);
+    touch(&mut h, 1, egui::TouchPhase::Start, from, false, true);
+    // Rested, past where the window gives up on a touch.
+    for _ in 0..6 {
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !h.state().view.magnifying(),
+        "no magnifier while a box is to be dragged"
+    );
+    for step in 1..=8 {
+        let pos = from + (to - from) * (step as f32 / 8.0);
+        touch(&mut h, 1, egui::TouchPhase::Move, pos, false, true);
+        h.run_steps(1);
+    }
+    touch(&mut h, 1, egui::TouchPhase::End, to, false, true);
+    h.run_steps(3);
+    // The box is drawn: a zone is being named for it.
+    let Some(estimate_app::Dialog::Zone {
+        target: estimate_app::ZoneTarget::Rect(r),
+        ..
+    }) = &h.state().dialog
+    else {
+        panic!("no box was drawn");
+    };
+    let (a, b) = (h.state().view.to_page(from), h.state().view.to_page(to));
+    for (got, want) in r.iter().zip([a[0], a[1], b[0], b[1]]) {
+        assert!((got - want).abs() < 1.5, "{r:?} {a:?} {b:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A touch the system takes away places nothing, and neither does one slid off the sheet
+/// with the magnifier up; the next tap is an ordinary one.
+#[test]
+fn a_touch_taken_away_or_slid_off_places_nothing() {
+    let (mut h, dir) = measuring("cancel");
+    let centre = h.state().view.rect.center();
+    // Taken away: the touch is cancelled and the button is never let go.
+    h.event(egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Start,
+        pos: centre,
+        force: None,
+    });
+    h.event(egui::Event::PointerMoved(centre));
+    h.event(egui::Event::PointerButton {
+        pos: centre,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    h.event(egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos: centre,
+        force: None,
+    });
+    h.event(egui::Event::PointerGone);
+    for _ in 0..40 {
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(
+        !h.state().view.magnifying(),
+        "no magnifier with nothing touching"
+    );
+    assert!(h.state().measure.is_empty());
+    // The system's own release of the button, when the next touch comes.
+    h.event(egui::Event::PointerButton {
+        pos: centre,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    assert!(h.state().measure.is_empty());
+
+    // Rested, then slid off the sheet onto the toolbar and lifted: called off.
+    touch(&mut h, 1, egui::TouchPhase::Start, centre, true, true);
+    settle(&mut h, "the magnifier", |a| a.view.magnifying());
+    let off = egui::pos2(centre.x, 10.0);
+    touch(&mut h, 1, egui::TouchPhase::Move, off, true, true);
+    h.run_steps(1);
+    touch(&mut h, 1, egui::TouchPhase::End, off, true, true);
+    h.run_steps(3);
+    assert!(h.state().measure.is_empty());
+    assert!(!h.state().view.magnifying());
+
+    tap(&mut h, centre, true);
+    assert_eq!(h.state().measure.len(), 1);
     std::fs::remove_dir_all(&dir).ok();
 }
