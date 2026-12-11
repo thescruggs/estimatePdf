@@ -1058,7 +1058,7 @@ const REQUESTS: [(&str, &str, &str); 4] = [
 ];
 
 pub fn panel(app: &mut App, ui: &mut egui::Ui) {
-    if !app.ai.open {
+    if !app.ai.open || !app.platform.claude {
         return;
     }
     egui::Panel::right("assistant")

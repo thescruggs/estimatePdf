@@ -28,8 +28,6 @@ const SETTLE: f64 = 0.12;
 /// The side of a sharp tile, in pixels. A render costs much the same whatever its size (reading
 /// the page is most of it), so tiles are large: few renders cover the view.
 const TILE: u32 = 1536;
-/// Sharp tiles kept per sheet, at most (four bytes a pixel: about 250 MB of textures).
-const TILE_LIMIT: usize = 27;
 /// Tiles taken in per frame, so a burst of finished ones doesn't make a frame late.
 const TILES_PER_FRAME: usize = 3;
 
@@ -876,6 +874,7 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2, lens: Option<Pos
         return;
     };
     let dark = app.dark;
+    let (tile_limit, lanes) = (app.platform.tile_limit, app.platform.lanes);
     let view = &mut app.view;
     let ctx = ui.ctx();
     let limit = ctx.input(|i| i.max_texture_side);
@@ -1033,7 +1032,7 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2, lens: Option<Pos
             }
             if !missing.is_empty() && doc.lanes.is_empty() {
                 let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-                for _ in 0..threads.saturating_sub(2).clamp(2, 8) {
+                for _ in 0..threads.saturating_sub(2).clamp(2, lanes.max(2)) {
                     doc.lanes.push(Lane {
                         pool: RenderPool::new(doc.bytes.clone(), 1, RenderConfig::default()),
                         job: None,
@@ -1070,10 +1069,10 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2, lens: Option<Pos
                 .iter()
                 .any(|l| l.job.is_some_and(|j| j.0 == level.tag));
             // Keep the nearest tiles when there are too many.
-            if level.tiles.len() > TILE_LIMIT {
+            if level.tiles.len() > tile_limit {
                 let mut keys: Vec<(u32, u32)> = level.tiles.keys().copied().collect();
                 keys.sort_by(|a, b| far(b.0, b.1).total_cmp(&far(a.0, a.1)));
-                for key in keys.into_iter().take(level.tiles.len() - TILE_LIMIT) {
+                for key in keys.into_iter().take(level.tiles.len() - tile_limit) {
                     if !seen(key.0, key.1) {
                         level.tiles.remove(&key);
                     }

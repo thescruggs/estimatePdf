@@ -13,9 +13,12 @@ takeoff = { workspace = true }
 pdfcraft-render = { workspace = true }
 egui = { workspace = true }
 eframe = { workspace = true }
-rfd = { workspace = true }
 serde_json = { workspace = true }
 png = { workspace = true }
+
+# The system's file dialogs; a tablet has none, and the app's own file browser is used.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+rfd = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = { workspace = true }

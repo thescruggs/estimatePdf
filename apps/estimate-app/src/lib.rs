@@ -8,6 +8,7 @@ mod ai_job;
 mod ai_read;
 mod ai_tools;
 mod canvas;
+pub mod files;
 pub mod keys;
 mod panels;
 
@@ -808,6 +809,54 @@ pub struct App {
     /// The assistant panel and its session.
     pub ai: ai::Assistant,
     ctx: Option<egui::Context>,
+    /// What this computer is like: where files are, touch, what is left out.
+    pub platform: Platform,
+    /// The app's own file browser, when it is open on a question.
+    pub browser: Option<files::Browser>,
+}
+
+/// What the computer the window is on is like. A desktop to begin with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Platform {
+    /// Files are kept in this one folder and chosen in the app's own browser (a tablet: the
+    /// app's folder, which the Files app shows). `None`: anywhere, through the system's dialogs.
+    pub folder: Option<PathBuf>,
+    /// Fingers or a pencil on the screen, not a mouse: larger things to press, gestures, and
+    /// buttons for what the keyboard does.
+    pub touch: bool,
+    /// Claude Code can be run here, so the Claude panel is offered.
+    pub claude: bool,
+    /// The takeoff list can be put in a window of its own.
+    pub popout: bool,
+    /// Sharp tiles kept per sheet, at most (four bytes a pixel, 1536 pixels square: 9 MB each).
+    pub tile_limit: usize,
+    /// Tile renderers running at once, at most.
+    pub lanes: usize,
+}
+
+impl Platform {
+    pub fn desktop() -> Platform {
+        Platform {
+            folder: None,
+            touch: false,
+            claude: true,
+            popout: true,
+            tile_limit: 27,
+            lanes: 8,
+        }
+    }
+
+    /// A tablet, with its files in `folder`: less memory, no other windows or programs.
+    pub fn tablet(folder: PathBuf) -> Platform {
+        Platform {
+            folder: Some(folder),
+            touch: true,
+            claude: false,
+            popout: false,
+            tile_limit: 9,
+            lanes: 3,
+        }
+    }
 }
 
 impl Default for App {
@@ -917,10 +966,23 @@ impl App {
             list: ListView::default(),
             ai: ai::Assistant::new(),
             ctx: None,
+            platform: Platform::desktop(),
+            browser: None,
         }
     }
 
     /// Give background work a way to wake the window.
+    /// Take up what was remembered from the last run: the dark sheet and the keys.
+    pub fn restore(&mut self, storage: Option<&dyn eframe::Storage>) {
+        let Some(storage) = storage else {
+            return;
+        };
+        self.set_dark(storage.get_string(DARK_KEY).as_deref() == Some("true"));
+        if let Some(keys) = storage.get_string(KEYS_KEY) {
+            self.keys = keys::Keys::from_text(&keys);
+        }
+    }
+
     pub fn set_context(&mut self, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
         // Small text carries the caveats (what a dialog does, the privacy note, a sheet's
@@ -3244,5 +3306,6 @@ impl eframe::App for App {
             .show(ui, |ui| canvas::show(self, ui));
         panels::dialogs(self, ui);
         panels::settings(self, ui);
+        files::browser(self, ui);
     }
 }

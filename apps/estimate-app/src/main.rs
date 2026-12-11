@@ -36,16 +36,7 @@ fn main() -> eframe::Result {
             app.set_context(&cc.egui_ctx);
             // Claude Code sessions on this computer can find this window from now on.
             app.ai.announce(Some(cc.egui_ctx.clone()));
-            let dark = cc
-                .storage
-                .and_then(|s| s.get_string(estimate_app::DARK_KEY));
-            app.set_dark(dark.as_deref() == Some("true"));
-            if let Some(keys) = cc
-                .storage
-                .and_then(|s| s.get_string(estimate_app::KEYS_KEY))
-            {
-                app.keys = estimate_app::keys::Keys::from_text(&keys);
-            }
+            app.restore(cc.storage);
             let (jobs, drawings): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|p| {
                 p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))

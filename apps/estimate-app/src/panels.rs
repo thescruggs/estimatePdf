@@ -8,86 +8,11 @@ use takeoff::{scale::Unit, symbol::Rotation};
 use takeoff::job::Kind;
 
 use crate::{
-    App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, Totals, ZoneTarget, fmt_length,
-    fmt_quantity,
+    App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, Totals, ZoneTarget,
+    files::{self, Ask, Then},
+    fmt_length, fmt_quantity,
     keys::{self, Action},
 };
-
-fn pick_pdfs() -> Option<Vec<PathBuf>> {
-    rfd::FileDialog::new()
-        .set_title("Add drawings")
-        .add_filter("PDF drawings", &["pdf"])
-        .pick_files()
-}
-
-fn open_job(app: &mut App) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open takeoff")
-        .add_filter("Takeoff", &["json"])
-        .pick_file()
-    {
-        app.request_open(&path);
-    }
-}
-
-fn save_as(app: &mut App) -> bool {
-    let picked = rfd::FileDialog::new()
-        .set_title("Save takeoff")
-        .add_filter("Takeoff", &["json"])
-        .set_file_name("takeoff.json")
-        .save_file();
-    picked.is_some_and(|path| app.save_job(&path))
-}
-
-fn save(app: &mut App) -> bool {
-    match app.job_path.clone() {
-        Some(path) => app.save_job(&path),
-        None => save_as(app),
-    }
-}
-
-fn export(app: &mut App) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Export quantities")
-        .add_filter("CSV", &["csv"])
-        .set_file_name("takeoff.csv")
-        .save_file()
-    {
-        app.export_csv(&path);
-    }
-}
-
-fn export_accubid(app: &mut App) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Export for Accubid")
-        .add_filter("CSV", &["csv"])
-        .set_file_name("takeoff-accubid.csv")
-        .save_file()
-    {
-        app.export_accubid(&path);
-    }
-}
-
-fn export_marked(app: &mut App) {
-    if let Some(dir) = rfd::FileDialog::new()
-        .set_title("Folder for the marked-up PDFs")
-        .pick_folder()
-    {
-        app.export_marked(&dir);
-    }
-}
-
-/// Pick a revised PDF for a sheet and ask which page of it the sheet becomes.
-fn pick_revision(app: &mut App, sheet: u64) {
-    let Some(file) = rfd::FileDialog::new()
-        .set_title("Revised drawing")
-        .add_filter("PDF drawings", &["pdf"])
-        .pick_file()
-    else {
-        return;
-    };
-    app.ask_revision(sheet, file);
-}
 
 /// The name being typed, in place of its row's label. Enter or a click elsewhere applies it;
 /// Esc leaves the old name.
@@ -138,7 +63,11 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             app.add_files(&pdfs);
         }
     }
-    if app.dialog.is_some() || app.choosing.is_some() || ui.ctx().egui_wants_keyboard_input() {
+    if app.dialog.is_some()
+        || app.browser.is_some()
+        || app.choosing.is_some()
+        || ui.ctx().egui_wants_keyboard_input()
+    {
         return;
     }
     // ---- the keys that can be chosen ----
@@ -157,9 +86,7 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             }
         };
         match action {
-            Action::Save => {
-                save(app);
-            }
+            Action::Save => files::save(app, Then::Nothing),
             Action::Undo => app.undo(),
             Action::Redo => app.redo(),
             Action::Fit => app.view.fit(),
@@ -405,23 +332,21 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::top("toolbar").show(ui, |ui| {
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Add drawings…").clicked()
-                && let Some(files) = pick_pdfs()
-            {
-                app.add_files(&files);
+            if ui.button("Add drawings…").clicked() {
+                files::ask(app, Ask::AddDrawings);
             }
             if ui.button("Open takeoff…").clicked() {
-                open_job(app);
+                files::ask(app, Ask::OpenTakeoff);
             }
             if ui
                 .button("Save")
                 .on_hover_text(format!("Save the takeoff{}", app.keys.hint(Action::Save)))
                 .clicked()
             {
-                save(app);
+                files::save(app, Then::Nothing);
             }
             if ui.button("Save as…").clicked() {
-                save_as(app);
+                files::ask(app, Ask::SaveTakeoff(Then::Nothing));
             }
             ui.menu_button("Export CSV", |ui| {
                 if ui
@@ -429,14 +354,14 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                     .on_hover_text("Every item by sheet with totals, named measurements and quantities by zone, for a spreadsheet")
                     .clicked()
                 {
-                    export(app);
+                    files::ask(app, Ask::ExportCsv);
                 }
                 if ui
                     .button("For Accubid…")
                     .on_hover_text("A flat list to import into Accubid: one row per item (and zone) with Item, Qty, Unit, Part, Location, Group and Note. Accubid's import asks which column is which. Part is the code you give an item in its details.")
                     .clicked()
                 {
-                    export_accubid(app);
+                    files::ask(app, Ask::ExportAccubid);
                 }
             });
             if ui
@@ -444,7 +369,7 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
                 .clicked()
             {
-                export_marked(app);
+                files::ask(app, Ask::ExportMarked);
             }
             ui.separator();
             if ui
@@ -485,8 +410,9 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 app.settings_open = !app.settings_open;
             }
             ui.separator();
-            if ui
-                .selectable_label(app.ai.open, "Claude")
+            if app.platform.claude
+                && ui
+                    .selectable_label(app.ai.open, "Claude")
                 .on_hover_text("Have Claude Code work on this takeoff from a window of its own: find symbols, measure conduit, set scales, mark what is outside the cut lines.")
                 .clicked()
             {
@@ -864,7 +790,7 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                 });
             }
             if let Some(id) = revise {
-                pick_revision(app, id);
+                files::ask(app, Ask::Revision(id));
             }
             if let Some(id) = remove {
                 let name = app.job.sheet(id).map(|s| s.name.clone());
@@ -904,7 +830,7 @@ enum Act {
 }
 
 pub fn items(app: &mut App, ui: &mut egui::Ui) {
-    if !app.list.popped {
+    if !app.list.popped || !app.platform.popout {
         egui::Panel::right("items")
             .default_size(300.0)
             .show(ui, |ui| tracked(app, ui, items_body));
@@ -1227,7 +1153,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
                     "Show the list in a window of its own, to put on another screen",
                 )
             };
-            if ui.small_button(label).on_hover_text(hint).clicked() {
+            if app.platform.popout && ui.small_button(label).on_hover_text(hint).clicked() {
                 app.list.popped = !app.list.popped;
                 app.view.fit();
             }
@@ -2574,9 +2500,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         if ui.button("Save, then open").clicked() {
                             keep = false;
-                            if save(app) {
-                                app.open_job(&path);
-                            }
+                            files::save(app, Then::Open(path.clone()));
                         }
                         if ui.button("Open without saving").clicked() {
                             keep = false;
@@ -2600,10 +2524,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
                             keep = false;
-                            if save(app) {
-                                app.allow_close = true;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
+                            files::save(app, Then::Close);
                         }
                         if ui.button("Don't save").clicked() {
                             keep = false;
