@@ -40,6 +40,12 @@ fn main() -> eframe::Result {
                 .storage
                 .and_then(|s| s.get_string(estimate_app::DARK_KEY));
             app.set_dark(dark.as_deref() == Some("true"));
+            if let Some(keys) = cc
+                .storage
+                .and_then(|s| s.get_string(estimate_app::KEYS_KEY))
+            {
+                app.keys = estimate_app::keys::Keys::from_text(&keys);
+            }
             let (jobs, drawings): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|p| {
                 p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))

@@ -603,9 +603,9 @@ fn parts_drawn_on_two_sheets_are_found_from_the_column_lines() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Holding Ctrl holds a magnifier up under the pointer; a shortcut does not.
+/// Holding Shift holds a magnifier up under the pointer; a shortcut does not.
 #[test]
-fn ctrl_holds_up_a_magnifier() {
+fn shift_holds_up_a_magnifier() {
     let dir = std::env::temp_dir().join(format!("takeoff-ui-lens-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let pdf = dir.join("E-101.pdf");
@@ -627,14 +627,27 @@ fn ctrl_holds_up_a_magnifier() {
     h.run_steps(2);
     assert!(!h.state().view.magnifying());
 
-    // Held: the magnifier comes up, and what is under it is rendered for it.
-    h.event(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+    // Held: the magnifier comes up, and what is under it is rendered for it. The key itself
+    // arrives as a key press, as it does from a real keyboard.
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+    h.event(egui::Event::Key {
+        key: egui::Key::ShiftLeft,
+        pressed: true,
+        modifiers: egui::Modifiers::SHIFT,
+        repeat: false,
+        physical_key: Some(egui::Key::ShiftLeft),
+    });
     settle(&mut h, "the magnifier", |a| a.view.magnifying());
     settle(&mut h, "its render", |a| a.view.lens_sharp());
     shot(&mut h, "magnifier");
     // The view is as it was, and scrolling sets the magnifier, not the view.
     let (zoom, power) = (h.state().view.zoom, h.state().view.lens_power);
-    h.event(egui::Event::Zoom(1.5));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::SHIFT,
+    });
     h.run_steps(2);
     assert_eq!(h.state().view.zoom, zoom);
     assert!(h.state().view.lens_power > power);
@@ -642,11 +655,11 @@ fn ctrl_holds_up_a_magnifier() {
     h.hover_at(at + egui::vec2(-300.0, 320.0));
     settle(&mut h, "its render there", |a| a.view.lens_sharp());
 
-    // A key with Ctrl is a shortcut: the magnifier goes, and stays away until Ctrl is let go.
+    // A key with Shift is typing: the magnifier goes, and stays away until Shift is let go.
     h.event(egui::Event::Key {
         key: egui::Key::Y,
         pressed: true,
-        modifiers: egui::Modifiers::CTRL,
+        modifiers: egui::Modifiers::SHIFT,
         repeat: false,
         physical_key: None,
     });
@@ -657,11 +670,119 @@ fn ctrl_holds_up_a_magnifier() {
     assert!(!h.state().view.magnifying());
     h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     h.run_steps(2);
-    h.event(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
     settle(&mut h, "the magnifier again", |a| a.view.magnifying());
     h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     h.run_steps(2);
     assert!(!h.state().view.magnifying());
+
+    // Points can be set as close together as the magnifier shows them: four points of the
+    // screen apart is another point with it up, and the last point clicked again without.
+    h.state_mut().set_tool(Tool::Measure);
+    let a = h.state().view.to_page(at + egui::vec2(-200.0, 200.0));
+    let b = h.state().view.to_page(at + egui::vec2(-196.0, 200.0));
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    click(&mut h, a);
+    click(&mut h, b);
+    assert_eq!(h.state().measure.len(), 1, "too near to be another point");
+    h.event(egui::Event::ModifiersChanged(
+        egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+    ));
+    h.hover_at(screen(&h, b));
+    settle(&mut h, "the magnifier while measuring", |a| {
+        a.view.magnifying()
+    });
+    click(&mut h, b);
+    assert_eq!(
+        h.state().measure.len(),
+        2,
+        "a point of its own in the magnifier"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The settings window sets the key for each thing; a key press does one thing only.
+#[test]
+fn keys_are_chosen_in_settings() {
+    use estimate_app::keys::Action;
+    let dir = std::env::temp_dir().join(format!("takeoff-ui-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("E-101.pdf");
+    std::fs::write(&pdf, drawing()).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&[pdf]);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    assert!(h.state().settings_open);
+    shot(&mut h, "settings");
+
+    // F for Select: Fit loses it and keeps its other key.
+    h.state_mut().choosing = Some((Action::Select, 0));
+    h.run_steps(1);
+    shot(&mut h, "settings-choosing");
+    h.key_press(egui::Key::F);
+    h.run_steps(2);
+    assert_eq!(h.state().choosing, None);
+    assert_eq!(h.state().keys.label(Action::Select), "F");
+    assert_eq!(h.state().keys.label(Action::Fit), "0");
+    shot(&mut h, "settings-lost");
+    h.key_press(egui::Key::C);
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Count);
+    h.key_press(egui::Key::V);
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Count, "V is no longer a key");
+    h.key_press(egui::Key::F);
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Select);
+
+    // The keys that keep their jobs are refused, and Esc leaves the choice as it was
+    // without doing what Esc does.
+    h.key_press(egui::Key::C);
+    h.run_steps(2);
+    h.state_mut().choosing = Some((Action::Select, 1));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().choosing, Some((Action::Select, 1)));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert_eq!(h.state().choosing, None);
+    assert_eq!(h.state().keys.label(Action::Select), "F");
+    assert_eq!(h.state().tool, Tool::Count);
+
+    // The magnifier on Ctrl instead: the modifier itself is the key pressed.
+    h.state_mut().choosing = Some((Action::Magnify, 0));
+    h.event(egui::Event::Key {
+        key: egui::Key::ControlLeft,
+        pressed: true,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        repeat: false,
+        physical_key: Some(egui::Key::ControlLeft),
+    });
+    h.run_steps(2);
+    assert_eq!(h.state().keys.label(Action::Magnify), "Ctrl");
+    assert_eq!(h.state().keys.label(Action::Square), "Shift");
+    h.state_mut().settings_open = false;
+    let at = screen(&h, [256.0, 76.0]);
+    h.hover_at(at);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+    h.run_steps(2);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    h.run_steps(2);
+    assert!(!h.state().view.magnifying(), "Shift no longer magnifies");
+    h.event(egui::Event::ModifiersChanged(
+        egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+    ));
+    settle(&mut h, "the magnifier on Ctrl", |a| a.view.magnifying());
     std::fs::remove_dir_all(&dir).ok();
 }
 

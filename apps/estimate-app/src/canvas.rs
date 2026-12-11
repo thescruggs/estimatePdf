@@ -1,8 +1,8 @@
 //! The sheet on screen: the rendered page, the takeoff drawn over it, and the tools' clicks.
 
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Sense, Shape, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2,
+    Align2, Color32, CursorIcon, FontId, PointerButton, Pos2, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +13,11 @@ use takeoff::{
     snap::{Snap, SnapKind},
 };
 
-use crate::{App, Lane, Mode, Tool, fmt_length, fmt_quantity, outline};
+use crate::{
+    App, Lane, Mode, Tool, fmt_length, fmt_quantity,
+    keys::{self, Action},
+    outline,
+};
 
 /// The whole page at a modest resolution; shown at once and under the sharp detail.
 const BASE_TAG: u64 = 1;
@@ -29,12 +33,13 @@ const TILE_LIMIT: usize = 27;
 /// Tiles taken in per frame, so a burst of finished ones doesn't make a frame late.
 const TILES_PER_FRAME: usize = 3;
 
-/// The side of the magnifier held up with Ctrl, in screen points.
+/// The side of the magnifier, in screen points.
 const LENS_SIDE: f32 = 280.0;
 /// How far the magnifier enlarges to begin with, and the least and most it can be set to.
 const LENS_POWER: f32 = 3.0;
 const LENS_RANGE: (f32, f32) = (1.5, 12.0);
-/// How long Ctrl is held before the magnifier shows, so Ctrl+S or Ctrl+Z doesn't flash it.
+/// How long the key is held before the magnifier shows, so a shortcut or a capital letter
+/// doesn't flash it.
 const LENS_WAIT: f64 = 0.12;
 /// The tag of the magnifier's render requests.
 const LENS_TAG: u64 = u64::MAX;
@@ -91,13 +96,13 @@ pub struct View {
     pub hover: Option<Snap>,
     /// A mouse button is held down on the sheet (panning, drawing).
     pub pressed: bool,
-    /// Where the magnifier is held up (Ctrl), on screen.
+    /// Where the magnifier is held up, on screen.
     lens: Option<Pos2>,
     /// How many times the magnifier enlarges what is on screen.
     pub lens_power: f32,
-    /// Since when Ctrl has been held over the sheet.
+    /// Since when the magnifier's key has been held over the sheet.
     lens_since: Option<f64>,
-    /// Ctrl is held for a shortcut (another key came with it), not for the magnifier.
+    /// The key is held for a shortcut (another key came with it), not for the magnifier.
     lens_quiet: bool,
 }
 
@@ -172,6 +177,15 @@ impl View {
     /// Whether the magnifier is held up.
     pub fn magnifying(&self) -> bool {
         self.lens.is_some()
+    }
+
+    /// How many times finer than the view the pointer is aimed: what the magnifier enlarges
+    /// by while it is up, and 1 otherwise.
+    pub fn aim(&self) -> f32 {
+        match self.lens {
+            Some(_) => (self.zoom * self.lens_power).clamp(0.02, 300.0) / self.zoom,
+            None => 1.0,
+        }
     }
 
     /// Whether the magnifier shows a render made for it.
@@ -432,27 +446,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- pan and zoom ----
     let hovered = ui.rect_contains_pointer(rect);
-    let mods = ui.input(|i| i.modifiers);
-    // Ctrl held on its own holds a magnifier up under the pointer. A key pressed with it makes
-    // it a shortcut instead, until Ctrl is let go.
+    // Its key held on its own holds a magnifier up under the pointer. A key pressed with it
+    // makes it a shortcut instead, until it is let go.
     let shortcut = ui.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key { pressed: true, .. }
-                    | egui::Event::Copy
-                    | egui::Event::Cut
-                    | egui::Event::Paste(_)
-            )
+        i.events.iter().any(|e| match e {
+            // The modifier keys arrive as keys too, and so does the magnifier's own: they are
+            // not what makes a shortcut.
+            egui::Event::Key {
+                key, pressed: true, ..
+            } => !keys::is_modifier(*key) && !app.keys.holds(Action::Magnify, *key),
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => true,
+            _ => false,
         })
     });
-    if !mods.ctrl {
+    let key = app.keys.held(Action::Magnify, ui);
+    if !key {
         app.view.lens_quiet = false;
     } else if shortcut {
         app.view.lens_quiet = true;
     }
     let now = ui.input(|i| i.time);
-    let held = mods.ctrl && !app.view.lens_quiet && hovered && app.dialog.is_none();
+    let held = key && !app.view.lens_quiet && hovered && app.dialog.is_none();
     app.view.lens = None;
     if !held {
         app.view.lens_since = None;
@@ -463,9 +477,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let lens = app.view.lens;
     if hovered {
+        // Shift turns the wheel sideways, so with the magnifier up either way counts.
         let (scroll, pinch, pos) = ui.input(|i| {
+            let d = i.smooth_scroll_delta;
             (
-                i.smooth_scroll_delta.y,
+                if lens.is_some() { d.y + d.x } else { d.y },
                 i.zoom_delta(),
                 i.pointer.hover_pos(),
             )
@@ -479,7 +495,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.view.zoom_about(pos, factor);
         }
     }
-    let space = ui.input(|i| i.key_down(Key::Space)) && !ui.ctx().egui_wants_keyboard_input();
+    let space = app.keys.held(Action::Pan, ui);
     let panning = resp.dragged_by(PointerButton::Middle)
         || resp.dragged_by(PointerButton::Secondary)
         || (resp.dragged_by(PointerButton::Primary) && (app.tool == Tool::Select || space));
@@ -503,8 +519,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     } else {
         None
     };
-    let snapping = matches!(app.tool, Tool::Measure | Tool::Calibrate) && !mods.alt;
-    let radius = 9.0 / f64::from(app.view.zoom);
+    let snapping =
+        matches!(app.tool, Tool::Measure | Tool::Calibrate) && !app.keys.held(Action::NoSnap, ui);
+    let square_held = app.keys.held(Action::Square, ui);
+    // With the magnifier up the pointer is aimed in what it shows, so how near counts as
+    // "on" a point or a line is measured there: points can be set as close as they look.
+    let fine = app.view.aim();
+    let radius = 9.0 / f64::from(app.view.zoom * fine);
     let place = |app: &App, pos: Pos2| -> Snap {
         let raw = app.view.to_page(pos);
         let free = Snap {
@@ -512,7 +533,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             kind: SnapKind::Free,
         };
         match (app.tool, app.measure.last()) {
-            (Tool::Measure, Some(last)) if mods.shift => Snap {
+            (Tool::Measure, Some(last)) if square_held => Snap {
                 point: square(*last, raw),
                 ..free
             },
@@ -539,7 +560,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Tool::Select => {
             if let Some(pos) = click {
                 let at = app.view.to_page(pos);
-                let reach = 6.0 / f64::from(app.view.zoom);
+                let reach = 6.0 / f64::from(app.view.zoom * fine);
                 app.selected = app
                     .job
                     .run_at(sheet, at, reach)
@@ -557,7 +578,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     (!i.hidden && !mark.excluded).then(|| (i.id, i.name.clone()))
                 }) {
                     app.active = Some(item);
-                    app.status = format!("{name}. Choose Add / remove (C) to correct its count.");
+                    app.status = format!(
+                        "{name}. Choose Add / remove{} to correct its count.",
+                        app.keys.hint(Action::Count)
+                    );
                 } else if let Some(region) = app.job.region_at(sheet, at) {
                     app.selected_region = Some(region.id);
                     app.status = "Region selected. Delete removes it.".into();
@@ -648,7 +672,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 && app.dialog.is_none()
             {
                 let p = place(app, pos).point;
-                let near = |q: &Point| app.view.to_screen(*q).distance(pos) < 7.0;
+                let near = |q: &Point| app.view.to_screen(*q).distance(pos) * fine < 7.0;
                 // A click on the first corner closes the polygon; so does one on the last
                 // corner again (the second click of a double-click).
                 let closes = app.measure.len() >= 3
@@ -704,7 +728,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let again = app
                     .measure
                     .last()
-                    .is_some_and(|last| app.view.to_screen(*last).distance(pos) < 6.0);
+                    .is_some_and(|last| app.view.to_screen(*last).distance(pos) * fine < 6.0);
                 if !again {
                     app.measure.push(p);
                 } else if app.measure.len() >= 2 {
@@ -717,7 +741,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         Tool::Trace => {
             if let Some(pos) = click {
-                app.trace_at(app.view.to_page(pos), 6.0 / f64::from(app.view.zoom));
+                app.trace_at(app.view.to_page(pos), 6.0 / f64::from(app.view.zoom * fine));
             }
         }
         Tool::Calibrate => {

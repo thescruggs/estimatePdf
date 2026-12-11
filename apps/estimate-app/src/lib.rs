@@ -8,6 +8,7 @@ mod ai_job;
 mod ai_read;
 mod ai_tools;
 mod canvas;
+pub mod keys;
 mod panels;
 
 use std::{
@@ -78,16 +79,16 @@ impl Tool {
         }
     }
 
-    /// The key that chooses this tool.
-    pub fn key(self) -> &'static str {
+    /// What its key is set as.
+    pub fn action(self) -> keys::Action {
         match self {
-            Tool::Select => "V",
-            Tool::Symbol => "P",
-            Tool::Count => "C",
-            Tool::Measure => "L",
-            Tool::Trace => "T",
-            Tool::Calibrate => "K",
-            Tool::Region => "R",
+            Tool::Select => keys::Action::Select,
+            Tool::Symbol => keys::Action::PickSymbol,
+            Tool::Count => keys::Action::Count,
+            Tool::Measure => keys::Action::Line,
+            Tool::Trace => keys::Action::Trace,
+            Tool::Calibrate => keys::Action::Calibrate,
+            Tool::Region => keys::Action::Regions,
         }
     }
 
@@ -103,7 +104,7 @@ impl Tool {
                 "Click a missed symbol to add it. Click a counted symbol to remove it from the count. Drag a highlight to move it."
             }
             Tool::Measure => {
-                "Click along the run. To finish: double-click, click the last point again, press Enter or choose Finish. Backspace undoes a point, Esc cancels, Shift keeps lines square, Alt turns snapping off."
+                "Click along the run. To finish: double-click, click the last point again, press Enter or choose Finish. Backspace undoes a point, Esc cancels."
             }
             Tool::Trace => {
                 "Click a line: the whole connected run it belongs to is measured for you. Needs real lines in the PDF; where nothing is picked up, use Measure."
@@ -298,35 +299,6 @@ pub fn fmt_quantity(v: f64, unit: Unit, volume: bool) -> String {
         unit.name()
     )
 }
-
-/// The keyboard shortcuts, for the toolbar's help.
-pub const SHORTCUTS: &str = "Tools\n\
-  V  Select\n\
-  P  Pick symbol\n\
-  C  Add / remove counted symbols\n\
-  L  Measure a line\n\
-  A  Measure an area (the shape used last)\n\
-  O  Measure a volume\n\
-  X  Cut-out\n\
-  T  Trace run\n\
-  K  Calibrate the scale\n\
-  R  Regions (the kind used last)\n\
-View\n\
-  F or 0  Fit the sheet\n\
-  + / -  Zoom in and out\n\
-  Page Down / Page Up  Next and previous sheet\n\
-  D  Dark sheet\n\
-  H  Hide or show the selected item\n\
-  Space + drag  Pan\n\
-  Hold Ctrl  Magnify under the pointer (scroll for more or less)\n\
-Drawing\n\
-  Enter  Finish a run or polygon\n\
-  Backspace  Undo the last point\n\
-  Esc  Cancel what is being drawn, then deselect, then Select\n\
-  Shift  Keep lines square    Alt  No snapping\n\
-  Delete  Remove the selected measurement or region\n\
-File\n\
-  Ctrl+S  Save    Ctrl+Z  Undo    Ctrl+Shift+Z or Ctrl+Y  Redo";
 
 /// Which sheets a scale applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -728,6 +700,8 @@ const PAGE_CACHE: usize = 4;
 const UNDO_LIMIT: usize = 100;
 /// Where the dark-sheet preference is kept between runs.
 pub const DARK_KEY: &str = "dark-sheet";
+/// The name the chosen keys are remembered under between runs.
+pub const KEYS_KEY: &str = "keys";
 
 pub struct App {
     pub job: Job,
@@ -790,6 +764,14 @@ pub struct App {
     pub rename: Option<Rename>,
     /// Show sheets light-on-dark.
     pub dark: bool,
+    /// The keys chosen for what can be done from the keyboard.
+    pub keys: keys::Keys,
+    /// The settings window is open.
+    pub settings_open: bool,
+    /// The key being chosen in it: the action, and which of its two keys.
+    pub choosing: Option<(keys::Action, usize)>,
+    /// What the last choice of a key did to another, or why it was refused.
+    pub(crate) keys_note: String,
     scale_text: String,
     scale_text_for: Option<u64>,
     allow_close: bool,
@@ -904,6 +886,10 @@ impl App {
             moving: None,
             rename: None,
             dark: false,
+            keys: keys::Keys::default(),
+            settings_open: false,
+            choosing: None,
+            keys_note: String::new(),
             scale_text: String::new(),
             scale_text_for: None,
             allow_close: false,
@@ -1761,7 +1747,7 @@ impl App {
             Ok(())
         });
         if let (Some(()), Some(name)) = (removed, name) {
-            self.say(format!("Deleted {name}. Ctrl+Z brings it back."));
+            self.say(format!("Deleted {name}. {}", self.keys.undo_hint()));
         }
         self.counting.remove(&id);
         if self.active == Some(id) {
@@ -1797,11 +1783,15 @@ impl App {
                 .find(|i| i.what() == kind)
                 .map(|i| i.id);
         }
-        self.say(match tool {
+        let mut hint = String::from(match tool {
             Tool::Measure => self.mode.hint(),
             Tool::Region => self.region.hint(),
             _ => tool.hint(),
         });
+        if tool == Tool::Measure {
+            hint += &self.keys.measuring_hint();
+        }
+        self.say(hint);
     }
 
     // ---- counting ----
@@ -2899,7 +2889,7 @@ impl App {
                 job.remove_region(region);
                 Ok(())
             });
-            self.say("Region removed. Ctrl+Z brings it back.");
+            self.say(format!("Region removed. {}", self.keys.undo_hint()));
             return;
         }
         if let Some((item, run)) = self.selected.take() {
@@ -2909,7 +2899,7 @@ impl App {
                 }
                 Ok(())
             });
-            self.say("Measurement removed. Ctrl+Z brings it back.");
+            self.say(format!("Measurement removed. {}", self.keys.undo_hint()));
         }
     }
 
@@ -3237,6 +3227,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(DARK_KEY, self.dark.to_string());
+        storage.set_string(KEYS_KEY, self.keys.to_text());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3252,5 +3243,6 @@ impl eframe::App for App {
             )
             .show(ui, |ui| canvas::show(self, ui));
         panels::dialogs(self, ui);
+        panels::settings(self, ui);
     }
 }

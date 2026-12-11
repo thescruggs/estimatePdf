@@ -10,6 +10,7 @@ use takeoff::job::Kind;
 use crate::{
     App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, Totals, ZoneTarget, fmt_length,
     fmt_quantity,
+    keys::{self, Action},
 };
 
 fn pick_pdfs() -> Option<Vec<PathBuf>> {
@@ -137,21 +138,64 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             app.add_files(&pdfs);
         }
     }
-    if app.dialog.is_some() || ui.ctx().egui_wants_keyboard_input() {
+    if app.dialog.is_some() || app.choosing.is_some() || ui.ctx().egui_wants_keyboard_input() {
         return;
     }
-    let pressed = |ui: &mut egui::Ui, m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
-    if pressed(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-        || pressed(ui, Modifiers::COMMAND, Key::Y)
-    {
-        app.redo();
-    } else if pressed(ui, Modifiers::COMMAND, Key::Z) {
-        app.undo();
+    // ---- the keys that can be chosen ----
+    let shape = app.mode.shape().unwrap_or(ShapeKind::Polygon);
+    let centre = app.view.rect.center();
+    for action in app.keys.pressed(ui) {
+        // A stray key must not throw away a half-drawn run or polygon.
+        let tool = |app: &mut App, tool: Tool| {
+            if app.may_switch() {
+                app.set_tool(tool);
+            }
+        };
+        let mode = |app: &mut App, mode: Mode| {
+            if app.may_switch() {
+                app.set_mode(mode);
+            }
+        };
+        match action {
+            Action::Save => {
+                save(app);
+            }
+            Action::Undo => app.undo(),
+            Action::Redo => app.redo(),
+            Action::Fit => app.view.fit(),
+            Action::ZoomIn => app.view.zoom_about(centre, 1.25),
+            Action::ZoomOut => app.view.zoom_about(centre, 0.8),
+            Action::NextSheet => app.step_sheet(1),
+            Action::PrevSheet => app.step_sheet(-1),
+            Action::Dark => app.set_dark(!app.dark),
+            Action::Hide => {
+                if let Some(item) = app.active
+                    && let Some(hidden) = app.job.item(item).map(|i| i.hidden)
+                {
+                    app.set_hidden(item, !hidden);
+                }
+            }
+            Action::Select => tool(app, Tool::Select),
+            Action::PickSymbol => tool(app, Tool::Symbol),
+            Action::Count => tool(app, Tool::Count),
+            Action::Trace => tool(app, Tool::Trace),
+            Action::Calibrate => tool(app, Tool::Calibrate),
+            Action::Line => mode(app, Mode::Line),
+            Action::Area => mode(app, Mode::Area(shape)),
+            Action::Volume => mode(app, Mode::Volume(shape)),
+            Action::Cutout => mode(app, Mode::Cutout(shape)),
+            Action::Regions => {
+                if app.may_switch() {
+                    app.set_region(app.region);
+                }
+            }
+            // These last while held: the sheet looks at them itself.
+            Action::Magnify | Action::Pan | Action::Square | Action::NoSnap => {}
+        }
     }
-    if pressed(ui, Modifiers::COMMAND, Key::S) {
-        save(app);
-    }
-    if pressed(ui, Modifiers::NONE, Key::Escape) {
+    // ---- the keys that keep their jobs ----
+    let pressed = |ui: &mut egui::Ui, k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+    if pressed(ui, Key::Escape) {
         if !app.measure.is_empty() {
             app.measure.clear();
         } else if !app.calibrate.is_empty() {
@@ -163,81 +207,162 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             app.set_tool(Tool::Select);
         }
     }
-    if pressed(ui, Modifiers::NONE, Key::Enter) && app.tool == Tool::Measure {
+    if pressed(ui, Key::Enter) && app.tool == Tool::Measure {
         app.finish_measure();
     }
-    if pressed(ui, Modifiers::NONE, Key::Backspace) {
+    if pressed(ui, Key::Backspace) {
         if app.tool == Tool::Measure && !app.measure.is_empty() {
             app.measure.pop();
         } else {
             app.delete_selected();
         }
     }
-    if pressed(ui, Modifiers::NONE, Key::Delete) {
+    if pressed(ui, Key::Delete) {
         app.delete_selected();
     }
-    // Single keys, only without Ctrl, Alt or Cmd so they never shadow a command.
-    if ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt) {
+}
+
+/// The settings window: the dark sheet, and the key for each thing done from the keyboard.
+pub fn settings(app: &mut App, ui: &mut egui::Ui) {
+    if !app.settings_open {
+        app.choosing = None;
         return;
     }
-    // ---- view ----
-    if pressed(ui, Modifiers::NONE, Key::F) || pressed(ui, Modifiers::NONE, Key::Num0) {
-        app.view.fit();
-    }
-    let centre = app.view.rect.center();
-    if pressed(ui, Modifiers::NONE, Key::Plus) || pressed(ui, Modifiers::NONE, Key::Equals) {
-        app.view.zoom_about(centre, 1.25);
-    }
-    if pressed(ui, Modifiers::NONE, Key::Minus) {
-        app.view.zoom_about(centre, 0.8);
-    }
-    if pressed(ui, Modifiers::NONE, Key::PageDown) {
-        app.step_sheet(1);
-    }
-    if pressed(ui, Modifiers::NONE, Key::PageUp) {
-        app.step_sheet(-1);
-    }
-    if pressed(ui, Modifiers::NONE, Key::D) {
-        app.set_dark(!app.dark);
-    }
-    if pressed(ui, Modifiers::NONE, Key::H)
-        && let Some(item) = app.active
-        && let Some(hidden) = app.job.item(item).map(|i| i.hidden)
+    if let Some((action, slot)) = app.choosing
+        && let Some(chosen) = keys::choose(ui, action)
     {
-        app.set_hidden(item, !hidden);
+        app.choosing = None;
+        app.keys_note.clear();
+        match chosen {
+            keys::Chosen::Cancel => {}
+            keys::Chosen::Clear => {
+                // Clearing is always allowed.
+                let _ = app.keys.set(action, slot, None);
+            }
+            keys::Chosen::Chord(chord) => match app.keys.set(action, slot, Some(chord)) {
+                Ok(lost) if lost.is_empty() => {}
+                Ok(lost) => {
+                    let names: Vec<&str> = lost.iter().map(|a| a.label()).collect();
+                    app.keys_note = format!(
+                        "{} was the key for \u{201c}{}\u{201d}, which has lost it.",
+                        chord.text(),
+                        names.join("\u{201d} and \u{201c}")
+                    );
+                }
+                Err(why) => {
+                    app.keys_note = why;
+                    app.choosing = Some((action, slot));
+                }
+            },
+        }
     }
-    // ---- tools ----
-    enum Pick {
-        Tool(Tool),
-        Mode(Mode),
-        Region,
-    }
-    let shape = app.mode.shape().unwrap_or(ShapeKind::Polygon);
-    let keys = [
-        (Key::V, Pick::Tool(Tool::Select)),
-        (Key::P, Pick::Tool(Tool::Symbol)),
-        (Key::C, Pick::Tool(Tool::Count)),
-        (Key::L, Pick::Mode(Mode::Line)),
-        (Key::A, Pick::Mode(Mode::Area(shape))),
-        (Key::O, Pick::Mode(Mode::Volume(shape))),
-        (Key::X, Pick::Mode(Mode::Cutout(shape))),
-        (Key::T, Pick::Tool(Tool::Trace)),
-        (Key::K, Pick::Tool(Tool::Calibrate)),
-        (Key::R, Pick::Region),
-    ];
-    for (key, pick) in keys {
-        if !pressed(ui, Modifiers::NONE, key) {
-            continue;
-        }
-        // A stray key must not throw away a half-drawn run or polygon.
-        if !app.may_switch() {
-            break;
-        }
-        match pick {
-            Pick::Tool(tool) => app.set_tool(tool),
-            Pick::Mode(mode) => app.set_mode(mode),
-            Pick::Region => app.set_region(app.region),
-        }
+    let ctx = ui.ctx().clone();
+    let mut open = true;
+    egui::Window::new("Settings")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(ctx.content_rect().center() - egui::vec2(230.0, 300.0))
+        .show(&ctx, |ui| {
+            let mut dark = app.dark;
+            if ui
+                .checkbox(&mut dark, "Dark sheet")
+                .on_hover_text("Show drawings as light lines on a dark background.")
+                .changed()
+            {
+                app.set_dark(dark);
+            }
+            ui.separator();
+            ui.label(RichText::new("Keys").strong());
+            ui.label(
+                "Click a key, then press the one to use instead. Backspace takes the key away; \
+                 Esc leaves it as it was.",
+            );
+            if !app.keys_note.is_empty() {
+                ui.colored_label(Color32::from_rgb(200, 120, 0), &app.keys_note);
+            }
+            egui::ScrollArea::vertical()
+                .max_height(430.0)
+                .show(ui, |ui| {
+                    for group in keys::GROUPS {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(group).strong());
+                        egui::Grid::new(("keys", group))
+                            .num_columns(3)
+                            .min_col_width(110.0)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for action in Action::ALL.into_iter().filter(|a| a.group() == group)
+                                {
+                                    // The same width in every group, so the keys line up.
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(200.0, 20.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(200.0);
+                                            ui.label(action.label());
+                                        },
+                                    );
+                                    for (slot, chord) in
+                                        app.keys.get(action).into_iter().enumerate()
+                                    {
+                                        let choosing = app.choosing == Some((action, slot));
+                                        let text = if choosing {
+                                            "Press a key…".to_string()
+                                        } else {
+                                            chord.map_or("—".to_string(), |c| c.text())
+                                        };
+                                        let button = egui::Button::new(text)
+                                            .selected(choosing)
+                                            .min_size(egui::vec2(110.0, 20.0));
+                                        if ui.add(button).clicked() {
+                                            app.choosing = (!choosing).then_some((action, slot));
+                                            app.keys_note.clear();
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Always").strong());
+                    egui::Grid::new("keys-fixed")
+                        .num_columns(2)
+                        .min_col_width(110.0)
+                        .show(ui, |ui| {
+                            for (key, what) in [
+                                ("Enter", "Finish a run or polygon"),
+                                ("Backspace", "Undo the last point"),
+                                ("Esc", "Cancel what is being drawn, or deselect"),
+                                ("Delete", "Remove the selected measurement or region"),
+                                (
+                                    "Scroll",
+                                    "Zoom; with the magnifier up, magnify more or less",
+                                ),
+                            ] {
+                                ui.label(key);
+                                ui.label(what);
+                                ui.end_row();
+                            }
+                        });
+                });
+            ui.separator();
+            if ui
+                .add_enabled(
+                    app.keys != keys::Keys::default(),
+                    egui::Button::new("Usual keys"),
+                )
+                .on_hover_text("Set every key back to what it was at first")
+                .clicked()
+            {
+                app.keys = keys::Keys::default();
+                app.choosing = None;
+                app.keys_note.clear();
+            }
+        });
+    if !open {
+        app.settings_open = false;
+        app.choosing = None;
     }
 }
 
@@ -288,7 +413,11 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Open takeoff…").clicked() {
                 open_job(app);
             }
-            if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
+            if ui
+                .button("Save")
+                .on_hover_text(format!("Save the takeoff{}", app.keys.hint(Action::Save)))
+                .clicked()
+            {
                 save(app);
             }
             if ui.button("Save as…").clicked() {
@@ -320,14 +449,14 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             ui.separator();
             if ui
                 .add_enabled(app.can_undo(), egui::Button::new("Undo"))
-                .on_hover_text("Ctrl+Z")
+                .on_hover_text(format!("Undo{}", app.keys.hint(Action::Undo)))
                 .clicked()
             {
                 app.undo();
             }
             if ui
                 .add_enabled(app.can_redo(), egui::Button::new("Redo"))
-                .on_hover_text("Ctrl+Shift+Z or Ctrl+Y")
+                .on_hover_text(format!("Redo{}", app.keys.hint(Action::Redo)))
                 .clicked()
             {
                 app.redo();
@@ -335,7 +464,7 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             ui.separator();
             if ui
                 .button("Fit")
-                .on_hover_text("Show the whole sheet (F)")
+                .on_hover_text(format!("Show the whole sheet{}", app.keys.hint(Action::Fit)))
                 .clicked()
             {
                 app.view.fit();
@@ -343,14 +472,18 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
             let mut dark = app.dark;
             if ui
                 .checkbox(&mut dark, "Dark sheet")
-                .on_hover_text("Show the drawing as light lines on a dark background (D). Colours keep their hue. Only the view changes, not the PDF.")
+                .on_hover_text(format!("Show the drawing as light lines on a dark background{}. Colours keep their hue. Only the view changes, not the PDF.", app.keys.hint(Action::Dark)))
                 .changed()
             {
                 app.set_dark(dark);
             }
-            ui.menu_button("Keys", |ui| {
-                ui.add(egui::Label::new(crate::SHORTCUTS).wrap_mode(egui::TextWrapMode::Extend));
-            });
+            if ui
+                .selectable_label(app.settings_open, "Settings")
+                .on_hover_text("The keys for the tools and the view, and how sheets are shown.")
+                .clicked()
+            {
+                app.settings_open = !app.settings_open;
+            }
             ui.separator();
             if ui
                 .selectable_label(app.ai.open, "Claude")
@@ -384,7 +517,7 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 }
                 if ui
                     .selectable_label(app.tool == tool, tool.label())
-                    .on_hover_text(format!("{} ({})", tool.hint(), tool.key()))
+                    .on_hover_text(format!("{}{}", tool.hint(), app.keys.hint(tool.action())))
                     .clicked()
                     && app.may_switch()
                 {
@@ -425,7 +558,10 @@ fn measure_menu(app: &mut App, ui: &mut egui::Ui) {
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         if ui
             .button("Line")
-            .on_hover_text("A run, clicked along: a length (L)")
+            .on_hover_text(format!(
+                "A run, clicked along: a length{}",
+                app.keys.hint(Action::Line)
+            ))
             .clicked()
         {
             pick = Some(Mode::Line);
@@ -738,7 +874,8 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                 });
                 if let (Some(()), Some(name)) = (removed, name) {
                     app.say(format!(
-                        "Removed {name} and what was taken off on it. Ctrl+Z brings it back."
+                        "Removed {name} and what was taken off on it. {}",
+                        app.keys.undo_hint()
                     ));
                 }
                 app.pages.remove(&id);
