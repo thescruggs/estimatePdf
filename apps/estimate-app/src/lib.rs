@@ -825,6 +825,10 @@ pub struct App {
     /// The lists at the sides are shown (they can be put away where room is short).
     pub show_sheets: bool,
     pub show_list: bool,
+    /// When the takeoff was last saved by itself (the window's clock), and whether the
+    /// window was in front then.
+    autosaved_at: f64,
+    in_front: bool,
 }
 
 /// What the computer the window is on is like. A desktop to begin with.
@@ -844,6 +848,9 @@ pub struct Platform {
     pub tile_limit: usize,
     /// Tile renderers running at once, at most.
     pub lanes: usize,
+    /// The takeoff is saved by itself this many seconds after a change, and when the app is
+    /// left: where an app in the background can be closed without being asked.
+    pub autosave: Option<f64>,
 }
 
 impl Platform {
@@ -855,6 +862,7 @@ impl Platform {
             popout: true,
             tile_limit: 27,
             lanes: 8,
+            autosave: None,
         }
     }
 
@@ -867,8 +875,54 @@ impl Platform {
             popout: false,
             tile_limit: 9,
             lanes: 3,
+            autosave: Some(20.0),
         }
     }
+}
+
+/// A file that is not where a takeoff says, looked for in the app's folder by the end of its
+/// path: the most of it that is found there.
+fn refind(folder: &Path, file: &Path) -> Option<PathBuf> {
+    if file.exists() {
+        return None;
+    }
+    let parts: Vec<_> = file.components().collect();
+    (1..parts.len())
+        .map(|skip| folder.join(parts[skip..].iter().collect::<PathBuf>()))
+        .find(|p| p.is_file())
+}
+
+/// A name in `dir` that nothing has yet: `stem.ext`, or `stem (2).ext` and so on.
+fn fresh_name(dir: &Path, stem: &str, extension: &str) -> PathBuf {
+    (1..)
+        .map(|n| match n {
+            1 => dir.join(format!("{stem}.{extension}")),
+            n => dir.join(format!("{stem} ({n}).{extension}")),
+        })
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(format!("{stem}.{extension}")))
+}
+
+/// Today's date (UTC), as `2026-12-11`.
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    civil((secs / 86_400) as i64)
+}
+
+/// The date of a day counted from 1970-01-01.
+fn civil(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 impl Default for App {
@@ -985,6 +1039,8 @@ impl App {
             sticky_no_snap: false,
             show_sheets: true,
             show_list: true,
+            autosaved_at: 0.0,
+            in_front: true,
         }
     }
 
@@ -3094,6 +3150,19 @@ impl App {
                 // The list is filtered and grouped as it was when the takeoff was saved.
                 self.list.restore(&job.list);
                 self.job = job;
+                // Where the app's folder is can change (an update moves it), and a takeoff
+                // names the drawings that are not beside it by their whole path.
+                if let Some(folder) = &self.platform.folder {
+                    for sheet in &mut self.job.sheets {
+                        for file in std::iter::once(&mut sheet.file)
+                            .chain(sheet.previous.as_mut().map(|p| &mut p.file))
+                        {
+                            if let Some(found) = refind(folder, file) {
+                                *file = found;
+                            }
+                        }
+                    }
+                }
                 self.epoch += 1;
                 self.revision += 1;
                 self.stale.clear();
@@ -3136,15 +3205,8 @@ impl App {
     }
 
     pub fn save_job(&mut self, path: &Path) -> bool {
-        // How the list is filtered and grouped goes into the file, not into the job being
-        // worked on: there it would make an undo step of every letter typed in the filter.
-        let mut saved = self.job.clone();
-        saved.list = self.list.layout();
-        match saved.save(path) {
+        match self.write_job(path) {
             Ok(()) => {
-                self.job_path = Some(path.to_path_buf());
-                self.saved_here = true;
-                self.dirty = false;
                 self.say(format!("Saved {}", path.display()));
                 true
             }
@@ -3152,6 +3214,59 @@ impl App {
                 self.say(format!("NOT saved: {e}"));
                 false
             }
+        }
+    }
+
+    fn write_job(&mut self, path: &Path) -> Result<(), String> {
+        // How the list is filtered and grouped goes into the file, not into the job being
+        // worked on: there it would make an undo step of every letter typed in the filter.
+        let mut saved = self.job.clone();
+        saved.list = self.list.layout();
+        saved.save(path).map_err(|e| e.to_string())?;
+        self.job_path = Some(path.to_path_buf());
+        self.saved_here = true;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Save the takeoff by itself where the platform asks for it: some seconds after a
+    /// change, and at once when the window is left. A takeoff not yet saved anywhere is
+    /// given a name of its own beside its first drawing.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let (Some(every), Some(folder)) = (self.platform.autosave, self.platform.folder.clone())
+        else {
+            return;
+        };
+        let (now, in_front) = ctx.input(|i| (i.time, i.viewport().focused.unwrap_or(true)));
+        let left = self.in_front && !in_front;
+        self.in_front = in_front;
+        // Not in the middle of something: a drag, a value being typed, a question open.
+        let busy = self.view.pressed || self.tweaking || self.dialog.is_some();
+        if !self.dirty || self.job.sheets.is_empty() || (busy && !left) {
+            return;
+        }
+        let due = self.autosaved_at + every;
+        if !left && now < due {
+            ctx.request_repaint_after_secs((due - now) as f32);
+            return;
+        }
+        self.autosaved_at = now;
+        let path = self.job_path.clone().unwrap_or_else(|| {
+            let dir = self
+                .job
+                .sheets
+                .first()
+                .and_then(|s| s.file.parent())
+                .filter(|d| d.starts_with(&folder) && d.is_dir())
+                .map_or(folder.clone(), Path::to_path_buf);
+            fresh_name(&dir, &format!("Takeoff {}", today()), "json")
+        });
+        match self.write_job(&path) {
+            Ok(()) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                self.say(format!("Saved as {}", name.unwrap_or_default()));
+            }
+            Err(e) => self.say(format!("NOT saved: {e}")),
         }
     }
 
@@ -3316,6 +3431,7 @@ impl eframe::App for App {
             self.ctx = Some(ctx.clone());
         }
         self.poll();
+        self.autosave(ctx);
         // Closing with unsaved work asks first.
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3349,5 +3465,43 @@ impl eframe::App for App {
         panels::dialogs(self, ui);
         panels::settings(self, ui);
         files::browser(self, ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_are_dated() {
+        assert_eq!(civil(0), "1970-01-01");
+        assert_eq!(civil(59), "1970-03-01");
+        assert_eq!(civil(11_016), "2000-02-29");
+        assert_eq!(civil(20_798), "2026-12-11");
+    }
+
+    #[test]
+    fn moved_drawings_are_found_by_the_end_of_their_path() {
+        let dir = std::env::temp_dir().join(format!("stubup-refind-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Job 12")).unwrap();
+        let there = dir.join("Job 12").join("E-101.pdf");
+        std::fs::write(&there, b"x").unwrap();
+        // Where the app's folder used to be.
+        let old =
+            Path::new("/var/mobile/Containers/Data/Application/OLD/Documents/Job 12/E-101.pdf");
+        assert_eq!(refind(&dir, old), Some(there.clone()));
+        assert_eq!(refind(&dir, &there), None, "it is where it says");
+        assert_eq!(refind(&dir, Path::new("/elsewhere/E-999.pdf")), None);
+        // Names not taken yet.
+        assert_eq!(
+            fresh_name(&dir, "Takeoff", "json"),
+            dir.join("Takeoff.json")
+        );
+        std::fs::write(dir.join("Takeoff.json"), b"{}").unwrap();
+        assert_eq!(
+            fresh_name(&dir, "Takeoff", "json"),
+            dir.join("Takeoff (2).json")
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

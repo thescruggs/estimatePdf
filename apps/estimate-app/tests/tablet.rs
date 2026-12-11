@@ -379,3 +379,35 @@ fn a_resting_touch_magnifies_and_places_on_lifting() {
     assert!(on_screen.distance(end) < 1.5, "{on_screen:?} {end:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A takeoff is saved by itself soon after a change, under a name of its own beside its
+/// first drawing, and then where it is.
+#[test]
+fn the_takeoff_saves_itself() {
+    let (mut h, dir) = measuring("autosave");
+    h.state_mut().platform.autosave = Some(0.2);
+    let centre = h.state().view.rect.center();
+    assert!(h.state().job_path.is_none());
+    tap(&mut h, centre + egui::vec2(-80.0, 0.0), false);
+    tap(&mut h, centre + egui::vec2(40.0, 0.0), false);
+    h.state_mut().finish_measure();
+    assert!(h.state().dirty);
+    settle(&mut h, "the takeoff to save itself", |a| !a.dirty);
+    let saved = h.state().job_path.clone().expect("named");
+    assert_eq!(saved.parent(), Some(dir.join("Job 12").as_path()));
+    let name = saved.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("Takeoff 20") && name.ends_with(".json"),
+        "{name}"
+    );
+    let first = std::fs::read_to_string(&saved).unwrap();
+
+    // The next change goes to the same file.
+    tap(&mut h, centre + egui::vec2(-80.0, 60.0), false);
+    tap(&mut h, centre + egui::vec2(40.0, 60.0), false);
+    h.state_mut().finish_measure();
+    settle(&mut h, "it to save itself again", |a| !a.dirty);
+    assert_eq!(h.state().job_path.as_ref(), Some(&saved));
+    assert_ne!(std::fs::read_to_string(&saved).unwrap(), first);
+    std::fs::remove_dir_all(&dir).ok();
+}
