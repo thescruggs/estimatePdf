@@ -611,7 +611,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // And a drag of the tool: where it began, and whether it has just ended.
     let (click, drag_start, drag_stop) = if driven {
         (
-            touch.lifted.or(touch.tap),
+            // A press let go within one frame is over before the touches are looked at:
+            // the window's own click stands for it.
+            touch.lifted.or(touch.tap).or_else(|| {
+                resp.clicked()
+                    .then(|| resp.interact_pointer_pos())
+                    .flatten()
+            }),
             touch.drag_started,
             touch.drag_stopped.is_some(),
         )
