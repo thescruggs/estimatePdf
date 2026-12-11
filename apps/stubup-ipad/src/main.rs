@@ -34,6 +34,20 @@ fn folder() -> PathBuf {
     home.join("StubUp-iPad")
 }
 
+/// Where what is remembered between runs is kept: out of sight of the Files app.
+fn settings() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    if cfg!(target_os = "ios") {
+        home.join("Library")
+            .join("Application Support")
+            .join("settings.json")
+    } else {
+        home.join(".stubup").join("ipad-settings.json")
+    }
+}
+
 fn main() -> eframe::Result {
     let folder = folder();
     // An 11-inch iPad on its side, in points.
@@ -49,10 +63,12 @@ fn main() -> eframe::Result {
         "stubup-ipad",
         options,
         Box::new(move |cc| {
+            let _ = std::fs::create_dir_all(&folder);
             let mut app = App::new();
             app.platform = Platform::tablet(folder);
             app.set_context(&cc.egui_ctx);
-            app.restore(cc.storage);
+            // The window's usual store has nowhere to keep things on an iPad.
+            app.keep_settings_in(settings());
             Ok(Box::new(app))
         }),
     )

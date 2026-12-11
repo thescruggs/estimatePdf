@@ -291,13 +291,9 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
             // Where this is: the folder's own name, and the way down into it.
             ui.horizontal_wrapped(|ui| {
                 let inside = b.dir.strip_prefix(&root).unwrap_or(Path::new(""));
-                let top = if root.file_name().is_some() {
-                    file_name(&root)
-                } else {
-                    "Files".to_string()
-                };
+                // The app's folder goes by the app's name, as it does in the Files app.
                 let mut to = None;
-                if ui.link(top).clicked() {
+                if ui.link("StubUp").clicked() {
                     to = Some(root.clone());
                 }
                 let mut at = root.clone();

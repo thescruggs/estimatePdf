@@ -829,6 +829,8 @@ pub struct App {
     /// window was in front then.
     autosaved_at: f64,
     in_front: bool,
+    /// The app's own file of what is remembered between runs, where it keeps one.
+    settings: Option<SettingsFile>,
 }
 
 /// What the computer the window is on is like. A desktop to begin with.
@@ -876,6 +878,60 @@ impl Platform {
             tile_limit: 9,
             lanes: 3,
             autosave: Some(20.0),
+        }
+    }
+}
+
+/// What is remembered between runs, kept in a file of the app's own: where the window's
+/// usual store has nowhere to put it (an iPad).
+pub struct SettingsFile {
+    path: PathBuf,
+    values: std::collections::BTreeMap<String, String>,
+    changed: bool,
+}
+
+impl SettingsFile {
+    /// What the file holds; nothing when it is not there or can't be read.
+    pub fn open(path: PathBuf) -> SettingsFile {
+        let values = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        SettingsFile {
+            path,
+            values,
+            changed: false,
+        }
+    }
+}
+
+impl eframe::Storage for SettingsFile {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.values.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        if self.values.get(key) != Some(&value) {
+            self.values.insert(key.to_string(), value);
+            self.changed = true;
+        }
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.changed |= self.values.remove(key).is_some();
+    }
+
+    fn flush(&mut self) {
+        if !self.changed {
+            return;
+        }
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&self.values)
+            && std::fs::write(&self.path, text).is_ok()
+        {
+            self.changed = false;
         }
     }
 }
@@ -1041,10 +1097,19 @@ impl App {
             show_list: true,
             autosaved_at: 0.0,
             in_front: true,
+            settings: None,
         }
     }
 
     /// Give background work a way to wake the window.
+    /// Remember the settings in a file of the app's own, and take up what it holds: for
+    /// where the window's usual store has nowhere to keep them.
+    pub fn keep_settings_in(&mut self, path: PathBuf) {
+        let file = SettingsFile::open(path);
+        self.restore(Some(&file));
+        self.settings = Some(file);
+    }
+
     /// Take up what was remembered from the last run: the dark sheet and the keys.
     pub fn restore(&mut self, storage: Option<&dyn eframe::Storage>) {
         let Some(storage) = storage else {
@@ -1947,7 +2012,21 @@ impl App {
             Tool::Region => self.region.hint(),
             _ => tool.hint(),
         });
-        if tool == Tool::Measure {
+        if self.platform.touch {
+            // What is said of a mouse and keys is said of fingers instead.
+            match (tool, self.mode) {
+                (Tool::Select, _) => {
+                    hint = "Drag to move the sheet, pinch to zoom. Tap a measurement to select it."
+                        .into();
+                }
+                (Tool::Measure, Mode::Line) => {
+                    hint = "Tap along the run; tap the last point again or choose Finish to end \
+                            it. Rest a touch on the sheet to magnify, slide to aim, lift to place."
+                        .into();
+                }
+                _ => {}
+            }
+        } else if tool == Tool::Measure {
             hint += &self.keys.measuring_hint();
         }
         self.say(hint);
@@ -3432,6 +3511,12 @@ impl eframe::App for App {
         }
         self.poll();
         self.autosave(ctx);
+        // Settings kept in the app's own file are written when they change.
+        if let Some(mut file) = self.settings.take() {
+            eframe::App::save(self, &mut file);
+            eframe::Storage::flush(&mut file);
+            self.settings = Some(file);
+        }
         // Closing with unsaved work asks first.
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

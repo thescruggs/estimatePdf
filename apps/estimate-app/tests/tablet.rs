@@ -411,3 +411,33 @@ fn the_takeoff_saves_itself() {
     assert_ne!(std::fs::read_to_string(&saved).unwrap(), first);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Settings are kept in a file of the app's own and taken up the next time.
+#[test]
+fn settings_are_kept_in_the_apps_own_file() {
+    use estimate_app::keys::Action;
+    let (mut h, dir) = tablet("settings");
+    let file = dir.join("settings.json");
+    h.state_mut().keep_settings_in(file.clone());
+    h.run_steps(2);
+    h.state_mut().set_dark(true);
+    h.state_mut().touch.mode = estimate_app::touch::PencilMode::PencilOnly;
+    h.state_mut()
+        .keys
+        .set(Action::Select, 0, None)
+        .expect("cleared");
+    h.run_steps(2);
+    assert!(file.is_file());
+
+    let mut again = App::new();
+    again.platform = Platform::tablet(dir.clone());
+    again.keep_settings_in(file);
+    assert!(again.dark);
+    assert_eq!(
+        again.touch.mode,
+        estimate_app::touch::PencilMode::PencilOnly
+    );
+    assert_eq!(again.keys.label(Action::Select), "");
+    assert_eq!(again.keys.label(Action::Fit), "F or 0");
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -421,7 +421,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         message(
             &painter,
             rect,
-            "Add drawings to start (Add drawings…, or drop PDFs here).",
+            if app.platform.folder.is_some() {
+                "Put PDF drawings in the StubUp folder in the Files app, then choose \
+                 File, Add drawings…"
+            } else {
+                "Add drawings to start (Add drawings…, or drop PDFs here)."
+            },
         );
         return;
     };
