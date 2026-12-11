@@ -831,6 +831,8 @@ pub struct App {
     in_front: bool,
     /// The app's own file of what is remembered between runs, where it keeps one.
     settings: Option<SettingsFile>,
+    /// The window was narrow last frame (a tablet held upright).
+    narrow: bool,
 }
 
 /// What the computer the window is on is like. A desktop to begin with.
@@ -1098,6 +1100,7 @@ impl App {
             autosaved_at: 0.0,
             in_front: true,
             settings: None,
+            narrow: false,
         }
     }
 
@@ -3536,6 +3539,16 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.platform.touch {
+            self.touch.track(ui);
+            // Held upright there is not room for the sheet and both lists: the takeoff list
+            // is put away when the window becomes narrow, and can be brought back.
+            let narrow = ui.ctx().content_rect().width() < 900.0;
+            if narrow && !self.narrow {
+                self.show_list = false;
+            }
+            self.narrow = narrow;
+        }
         panels::shortcuts(self, ui);
         panels::top(self, ui);
         panels::status(self, ui);

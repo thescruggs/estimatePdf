@@ -102,23 +102,11 @@ impl Touch {
         }
     }
 
-    /// Take in this frame's touches. `began` is whether the pointer is pressed on the sheet as
-    /// the window sees it, `pointer` where it is, and `rests` whether a touch that rests
-    /// brings the magnifier up (not while a box is to be dragged).
-    pub fn frame(
-        &mut self,
-        ui: &egui::Ui,
-        began: bool,
-        pointer: Option<Pos2>,
-        rests: bool,
-    ) -> Frame {
-        // A touch that rests long enough is taken from the sheet by the window (it is a
-        // right-click there), so once it has begun on the sheet it lasts while it is down.
-        let pressed = match self.press {
-            Some(_) => ui.input(|i| i.pointer.primary_down()),
-            None => began,
-        };
-        let now = ui.input(|i| {
+    /// Take in this frame's touches: what is on the screen, and whether a pencil is. Every
+    /// frame, whatever is shown, so that a touch lifted over a dialog is not thought still
+    /// down.
+    pub fn track(&mut self, ui: &egui::Ui) {
+        ui.input(|i| {
             for e in &i.events {
                 let egui::Event::Touch {
                     id, phase, force, ..
@@ -146,12 +134,38 @@ impl Touch {
                     }
                 }
             }
-            i.time
+            // Nothing is touching and no button is down: the next press starts afresh (and
+            // a mouse, which makes no touches, draws). A touch lifted this frame is still
+            // the one its release belongs to.
+            let lifting = i.pointer.any_released();
+            if self.down.is_empty() && !i.pointer.any_down() && !lifting && self.press.is_none() {
+                self.primary = None;
+                self.gesture = false;
+            }
         });
-        let fingers = self.down.values().filter(|pencil| !**pencil).count();
         if self.down.len() >= 2 {
             self.gesture = true;
         }
+    }
+
+    /// What the touches mean for the sheet this frame. `began` is whether the pointer is
+    /// pressed on the sheet as the window sees it, `pointer` where it is, and `rests` whether
+    /// a touch that rests brings the magnifier up (not while a box is to be dragged).
+    pub fn frame(
+        &mut self,
+        ui: &egui::Ui,
+        began: bool,
+        pointer: Option<Pos2>,
+        rests: bool,
+    ) -> Frame {
+        // A touch that rests long enough is taken from the sheet by the window (it is a
+        // right-click there), so once it has begun on the sheet it lasts while it is down.
+        let pressed = match self.press {
+            Some(_) => ui.input(|i| i.pointer.primary_down()),
+            None => began,
+        };
+        let now = ui.input(|i| i.time);
+        let fingers = self.down.values().filter(|pencil| !**pencil).count();
         let finger_pan = self.pencil_draws() && self.primary == Some(false);
         let tools_off = self.gesture || finger_pan;
         let two = ui
@@ -191,19 +205,12 @@ impl Touch {
             self.loupe = false;
             self.last = None;
         }
-        let frame = Frame {
+        Frame {
             tools_off,
             finger_pan,
             two,
             loupe: self.loupe.then_some(self.last).flatten(),
             lifted,
-        };
-        // Nothing is touching and nothing is pressed: the next press starts afresh (and a
-        // mouse, which makes no touches, draws).
-        if self.down.is_empty() && !pressed {
-            self.primary = None;
-            self.gesture = false;
         }
-        frame
     }
 }

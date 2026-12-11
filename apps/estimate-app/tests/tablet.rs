@@ -75,10 +75,6 @@ fn settle(h: &mut Harness<'static, App>, what: &str, done: impl Fn(&App) -> bool
     panic!("timed out waiting for {what}");
 }
 
-fn screen(h: &Harness<'static, App>, p: [f64; 2]) -> egui::Pos2 {
-    h.state().view.to_screen(p)
-}
-
 fn shot(h: &mut Harness<'static, App>, name: &str) {
     if let Some(dir) = std::env::var_os("TAKEOFF_SHOTS") {
         h.run_steps(2);
