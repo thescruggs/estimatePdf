@@ -77,10 +77,23 @@ fn main() -> eframe::Result {
         .with_title("StubUp for iPad")
         .with_inner_size([1194.0, 834.0])
         .with_min_inner_size([744.0, 600.0]);
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+    // The graphics set-up asks for the usual limits and is refused outright when the device
+    // has less of any one (the iPad Simulator carries 15 values between shader stages, not
+    // 16). Ask for the usual, or for what the device has where that is less.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        let usual = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = usual(adapter);
+            descriptor.required_limits = descriptor
+                .required_limits
+                .or_worse_values_from(&adapter.limits());
+            descriptor
+        });
+    }
     eframe::run_native(
         "stubup-ipad",
         options,
