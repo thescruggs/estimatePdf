@@ -3637,6 +3637,7 @@ dependencies = [
  "eframe",
  "egui",
  "estimate-app",
+ "log",
 ]
 
 [[package]]

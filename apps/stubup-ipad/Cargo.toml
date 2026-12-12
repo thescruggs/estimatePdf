@@ -12,3 +12,5 @@ workspace = true
 estimate-app = { path = "../estimate-app" }
 egui = { workspace = true }
 eframe = { workspace = true }
+# The window library reports why it could not start through `log`, and nowhere else.
+log = "0.4"

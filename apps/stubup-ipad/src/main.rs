@@ -48,7 +48,29 @@ fn settings() -> PathBuf {
     }
 }
 
+/// Warnings and errors from the window and graphics libraries, written to the console.
+/// On an iPad the app cannot hand an error back when it fails to start, so this is the only
+/// place the reason is told.
+struct Console;
+
+impl log::Log for Console {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("{} {}: {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> eframe::Result {
+    if log::set_logger(&Console).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let folder = folder();
     // An 11-inch iPad on its side, in points.
     let viewport = egui::ViewportBuilder::default()
