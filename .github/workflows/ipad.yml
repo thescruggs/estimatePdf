@@ -105,21 +105,17 @@ jobs:
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
           xcrun simctl install "$udid" target/ipad/sim/StubUp.app
-          # The console of the app, with a backtrace if it panics, for as long as it runs.
-          SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch --console "$udid" \
-            org.thescruggs.stubup > "$out/console.txt" 2>&1 &
-          # A Simulator that has just started can take a minute to start an app: wait for
-          # the line that gives its process number, then give it time to draw.
-          for _ in $(seq 90); do
-            grep -q 'org.thescruggs.stubup: [0-9]' "$out/console.txt" && break
-            sleep 2
-          done
+          # Returns once the app has started; what the app writes goes to these files, with
+          # a backtrace if it panics.
+          SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch \
+            --stdout="$out/stdout.txt" --stderr="$out/console.txt" \
+            "$udid" org.thescruggs.stubup
           sleep 20
           xcrun simctl io "$udid" screenshot "$out/screen.png" || true
-          xcrun simctl spawn "$udid" log show --last 3m --style compact \
+          xcrun simctl spawn "$udid" log show --last 10m --style compact \
             --predicate 'process == "stubup-ipad"' > "$out/log.txt" 2>&1 || true
           # What the system said about it: why it ended, if it did.
-          xcrun simctl spawn "$udid" log show --last 3m --style compact \
+          xcrun simctl spawn "$udid" log show --last 10m --style compact \
             --predicate 'process != "stubup-ipad" AND eventMessage CONTAINS[c] "stubup"' \
             > "$out/system-log.txt" 2>&1 || true
           sleep 20
