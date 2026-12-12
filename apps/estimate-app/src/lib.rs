@@ -814,11 +814,6 @@ pub struct App {
     ctx: Option<egui::Context>,
     /// What this computer is like: where files are, touch, what is left out.
     pub platform: Platform,
-    /// Asked before every frame for the edges of the screen that the system draws over (an
-    /// iPad's status bar and home indicator), as top, right, bottom, left in points. The
-    /// window library reads these only on a few window events and can have nothing when the
-    /// app starts. `None` from it: leave what the window library has.
-    pub screen_edges: Option<fn() -> Option<[f32; 4]>>,
     /// The app's own file browser, when it is open on a question.
     pub browser: Option<files::Browser>,
     /// What is touching the screen.
@@ -1101,7 +1096,6 @@ impl App {
             ai: ai::Assistant::new(),
             ctx: None,
             platform: Platform::desktop(),
-            screen_edges: None,
             browser: None,
             touch: touch::Touch::default(),
             sticky_square: false,
@@ -3526,17 +3520,6 @@ fn takeoff_dist(a: Point, b: Point) -> f64 {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        if let Some([top, right, bottom, left]) = self.screen_edges.and_then(|edges| edges()) {
-            raw_input.safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
-                left,
-                right,
-                top,
-                bottom,
-            }));
-        }
-    }
-
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.ctx.is_none() {
             self.ctx = Some(ctx.clone());
@@ -3579,6 +3562,7 @@ impl eframe::App for App {
             self.narrow = narrow;
         }
         panels::shortcuts(self, ui);
+        panels::edges(ui);
         panels::top(self, ui);
         panels::status(self, ui);
         panels::sheets(self, ui);

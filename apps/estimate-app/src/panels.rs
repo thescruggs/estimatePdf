@@ -728,6 +728,28 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Keep everything clear of the edges of the screen that the system draws over: an iPad's
+/// status bar at the top and its home indicator at the bottom. The window is given the
+/// whole screen to lay out, so each such edge is filled with an empty strip first.
+pub fn edges(ui: &mut egui::Ui) {
+    let edges = ui.ctx().input(|i| i.safe_area_insets()).0;
+    let fill = egui::Frame::NONE.fill(ui.visuals().panel_fill);
+    let strip = |panel: egui::Panel, size: f32, ui: &mut egui::Ui| {
+        if size > 0.0 {
+            panel
+                .exact_size(size)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(fill)
+                .show(ui, |_| {});
+        }
+    };
+    strip(egui::Panel::top("edge-top"), edges.top, ui);
+    strip(egui::Panel::bottom("edge-bottom"), edges.bottom, ui);
+    strip(egui::Panel::left("edge-left"), edges.left, ui);
+    strip(egui::Panel::right("edge-right"), edges.right, ui);
+}
+
 pub fn status(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::bottom("status").show(ui, |ui| {
         // The zoom and the pointer's place first, from the right, so a long message is cut

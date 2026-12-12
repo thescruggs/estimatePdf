@@ -563,3 +563,22 @@ fn a_touch_taken_away_or_slid_off_places_nothing() {
     assert_eq!(h.state().measure.len(), 1);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The toolbar and the status line keep clear of what the iPad draws over the screen's edges.
+#[test]
+fn the_status_bar_and_home_indicator_are_kept_clear() {
+    let (mut h, dir) = tablet("edges");
+    h.run_steps(2);
+    assert!(h.get_by_label("File").rect().top() < 32.0);
+    h.input_mut().safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
+        left: 0.0,
+        right: 0.0,
+        top: 32.0,
+        bottom: 25.0,
+    }));
+    h.run_steps(3);
+    assert!(h.get_by_label("File").rect().top() >= 32.0);
+    assert!(h.get_by_label("100%").rect().bottom() <= 834.0 - 25.0);
+    shot(&mut h, "edges");
+    std::fs::remove_dir_all(&dir).ok();
+}

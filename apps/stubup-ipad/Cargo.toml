@@ -5,10 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# As the workspace, but `deny` where it has `forbid`: asking the iPad how much of the screen
-# the status bar covers is a call into the system, allowed in `src/edges.rs` and nowhere else.
-[lints.rust]
-unsafe_code = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 estimate-app = { path = "../estimate-app" }
@@ -16,22 +14,3 @@ egui = { workspace = true }
 eframe = { workspace = true }
 # The window library reports why it could not start through `log`, and nowhere else.
 log = "0.4"
-
-# The screen's safe area is asked of UIKit itself (see `src/edges.rs`). The same versions and
-# features as the window library uses.
-[target.'cfg(target_os = "ios")'.dependencies]
-objc2 = "0.6.4"
-raw-window-handle = "0.6"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSThread"] }
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "objc2-core-foundation",
-    "UIApplication",
-    "UIGeometry",
-    "UIResponder",
-    "UIScene",
-    "UISceneDefinitions",
-    "UIView",
-    "UIWindow",
-    "UIWindowScene",
-] }
