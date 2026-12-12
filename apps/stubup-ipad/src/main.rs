@@ -10,6 +10,9 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(target_os = "ios")]
+mod edges;
+
 use std::path::PathBuf;
 
 use estimate_app::{App, Platform};
@@ -102,6 +105,10 @@ fn main() -> eframe::Result {
             let mut app = App::new();
             app.platform = Platform::tablet(folder);
             app.set_context(&cc.egui_ctx);
+            #[cfg(target_os = "ios")]
+            {
+                app.screen_edges = Some(edges::edges);
+            }
             // The window's usual store has nowhere to keep things on an iPad.
             app.keep_settings_in(settings());
             Ok(Box::new(app))
