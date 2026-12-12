@@ -108,7 +108,13 @@ jobs:
           # The console of the app, with a backtrace if it panics, for as long as it runs.
           SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch --console "$udid" \
             org.thescruggs.stubup > "$out/console.txt" 2>&1 &
-          sleep 25
+          # A Simulator that has just started can take a minute to start an app: wait for
+          # the line that gives its process number, then give it time to draw.
+          for _ in $(seq 90); do
+            grep -q 'org.thescruggs.stubup: [0-9]' "$out/console.txt" && break
+            sleep 2
+          done
+          sleep 20
           xcrun simctl io "$udid" screenshot "$out/screen.png" || true
           xcrun simctl spawn "$udid" log show --last 3m --style compact \
             --predicate 'process == "stubup-ipad"' > "$out/log.txt" 2>&1 || true
@@ -121,7 +127,7 @@ jobs:
             -type f -mmin -15 \( -name '*.ips' -o -name '*.crash' \) -exec cp {} "$out/" \; 2>/dev/null || true
           ls -la "$out"
           if xcrun simctl spawn "$udid" launchctl list | grep -q org.thescruggs.stubup; then
-            echo "StubUp is still running after 25 seconds"
+            echo "StubUp is still running 20 seconds after it started"
           else
             echo "StubUp is not running: it stopped or never started" >&2
             tail -60 "$out/console.txt" >&2; tail -30 "$out/system-log.txt" >&2 || true
