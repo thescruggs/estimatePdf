@@ -1,0 +1,82 @@
+# Builds StubUp for iPad on a Mac runner. Started by hand only (Actions ▸ iPad build ▸ Run
+# workflow): nothing here runs on a push.
+#
+# NOT YET RUN: written on Linux from the documentation. The first run is the test of it.
+name: iPad build
+
+on:
+  workflow_dispatch:
+    inputs:
+      pdfcraft_ref:
+        description: Branch or commit of thescruggs/pdfcraft to build against
+        default: fix/to-unicode-unspaced-hex
+      kind:
+        description: "sim: an unsigned app for the Simulator. ipa: signed, for TestFlight (needs the signing secrets)"
+        type: choice
+        options: [sim, ipa]
+        default: sim
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      # The workspace depends on the PdfCraft fork by path: ../storytold/pdfcraft.
+      - uses: actions/checkout@v4
+        with:
+          path: estimatePdf
+      - uses: actions/checkout@v4
+        with:
+          repository: thescruggs/pdfcraft
+          ref: ${{ inputs.pdfcraft_ref }}
+          path: storytold/pdfcraft
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Tests
+        working-directory: estimatePdf
+        run: cargo test --locked -p takeoff
+      - name: Simulator app
+        if: inputs.kind == 'sim'
+        working-directory: estimatePdf
+        run: apps/stubup-ipad/ios/build.sh sim
+      - name: Signing files
+        if: inputs.kind == 'ipa'
+        env:
+          CERTIFICATE_P12: ${{ secrets.IPAD_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IPAD_CERTIFICATE_PASSWORD }}
+          PROFILE: ${{ secrets.IPAD_PROFILE }}
+        run: |
+          # A keychain of this run's own, holding the distribution certificate.
+          security create-keychain -p ci "$RUNNER_TEMP/ci.keychain"
+          security set-keychain-settings -lut 3600 "$RUNNER_TEMP/ci.keychain"
+          security unlock-keychain -p ci "$RUNNER_TEMP/ci.keychain"
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERTIFICATE_PASSWORD" -A \
+            -t cert -f pkcs12 -k "$RUNNER_TEMP/ci.keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k ci "$RUNNER_TEMP/ci.keychain"
+          security list-keychain -d user -s "$RUNNER_TEMP/ci.keychain"
+          echo "$PROFILE" | base64 --decode > "$RUNNER_TEMP/stubup.mobileprovision"
+      - name: Signed .ipa
+        if: inputs.kind == 'ipa'
+        working-directory: estimatePdf
+        env:
+          STUBUP_IDENTITY: ${{ secrets.IPAD_IDENTITY }}
+          STUBUP_TEAM: ${{ secrets.IPAD_TEAM }}
+          STUBUP_PROFILE: ${{ runner.temp }}/stubup.mobileprovision
+          STUBUP_BUILD: ${{ github.run_number }}
+        run: apps/stubup-ipad/ios/build.sh ipa
+      # An uploaded folder loses its files' permissions, and the app's program must stay
+      # runnable: the Simulator app goes up as one archive.
+      - name: Archive the Simulator app
+        if: inputs.kind == 'sim'
+        working-directory: estimatePdf/target/ipad/sim
+        run: tar -czf StubUp-simulator.tar.gz StubUp.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stubup-ipad-${{ inputs.kind }}
+          path: |
+            estimatePdf/target/ipad/sim/StubUp-simulator.tar.gz
+            estimatePdf/target/ipad/ipa/StubUp.ipa
+          if-no-files-found: error
