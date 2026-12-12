@@ -107,6 +107,7 @@ fn main() -> eframe::Result {
             app.set_context(&cc.egui_ctx);
             #[cfg(target_os = "ios")]
             {
+                edges::window(cc);
                 app.screen_edges = Some(edges::edges);
             }
             // The window's usual store has nowhere to keep things on an iPad.

@@ -21,6 +21,7 @@ log = "0.4"
 # features as the window library uses.
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6.4"
+raw-window-handle = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSThread"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "std",
