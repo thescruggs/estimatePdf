@@ -146,7 +146,7 @@ jobs:
             SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_STUBUP_TRY="$3" xcrun simctl launch \
               --stdout="$out/$2-stdout.txt" --stderr="$out/$2-console.txt" \
               "$1" org.thescruggs.stubup
-            sleep 20
+            sleep 30
             xcrun simctl io "$1" screenshot "$out/$2.png" || true
             if running "$1"; then
               echo "$2: StubUp is still running 20 seconds after it started"

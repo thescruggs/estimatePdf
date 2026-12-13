@@ -443,7 +443,13 @@ impl System for Ios {
             // told where that is.
             let popover: Option<Retained<AnyObject>> =
                 msg_send![&*sheet, popoverPresentationController];
-            if let (Some(popover), Some(view)) = (popover, VIEW.with(|v| v.borrow().clone())) {
+            // A phone shows its own sheet from the bottom, and is told nothing.
+            let device: Retained<AnyObject> = msg_send![class!(UIDevice), currentDevice];
+            let idiom: isize = msg_send![&*device, userInterfaceIdiom];
+            let phone = idiom == 0;
+            if !phone
+                && let (Some(popover), Some(view)) = (popover, VIEW.with(|v| v.borrow().clone()))
+            {
                 let from = if from.is_finite() && from.is_positive() {
                     from
                 } else {
