@@ -425,16 +425,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if ui.put(button, egui::Button::new(label)).clicked() {
                 crate::files::ask(app, crate::files::Ask::AddDrawings);
             }
-            painter.text(
-                button.center_bottom() + vec2(0.0, 14.0),
-                Align2::CENTER_TOP,
-                if app.system.is_some() {
-                    "From iCloud Drive, this device or another app. Takeoffs has the ones you \
-                     have started."
-                } else {
-                    "From the app's folder. Takeoffs has the ones you have started."
-                },
+            // Under it, where drawings come from: on as many lines as the screen needs.
+            let from = if app.system.is_some() {
+                "From iCloud Drive, this device or another app. Takeoffs has the ones you \
+                 have started."
+            } else {
+                "From the app's folder. Takeoffs has the ones you have started."
+            };
+            let mut job = egui::text::LayoutJob::simple(
+                from.to_string(),
                 FontId::proportional(14.0),
+                Color32::from_gray(200),
+                (rect.width() - 32.0).max(120.0),
+            );
+            job.halign = egui::Align::Center;
+            let galley = painter.layout_job(job);
+            painter.galley(
+                button.center_bottom() + vec2(0.0, 14.0),
+                galley,
                 Color32::from_gray(200),
             );
         } else {
