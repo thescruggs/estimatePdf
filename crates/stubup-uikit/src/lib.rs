@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use block2::{Block, RcBlock, StackBlock};
 use estimate_app::files::{Event, Pick, System};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, NSObject, NSObjectProtocol};
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSSet, NSString, NSURL};
@@ -535,8 +535,33 @@ fn file_url(path: &Path) -> Retained<NSURL> {
 /// Make known to the system what it will ask for by name. Before the window is made: the
 /// system looks for the scene's delegate as the app starts.
 pub fn register() {
-    let _ = SceneDelegate::class();
-    let _ = Helper::class();
+    // The system refuses a scene delegate whose class does not say it is one, and may ask
+    // the same of the others: each class is marked with the protocols it answers to.
+    conform(
+        SceneDelegate::class(),
+        &[c"UISceneDelegate", c"UIWindowSceneDelegate"],
+    );
+    conform(
+        Helper::class(),
+        &[
+            c"UIDocumentPickerDelegate",
+            c"UIPencilInteractionDelegate",
+            c"UIDropInteractionDelegate",
+        ],
+    );
+}
+
+/// Say that a class answers to protocols of the system's, by name. One the system does not
+/// know by that name is passed over.
+fn conform(class: &AnyClass, protocols: &[&std::ffi::CStr]) {
+    for name in protocols {
+        if let Some(protocol) = AnyProtocol::get(name) {
+            // SAFETY: a class of this crate's own making, before anything is made of it.
+            unsafe {
+                objc2::ffi::class_addProtocol(std::ptr::from_ref(class).cast_mut(), protocol);
+            }
+        }
+    }
 }
 
 /// The system's picker, sharing and pencil for the window `window` is of. `ctx` is woken
