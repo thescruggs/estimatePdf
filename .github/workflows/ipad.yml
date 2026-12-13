@@ -15,6 +15,10 @@ on:
         type: choice
         options: [sim, ipa]
         default: sim
+      upload:
+        description: "With ipa: send the build to App Store Connect for TestFlight (needs the ASC_ secrets)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +73,25 @@ jobs:
           STUBUP_PROFILE: ${{ runner.temp }}/stubup.mobileprovision
           STUBUP_BUILD: ${{ github.run_number }}
         run: apps/stubup-ipad/ios/build.sh ipa
+      # Send the signed build to App Store Connect, where it shows under TestFlight once it
+      # has been processed. With an App Store Connect API key (Users and Access ▸
+      # Integrations): ASC_KEY_P8 is the .p8 file in base64, ASC_KEY_ID and ASC_ISSUER_ID
+      # are shown beside it there.
+      - name: Upload to TestFlight
+        if: inputs.kind == 'ipa' && inputs.upload
+        working-directory: estimatePdf
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          test -n "$ASC_KEY_P8" || { echo "Set the ASC_KEY_P8, ASC_KEY_ID and ASC_ISSUER_ID secrets" >&2; exit 1; }
+          # Where altool looks for the key, by its id.
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$ASC_KEY_P8" | base64 --decode > ~/.appstoreconnect/private_keys/"AuthKey_$ASC_KEY_ID.p8"
+          xcrun altool --upload-app -f target/ipad/ipa/StubUp.ipa -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          rm -f ~/.appstoreconnect/private_keys/"AuthKey_$ASC_KEY_ID.p8"
       # An uploaded folder loses its files' permissions, and the app's program must stay
       # runnable: the Simulator app goes up as one archive.
       - name: Archive the Simulator app
