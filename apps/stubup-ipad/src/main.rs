@@ -6,7 +6,8 @@
 //! another program or window (Claude Code, the popped-out list) is left out.
 //!
 //! On a desktop this runs in a window the size of an iPad, to try the tablet behaviour with a
-//! mouse: `stubup-ipad [--folder <dir>]`. The folder is `~/StubUp-iPad` unless given.
+//! mouse: `stubup-ipad [--folder <dir>] [--phone]`. The folder is `~/StubUp-iPad` unless
+//! given; `--phone` makes the window the size of an iPhone, where the layout is a phone's.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -74,11 +75,16 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "ios")]
     stubup_uikit::register();
     let folder = folder();
-    // An 11-inch iPad on its side, in points.
+    // An 11-inch iPad on its side, in points; with `--phone`, a phone held upright.
+    let phone = std::env::args_os().any(|a| a == "--phone");
     let viewport = egui::ViewportBuilder::default()
         .with_title("StubUp for iPad")
-        .with_inner_size([1194.0, 834.0])
-        .with_min_inner_size([744.0, 600.0]);
+        .with_inner_size(if phone {
+            [390.0, 844.0]
+        } else {
+            [1194.0, 834.0]
+        })
+        .with_min_inner_size([320.0, 480.0]);
     let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()

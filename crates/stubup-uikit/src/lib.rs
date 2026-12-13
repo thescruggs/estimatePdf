@@ -14,7 +14,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use block2::{Block, StackBlock};
+use block2::{Block, RcBlock, StackBlock};
 use estimate_app::files::{Event, Pick, System};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
@@ -33,16 +33,79 @@ pub const TAKEOFF_TYPE: &str = "org.thescruggs.stubup.takeoff";
 /// What has happened that the app has not been told yet, and the way to wake it.
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 static WAKE: Mutex<Option<egui::Context>> = Mutex::new(None);
+/// The app's folder in iCloud Drive, once the system has said where it is.
+static CLOUD: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn tell(event: Event) {
-    if let Ok(mut events) = EVENTS.lock() {
-        events.push(event);
-    }
+fn wake() {
     if let Ok(wake) = WAKE.lock()
         && let Some(ctx) = wake.as_ref()
     {
         ctx.request_repaint();
     }
+}
+
+/// Ask the system where the app's folder in iCloud Drive is. It can take its time, so this
+/// is for a thread of its own. Nothing comes of it where the app has not been given iCloud
+/// (its entitlements, from the provisioning profile) or the user is not signed in.
+fn find_cloud() {
+    objc2::rc::autoreleasepool(|_| {
+        let folder = unsafe {
+            let manager: Retained<AnyObject> = msg_send![class!(NSFileManager), defaultManager];
+            let container: Option<Retained<NSURL>> = msg_send![
+                &*manager,
+                URLForUbiquityContainerIdentifier: None::<&NSString>,
+            ];
+            container.and_then(|url| url.path())
+        };
+        let Some(folder) = folder else {
+            return;
+        };
+        // What is in its Documents is what the Files app shows under the app's name.
+        let folder = PathBuf::from(folder.to_string()).join("Documents");
+        if std::fs::create_dir_all(&folder).is_ok()
+            && let Ok(mut cloud) = CLOUD.lock()
+        {
+            *cloud = Some(folder);
+        }
+    });
+    wake();
+}
+
+/// Have what a folder in iCloud Drive holds but this device does not yet have fetched: such
+/// a file is there as `.name.icloud` until it is.
+fn fetch(dir: &Path, depth: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if depth < 4 && !name.starts_with('.') {
+                fetch(&path, depth + 1);
+            }
+        } else if let Some(real) = name
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".icloud"))
+        {
+            let url = file_url(&dir.join(real));
+            unsafe {
+                let manager: Retained<AnyObject> = msg_send![class!(NSFileManager), defaultManager];
+                let _: bool = msg_send![
+                    &*manager,
+                    startDownloadingUbiquitousItemAtURL: &*url,
+                    error: std::ptr::null_mut::<*mut AnyObject>(),
+                ];
+            }
+        }
+    }
+}
+
+fn tell(event: Event) {
+    if let Ok(mut events) = EVENTS.lock() {
+        events.push(event);
+    }
+    wake();
 }
 
 thread_local! {
@@ -91,10 +154,87 @@ define_class!(
         fn pencil_tap(&self, _interaction: &AnyObject, _tap: &AnyObject) {
             pencil();
         }
+
+        /// Something is being dragged over the window: whether it is anything for the app.
+        #[unsafe(method(dropInteraction:canHandleSession:))]
+        fn can_drop(&self, _interaction: &AnyObject, session: &AnyObject) -> bool {
+            let kinds = strings(DROPPED);
+            unsafe { msg_send![session, hasItemsConformingToTypeIdentifiers: &*kinds] }
+        }
+
+        /// What letting go here would do: a copy is taken.
+        #[unsafe(method_id(dropInteraction:sessionDidUpdate:))]
+        fn drop_proposal(&self, _interaction: &AnyObject, _session: &AnyObject) -> Retained<AnyObject> {
+            // 2 is "copy".
+            unsafe {
+                let proposal: Allocated<AnyObject> = msg_send![class!(UIDropProposal), alloc];
+                msg_send![proposal, initWithDropOperation: 2usize]
+            }
+        }
+
+        /// PDFs or takeoffs were dropped on the window, from Files or another app beside it.
+        #[unsafe(method(dropInteraction:performDrop:))]
+        fn dropped(&self, _interaction: &AnyObject, session: &AnyObject) {
+            let items: Retained<NSArray<AnyObject>> = unsafe { msg_send![session, items] };
+            for item in items.iter() {
+                let provider: Retained<AnyObject> = unsafe { msg_send![&*item, itemProvider] };
+                let kind = DROPPED.iter().find(|kind| {
+                    let kind = NSString::from_str(kind);
+                    unsafe { msg_send![&*provider, hasItemConformingToTypeIdentifier: &*kind] }
+                });
+                let Some(kind) = kind else {
+                    continue;
+                };
+                // The file is handed over later, on a thread of the system's, and is gone
+                // when the block returns: it is copied there and then.
+                let taken = RcBlock::new(|url: *mut NSURL, _error: *mut AnyObject| {
+                    // SAFETY: the system's URL, or null, for as long as the block runs.
+                    if let Some(url) = unsafe { url.as_ref() }
+                        && let Some(copy) = copy_plain(url)
+                    {
+                        tell(Event::Opened(vec![copy]));
+                    }
+                });
+                let kind = NSString::from_str(kind);
+                let _progress: Option<Retained<AnyObject>> = unsafe {
+                    msg_send![
+                        &*provider,
+                        loadFileRepresentationForTypeIdentifier: &*kind,
+                        completionHandler: &*taken,
+                    ]
+                };
+            }
+        }
     }
 
     unsafe impl NSObjectProtocol for Helper {}
 );
+
+/// The kinds of file that can be dropped on the window: PDFs and takeoffs.
+const DROPPED: &[&str] = &["com.adobe.pdf", TAKEOFF_TYPE, "public.json"];
+
+fn strings(all: &[&str]) -> Retained<NSArray<NSString>> {
+    let all: Vec<Retained<NSString>> = all.iter().map(|s| NSString::from_str(s)).collect();
+    NSArray::from_retained_slice(&all)
+}
+
+/// Where copies of what the system hands over are put until the app moves them into its
+/// folder. Nothing is kept here.
+fn inbox(name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let inbox = std::env::temp_dir().join("StubUp inbox");
+    std::fs::create_dir_all(&inbox).ok()?;
+    let to = inbox.join(name);
+    let _ = std::fs::remove_file(&to);
+    Some(to)
+}
+
+/// Copy a file the system has made ready to be read as it is.
+fn copy_plain(url: &NSURL) -> Option<PathBuf> {
+    let from = PathBuf::from(url.path()?.to_string());
+    let to = inbox(from.file_name()?)?;
+    std::fs::copy(&from, &to).ok()?;
+    Some(to)
+}
 
 /// The pencil's tap, unless the user has set it to do nothing (Settings ▸ Apple Pencil).
 fn pencil() {
@@ -146,13 +286,19 @@ fn attach() {
     if ATTACHED.get() {
         return;
     }
-    let (Some(view), Some(scene)) = (
-        VIEW.with(|v| v.borrow().clone()),
-        SCENE.with(|s| s.borrow().clone()),
-    ) else {
+    let Some(scene) = SCENE.with(|s| s.borrow().clone()) else {
         return;
     };
-    let window: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, window] };
+    // The window the view is in; or, before the app has been handed its view, the window
+    // the library made key.
+    let window: Option<Retained<AnyObject>> = match VIEW.with(|v| v.borrow().clone()) {
+        Some(view) => unsafe { msg_send![&*view, window] },
+        None => None,
+    };
+    let window = window.or_else(|| unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(UIApplication), sharedApplication];
+        msg_send![&*app, keyWindow]
+    });
     let Some(window) = window else {
         return;
     };
@@ -161,6 +307,7 @@ fn attach() {
         let _: () = msg_send![&*window, makeKeyAndVisible];
     }
     ATTACHED.set(true);
+    wake();
 }
 
 /// Take in the files another app sent: a copy of each, since the file itself is the other
@@ -184,13 +331,7 @@ fn opened(contexts: &NSSet<AnyObject>) {
 /// system is asked to let it be read (it may be another app's) and to fetch it first (it may
 /// be in iCloud and not on this device).
 fn copy_in(url: &NSURL) -> Option<PathBuf> {
-    let inbox = std::env::temp_dir().join("StubUp inbox");
-    std::fs::create_dir_all(&inbox).ok()?;
-    let name = PathBuf::from(url.path()?.to_string())
-        .file_name()?
-        .to_owned();
-    let to = inbox.join(name);
-    let _ = std::fs::remove_file(&to);
+    let to = inbox(PathBuf::from(url.path()?.to_string()).file_name()?)?;
     let scoped: bool = unsafe { msg_send![url, startAccessingSecurityScopedResource] };
     let copied = Rc::new(Cell::new(false));
     let (done, target) = (copied.clone(), to.clone());
@@ -334,6 +475,18 @@ impl System for Ios {
             .map(|mut events| std::mem::take(&mut *events))
             .unwrap_or_default()
     }
+
+    fn cloud(&self) -> Option<PathBuf> {
+        CLOUD.lock().ok()?.clone()
+    }
+
+    fn fetch(&self, folder: &Path) {
+        let folder = folder.to_path_buf();
+        std::thread::spawn(move || {
+            objc2::rc::autoreleasepool(|_| fetch(&folder, 0));
+            wake();
+        });
+    }
 }
 
 impl Ios {
@@ -408,10 +561,15 @@ pub fn system(window: &impl HasWindowHandle, ctx: &egui::Context) -> Option<Box<
         let pencil: Retained<AnyObject> = msg_send![class!(UIPencilInteraction), new];
         let _: () = msg_send![&*pencil, setDelegate: &*helper];
         let _: () = msg_send![&*view, addInteraction: &*pencil];
+        // And so is what is dragged in and let go.
+        let drop: Allocated<AnyObject> = msg_send![class!(UIDropInteraction), alloc];
+        let drop: Retained<AnyObject> = msg_send![drop, initWithDelegate: &*helper];
+        let _: () = msg_send![&*view, addInteraction: &*drop];
     }
     HELPER.with(|h| *h.borrow_mut() = Some(helper));
     VIEW.with(|v| *v.borrow_mut() = Some(view));
     CONTROLLER.with(|c| *c.borrow_mut() = controller);
     attach();
+    std::thread::spawn(find_cloud);
     Some(Box::new(Ios))
 }

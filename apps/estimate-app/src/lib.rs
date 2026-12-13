@@ -706,8 +706,12 @@ pub const DARK_KEY: &str = "dark-sheet";
 pub const KEYS_KEY: &str = "keys";
 /// The name the choice of who draws (pencil or fingers) is remembered under.
 pub const PENCIL_KEY: &str = "pencil";
+/// A screen that is touched and narrower than this, in points, is laid out as a phone's.
+pub const COMPACT: f32 = 700.0;
 /// The name the size of the words is remembered under.
 pub const TEXT_KEY: &str = "text-size";
+/// The name keeping the files in iCloud Drive is remembered under.
+pub const CLOUD_KEY: &str = "icloud";
 /// What a takeoff's file is called after its name where the app keeps its own folder: a kind
 /// of file of this app's own, which the system can then send to it. Elsewhere it is `json`,
 /// and either is opened anywhere.
@@ -896,6 +900,14 @@ pub struct App {
     pub text_size: TextSize,
     /// The tool that was in hand before the pencil's tap chose Select.
     tool_before: Option<Tool>,
+    /// The app's files are kept in iCloud Drive, where the system offers it; whether it
+    /// does; and the folder on the device that they are kept in otherwise.
+    pub in_cloud: bool,
+    pub cloud_there: bool,
+    pub(crate) home: Option<PathBuf>,
+    /// The screen is narrow (a phone, or a slice of a tablet's): one row of buttons at the
+    /// top, the tools at the bottom, and the lists over the lower half of the sheet.
+    pub compact: bool,
 }
 
 /// What the computer the window is on is like. A desktop to begin with.
@@ -1185,6 +1197,10 @@ impl App {
             scale_open: false,
             text_size: TextSize::default(),
             tool_before: None,
+            in_cloud: false,
+            cloud_there: false,
+            home: None,
+            compact: false,
         }
     }
 
@@ -1212,6 +1228,7 @@ impl App {
         if let Some(size) = storage.get_string(TEXT_KEY) {
             self.set_text_size(TextSize::from_text(&size));
         }
+        self.in_cloud = storage.get_string(CLOUD_KEY).as_deref() == Some("true");
     }
 
     /// Make the words larger or smaller (a screen that is touched).
@@ -3741,6 +3758,7 @@ impl eframe::App for App {
         storage.set_string(KEYS_KEY, self.keys.to_text());
         storage.set_string(PENCIL_KEY, self.touch.mode.to_text().to_string());
         storage.set_string(TEXT_KEY, self.text_size.label().to_string());
+        storage.set_string(CLOUD_KEY, self.in_cloud.to_string());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3757,11 +3775,21 @@ impl eframe::App for App {
             }
             // Held upright there is not room for the sheet and both lists: the takeoff list
             // is put away when the window becomes narrow, and can be brought back.
-            let narrow = ui.ctx().content_rect().width() < 900.0;
+            let width = ui.ctx().content_rect().width();
+            let narrow = width < 900.0;
             if narrow && !self.narrow {
                 self.show_list = false;
             }
             self.narrow = narrow;
+            let compact = width < COMPACT;
+            if compact && !self.compact {
+                // The sheet first: the lists come up over it when asked for.
+                self.show_sheets = false;
+                self.show_list = false;
+            } else if !compact && self.compact {
+                self.show_sheets = true;
+            }
+            self.compact = compact;
         }
         panels::shortcuts(self, ui);
         panels::edges(ui);

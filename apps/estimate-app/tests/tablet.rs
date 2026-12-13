@@ -97,13 +97,18 @@ fn tablet(name: &str) -> (Harness<'static, App>, PathBuf) {
 /// The same, with this many seconds passing between frames: for what is told by how quickly
 /// touches follow one another.
 fn tablet_at(name: &str, step: f32) -> (Harness<'static, App>, PathBuf) {
+    sized(name, step, egui::vec2(1194.0, 834.0))
+}
+
+/// A screen of this size, in points, with one drawing in the app's folder.
+fn sized(name: &str, step: f32, size: egui::Vec2) -> (Harness<'static, App>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("stubup-tablet-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(dir.join("Job 12")).unwrap();
     std::fs::write(dir.join("Job 12").join("E-101.pdf"), drawing()).unwrap();
     let folder = dir.clone();
     let h = Harness::builder()
-        .with_size(egui::vec2(1194.0, 834.0))
+        .with_size(size)
         .with_step_dt(step)
         .build_eframe(move |cc| {
             let mut app = App::new();
@@ -205,6 +210,9 @@ struct Fake {
     picks: Rc<RefCell<Vec<Pick>>>,
     shared: Rc<RefCell<Vec<Vec<PathBuf>>>>,
     events: Rc<RefCell<Vec<Event>>>,
+    /// The app's folder in iCloud Drive, and the folders it was asked to fetch.
+    cloud: Rc<RefCell<Option<PathBuf>>>,
+    fetched: Rc<RefCell<Vec<PathBuf>>>,
 }
 
 impl System for Fake {
@@ -218,6 +226,82 @@ impl System for Fake {
 
     fn events(&self) -> Vec<Event> {
         std::mem::take(&mut self.events.borrow_mut())
+    }
+
+    fn cloud(&self) -> Option<PathBuf> {
+        self.cloud.borrow().clone()
+    }
+
+    fn fetch(&self, folder: &std::path::Path) {
+        self.fetched.borrow_mut().push(folder.to_path_buf());
+    }
+}
+
+/// Where the system has iCloud Drive for the app, its files can be kept there: drawings
+/// are brought into that folder and the takeoff saves itself there. Without it, or with it
+/// turned off again, they are kept on the device.
+#[test]
+fn files_can_be_kept_in_icloud_drive() {
+    let (mut h, dir) = tablet("cloud");
+    let fake = Fake::default();
+    h.state_mut().system = Some(Box::new(fake.clone()));
+    h.state_mut().platform.autosave = Some(0.2);
+    h.run_steps(2);
+    // No iCloud Drive: nothing about it is offered.
+    press(&mut h, "Settings");
+    assert!(h.query_by_label("iCloud Drive").is_none());
+    assert_eq!(h.state().platform.folder, Some(dir.clone()));
+
+    // The system finds it in its own time.
+    let cloud = std::env::temp_dir().join(format!("stubup-cloud-{}", std::process::id()));
+    std::fs::remove_dir_all(&cloud).ok();
+    std::fs::create_dir_all(&cloud).unwrap();
+    *fake.cloud.borrow_mut() = Some(cloud.clone());
+    h.run_steps(2);
+    assert_eq!(
+        h.state().platform.folder,
+        Some(dir.clone()),
+        "not until asked"
+    );
+    press(&mut h, "iCloud Drive");
+    assert_eq!(h.state().platform.folder, Some(cloud.clone()));
+    assert_eq!(*fake.fetched.borrow(), [cloud.clone()]);
+    h.state_mut().settings_open = false;
+    h.run_steps(2);
+
+    let away = std::env::temp_dir().join(format!("stubup-cloud-away-{}", std::process::id()));
+    std::fs::create_dir_all(&away).unwrap();
+    std::fs::write(away.join("E-401.pdf"), drawing()).unwrap();
+    press(&mut h, "Add drawings");
+    fake.events
+        .borrow_mut()
+        .push(Event::Picked(vec![away.join("E-401.pdf")]));
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    assert!(cloud.join("E-401.pdf").is_file());
+    settle(&mut h, "the takeoff to save itself", |a| !a.dirty);
+    let saved = h.state().job_path.clone().expect("saved");
+    assert_eq!(saved.parent(), Some(cloud.as_path()));
+
+    // The takeoffs of each place are listed from the other.
+    let name = saved.file_name().unwrap().to_string_lossy().into_owned();
+    press(&mut h, "Takeoffs");
+    assert!(h.query_by_label(&name).is_some());
+    press(&mut h, "On this device");
+    assert_eq!(h.state().platform.folder, Some(dir.clone()));
+    assert!(h.state().browser.is_some());
+    assert!(h.query_by_label(&name).is_none());
+    assert!(h.query_by_label_contains("Job 12").is_some());
+
+    // iCloud Drive turned off for the app, or signed out of: back on the device.
+    press(&mut h, "iCloud Drive");
+    assert_eq!(h.state().platform.folder, Some(cloud.clone()));
+    *fake.cloud.borrow_mut() = None;
+    h.run_steps(2);
+    assert_eq!(h.state().platform.folder, Some(dir.clone()));
+    for d in [&dir, &cloud, &away] {
+        std::fs::remove_dir_all(d).ok();
     }
 }
 
@@ -627,6 +711,63 @@ fn the_systems_gestures_are_taken() {
     h.run_steps(2);
     assert!((h.state().view.zoom / whole - 1.0).abs() < 0.01);
     assert_eq!(h.state().measure.len(), points, "nothing was drawn by it");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// On a phone, held upright, there is one row of buttons at the top that slides sideways,
+/// the tools at the bottom, and the sheet between; the lists come up over its lower half,
+/// one at a time.
+#[test]
+fn a_phone_keeps_the_sheet_in_the_middle() {
+    let (mut h, dir) = sized("phone", 0.25, egui::vec2(390.0, 844.0));
+    h.run_steps(3);
+    assert!(h.state().compact);
+    shot(&mut h, "phone-empty");
+    let pdf = dir.join("Job 12").join("E-101.pdf");
+    h.state_mut().add_files(&[pdf]);
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    shot(&mut h, "phone-sheet");
+    // The buttons are in one row at the top, and the tools in one at the bottom.
+    let top = h.get_by_label("Add drawings").rect();
+    assert!(top.bottom() < 60.0, "{top:?}");
+    assert!((h.get_by_label("Takeoffs").rect().top() - top.top()).abs() < 1.0);
+    let tools = h.get_by_label("Select").rect();
+    assert!(tools.top() > 740.0 && tools.bottom() <= 844.0, "{tools:?}");
+    let sheet = h.state().view.rect;
+    assert!(sheet.width() > 380.0 && sheet.height() > 500.0, "{sheet:?}");
+
+    // A tool with something to be told has its row above the tools.
+    h.state_mut()
+        .set_mode(estimate_app::Mode::Area(estimate_app::ShapeKind::Polygon));
+    h.run_steps(3);
+    shot(&mut h, "phone-area");
+    let shapes = h.get_by_label("Rectangle").rect();
+    assert!(shapes.bottom() <= h.get_by_label("Select").rect().top() + 1.0);
+
+    // The lists come up over the lower half, one at a time, with the sheet above.
+    h.state_mut().show_sheets = true;
+    h.run_steps(3);
+    shot(&mut h, "phone-sheets");
+    assert!(h.query_by_label("E-101").is_some());
+    assert!(h.state().view.rect.height() > 150.0);
+    h.state_mut().show_sheets = false;
+    h.state_mut().show_list = true;
+    h.run_steps(3);
+    shot(&mut h, "phone-list");
+    h.state_mut().show_list = false;
+    h.state_mut().settings_open = true;
+    h.run_steps(3);
+    shot(&mut h, "phone-settings");
+    h.state_mut().settings_open = false;
+    h.state_mut().scale_open = true;
+    h.run_steps(3);
+    shot(&mut h, "phone-scale");
+    h.state_mut().scale_open = false;
+    h.run_steps(2);
+    press(&mut h, "Takeoffs");
+    shot(&mut h, "phone-takeoffs");
     std::fs::remove_dir_all(&dir).ok();
 }
 

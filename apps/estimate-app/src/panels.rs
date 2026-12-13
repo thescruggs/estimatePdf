@@ -222,6 +222,27 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                         app.set_text_size(size);
                     }
                 });
+                if app.cloud_there {
+                    ui.separator();
+                    ui.label(RichText::new("Files").strong());
+                    ui.horizontal(|ui| {
+                        let mut cloud = app.in_cloud;
+                        ui.selectable_value(&mut cloud, false, "On this device");
+                        ui.selectable_value(&mut cloud, true, "iCloud Drive");
+                        if cloud != app.in_cloud {
+                            files::keep_in_cloud(app, cloud);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Where new takeoffs and the drawings added to them are kept. In \
+                             iCloud Drive they are on your other devices too. What is \
+                             already in the other place stays there: the Files app moves it.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
                 ui.separator();
                 ui.label(RichText::new("Pencil and fingers").strong());
                 for mode in crate::touch::PencilMode::ALL {
@@ -237,6 +258,10 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                     .weak(),
                 );
             }
+            // No room for the keys on a narrow screen, and seldom a keyboard to press them.
+            if app.compact {
+                return;
+            }
             ui.separator();
             ui.label(RichText::new("Keys").strong());
             ui.label(
@@ -246,8 +271,14 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             if !app.keys_note.is_empty() {
                 ui.colored_label(Color32::from_rgb(200, 120, 0), &app.keys_note);
             }
+            // What is above the keys is taller where it is sized for fingers.
+            let room = if app.platform.touch {
+                (ui.ctx().content_rect().height() - 560.0).clamp(140.0, 430.0)
+            } else {
+                430.0
+            };
             egui::ScrollArea::vertical()
-                .max_height(430.0)
+                .max_height(room)
                 .show(ui, |ui| {
                     for group in keys::GROUPS {
                         ui.add_space(6.0);
@@ -411,181 +442,222 @@ fn file_buttons(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The toolbar on a screen that is touched: a button for each thing, none of them in a
-/// menu, and under the tools a row of what the tool in hand can be told.
+/// menu, and under the tools a row of what the tool in hand can be told. Where the screen is
+/// narrow (a phone, or a slice of a tablet's) each row is one line that slides sideways, and
+/// the tools are at the bottom, under the thumb.
 fn touch_panel(app: &mut App, ui: &mut egui::Ui) {
+    if app.compact {
+        let slide = |ui: &mut egui::Ui, id: &str, row: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::ScrollArea::horizontal()
+                .id_salt(id)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| ui.horizontal(|ui| row(ui)));
+        };
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(3.0);
+            slide(ui, "actions", &mut |ui| actions_row(app, ui));
+            ui.add_space(3.0);
+        });
+        egui::Panel::bottom("tools").show(ui, |ui| {
+            ui.add_space(3.0);
+            if has_context(app) {
+                slide(ui, "context", &mut |ui| context_row(app, ui));
+            }
+            slide(ui, "tools", &mut |ui| tools_row(app, ui));
+            ui.add_space(3.0);
+        });
+        return;
+    }
     egui::Panel::top("toolbar").show(ui, |ui| {
         ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Add drawings")
-                .on_hover_text("Choose PDF drawings to take off")
-                .clicked()
-            {
-                files::ask(app, Ask::AddDrawings);
-            }
-            if ui
-                .button("Takeoffs")
-                .on_hover_text("Open another takeoff, or start a new one")
-                .clicked()
-            {
-                files::ask(app, Ask::OpenTakeoff);
-            }
-            let share = ui
-                .add_enabled(
-                    !app.job.sheets.is_empty(),
-                    egui::Button::selectable(app.share_open, "Share"),
-                )
-                .on_hover_text("Send the quantities or the marked-up drawings somewhere");
-            if share.clicked() {
-                app.share_open = !app.share_open;
-                app.share_from = share.rect;
-            }
-            ui.separator();
-            if ui
-                .add_enabled(app.can_undo(), egui::Button::new("Undo"))
-                .clicked()
-            {
-                app.undo();
-            }
-            if ui
-                .add_enabled(app.can_redo(), egui::Button::new("Redo"))
-                .clicked()
-            {
-                app.redo();
-            }
-            ui.separator();
-            if ui
-                .button("Fit")
-                .on_hover_text("Show the whole sheet")
-                .clicked()
-            {
-                app.view.fit();
-            }
-            scale_button(app, ui);
-            ui.separator();
-            ui.toggle_value(&mut app.show_sheets, "Sheets")
-                .on_hover_text("Show or put away the list of sheets");
-            ui.toggle_value(&mut app.show_list, "List")
-                .on_hover_text("Show or put away the takeoff list");
-            if ui.selectable_label(app.settings_open, "Settings").clicked() {
-                app.settings_open = !app.settings_open;
-            }
-            if app.revised() {
-                ui.separator();
-                ui.checkbox(&mut app.show_changes, "Show changes");
-                if app.show_changes
-                    && let Some(n) = app.changes().map(|d| d.boxes.len())
-                {
-                    ui.label(RichText::new(format!("{n} changed")).weak());
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let shape = app.mode.shape().unwrap_or(ShapeKind::Polygon);
-            // Each thing the Measure tool draws is a tool of its own here.
-            let measures = [
-                ("Line", Mode::Line),
-                ("Area", Mode::Area(shape)),
-                ("Volume", Mode::Volume(shape)),
-                ("Cut-out", Mode::Cutout(shape)),
-            ];
-            for tool in Tool::ALL {
-                if tool == Tool::Measure {
-                    for (label, mode) in measures {
-                        let on = app.tool == Tool::Measure
-                            && std::mem::discriminant(&app.mode) == std::mem::discriminant(&mode);
-                        if ui.selectable_label(on, label).clicked() && !on && app.may_switch() {
-                            app.set_mode(mode);
-                        }
-                    }
-                    continue;
-                }
-                let on = app.tool == tool;
-                if ui.selectable_label(on, tool.label()).clicked() && app.may_switch() {
-                    if tool == Tool::Region {
-                        app.set_region(app.region);
-                    } else {
-                        app.set_tool(tool);
-                    }
-                }
-            }
-        });
-        // What the tool in hand can be told. The row is there only when it has something.
-        let shaped = app.tool == Tool::Measure && app.mode.shape().is_some();
-        let drawing = app.tool == Tool::Measure
-            && (app.mode == Mode::Line || app.mode.polygon())
-            && !app.measure.is_empty();
-        let selected = app.selected.is_some() || app.selected_region.is_some();
-        if shaped
-            || drawing
-            || selected
-            || matches!(
-                app.tool,
-                Tool::Measure | Tool::Calibrate | Tool::Region | Tool::Trace
-            )
-        {
-            ui.horizontal_wrapped(|ui| {
-                if shaped {
-                    let now = app.mode.shape();
-                    for shape in ShapeKind::ALL {
-                        if ui
-                            .selectable_label(now == Some(shape), shape.label())
-                            .clicked()
-                            && now != Some(shape)
-                            && app.may_switch()
-                        {
-                            app.set_mode(match app.mode {
-                                Mode::Volume(_) => Mode::Volume(shape),
-                                Mode::Cutout(_) => Mode::Cutout(shape),
-                                _ => Mode::Area(shape),
-                            });
-                        }
-                    }
-                    ui.separator();
-                }
-                if app.tool == Tool::Region {
-                    for region in RegionDraw::ALL {
-                        let label = region.label().trim_end_matches('…');
-                        if ui.selectable_label(app.region == region, label).clicked()
-                            && app.may_switch()
-                        {
-                            app.set_region(region);
-                        }
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            !app.overlapping(),
-                            egui::Button::new("Find what is drawn twice"),
-                        )
-                        .clicked()
-                    {
-                        app.find_overlaps();
-                    }
-                }
-                if drawing {
-                    let needed = if app.mode.polygon() { 3 } else { 2 };
-                    if ui
-                        .add_enabled(app.measure.len() >= needed, egui::Button::new("Finish"))
-                        .clicked()
-                    {
-                        app.finish_measure();
-                    }
-                    if ui.button("Cancel").clicked() {
-                        app.measure.clear();
-                    }
-                    if ui.button("Undo point").clicked() {
-                        app.measure.pop();
-                    }
-                }
-                touch_bar(app, ui);
-                if app.tool == Tool::Trace {
-                    ui.checkbox(&mut app.trace_whole_style, "Whole line style on the sheet");
-                }
-            });
+        ui.horizontal_wrapped(|ui| actions_row(app, ui));
+        ui.horizontal_wrapped(|ui| tools_row(app, ui));
+        if has_context(app) {
+            ui.horizontal_wrapped(|ui| context_row(app, ui));
         }
         ui.add_space(3.0);
     });
+}
+
+/// Files, undoing, the view and the lists.
+fn actions_row(app: &mut App, ui: &mut egui::Ui) {
+    if ui
+        .button("Add drawings")
+        .on_hover_text("Choose PDF drawings to take off")
+        .clicked()
+    {
+        files::ask(app, Ask::AddDrawings);
+    }
+    if ui
+        .button("Takeoffs")
+        .on_hover_text("Open another takeoff, or start a new one")
+        .clicked()
+    {
+        files::ask(app, Ask::OpenTakeoff);
+    }
+    let share = ui
+        .add_enabled(
+            !app.job.sheets.is_empty(),
+            egui::Button::selectable(app.share_open, "Share"),
+        )
+        .on_hover_text("Send the quantities or the marked-up drawings somewhere");
+    if share.clicked() {
+        app.share_open = !app.share_open;
+        app.share_from = share.rect;
+    }
+    ui.separator();
+    if ui
+        .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+        .clicked()
+    {
+        app.undo();
+    }
+    if ui
+        .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+        .clicked()
+    {
+        app.redo();
+    }
+    ui.separator();
+    if ui
+        .button("Fit")
+        .on_hover_text("Show the whole sheet")
+        .clicked()
+    {
+        app.view.fit();
+    }
+    scale_button(app, ui);
+    ui.separator();
+    let (sheets, list) = (app.show_sheets, app.show_list);
+    ui.toggle_value(&mut app.show_sheets, "Sheets")
+        .on_hover_text("Show or put away the list of sheets");
+    ui.toggle_value(&mut app.show_list, "List")
+        .on_hover_text("Show or put away the takeoff list");
+    // Where the screen is narrow there is room for one of them, over the sheet.
+    if app.compact {
+        if app.show_sheets && !sheets {
+            app.show_list = false;
+        } else if app.show_list && !list {
+            app.show_sheets = false;
+        }
+    }
+    if ui.selectable_label(app.settings_open, "Settings").clicked() {
+        app.settings_open = !app.settings_open;
+    }
+    if app.revised() {
+        ui.separator();
+        ui.checkbox(&mut app.show_changes, "Show changes");
+        if app.show_changes
+            && let Some(n) = app.changes().map(|d| d.boxes.len())
+        {
+            ui.label(RichText::new(format!("{n} changed")).weak());
+        }
+    }
+}
+
+/// The tools. Each thing the Measure tool draws is a tool of its own here.
+fn tools_row(app: &mut App, ui: &mut egui::Ui) {
+    let shape = app.mode.shape().unwrap_or(ShapeKind::Polygon);
+    let measures = [
+        ("Line", Mode::Line),
+        ("Area", Mode::Area(shape)),
+        ("Volume", Mode::Volume(shape)),
+        ("Cut-out", Mode::Cutout(shape)),
+    ];
+    for tool in Tool::ALL {
+        if tool == Tool::Measure {
+            for (label, mode) in measures {
+                let on = app.tool == Tool::Measure
+                    && std::mem::discriminant(&app.mode) == std::mem::discriminant(&mode);
+                if ui.selectable_label(on, label).clicked() && !on && app.may_switch() {
+                    app.set_mode(mode);
+                }
+            }
+            continue;
+        }
+        let on = app.tool == tool;
+        if ui.selectable_label(on, tool.label()).clicked() && app.may_switch() {
+            if tool == Tool::Region {
+                app.set_region(app.region);
+            } else {
+                app.set_tool(tool);
+            }
+        }
+    }
+}
+
+/// Whether the tool in hand can be told anything: its row is there only then.
+fn has_context(app: &App) -> bool {
+    app.selected.is_some()
+        || app.selected_region.is_some()
+        || matches!(
+            app.tool,
+            Tool::Measure | Tool::Calibrate | Tool::Region | Tool::Trace
+        )
+}
+
+/// What the tool in hand can be told: the shape it draws, the kind of region, finishing a
+/// run, and what a keyboard's held keys do.
+fn context_row(app: &mut App, ui: &mut egui::Ui) {
+    let shaped = app.tool == Tool::Measure && app.mode.shape().is_some();
+    let drawing = app.tool == Tool::Measure
+        && (app.mode == Mode::Line || app.mode.polygon())
+        && !app.measure.is_empty();
+    if shaped {
+        let now = app.mode.shape();
+        for shape in ShapeKind::ALL {
+            if ui
+                .selectable_label(now == Some(shape), shape.label())
+                .clicked()
+                && now != Some(shape)
+                && app.may_switch()
+            {
+                app.set_mode(match app.mode {
+                    Mode::Volume(_) => Mode::Volume(shape),
+                    Mode::Cutout(_) => Mode::Cutout(shape),
+                    _ => Mode::Area(shape),
+                });
+            }
+        }
+        ui.separator();
+    }
+    if app.tool == Tool::Region {
+        for region in RegionDraw::ALL {
+            let label = region.label().trim_end_matches('…');
+            if ui.selectable_label(app.region == region, label).clicked() && app.may_switch() {
+                app.set_region(region);
+            }
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                !app.overlapping(),
+                egui::Button::new("Find what is drawn twice"),
+            )
+            .clicked()
+        {
+            app.find_overlaps();
+        }
+    }
+    if drawing {
+        let needed = if app.mode.polygon() { 3 } else { 2 };
+        if ui
+            .add_enabled(app.measure.len() >= needed, egui::Button::new("Finish"))
+            .clicked()
+        {
+            app.finish_measure();
+        }
+        if ui.button("Cancel").clicked() {
+            app.measure.clear();
+        }
+        if ui.button("Undo point").clicked() {
+            app.measure.pop();
+        }
+    }
+    touch_bar(app, ui);
+    if app.tool == Tool::Trace {
+        ui.checkbox(&mut app.trace_whole_style, "Whole line style on the sheet");
+    }
 }
 
 /// The sheet's scale, as a button that opens the window it is set in: the toolbar of a
@@ -1073,8 +1145,16 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let touch = app.platform.touch;
-    egui::Panel::left("sheets")
-        .default_size(if touch { 230.0 } else { 190.0 })
+    let panel = if app.compact {
+        // Over the lower half of a narrow screen, with the sheet still in sight above.
+        let half = (ui.ctx().content_rect().height() * 0.45).max(200.0);
+        egui::Panel::bottom("sheets-under")
+            .exact_size(half)
+            .resizable(false)
+    } else {
+        egui::Panel::left("sheets").default_size(if touch { 230.0 } else { 190.0 })
+    };
+    panel
         .show(ui, |ui| {
             ui.add_space(4.0);
             ui.strong(format!("Sheets ({})", app.job.sheets.len()));
@@ -1241,6 +1321,14 @@ enum Act {
 
 pub fn items(app: &mut App, ui: &mut egui::Ui) {
     if !app.show_list {
+        return;
+    }
+    if app.compact {
+        let half = (ui.ctx().content_rect().height() * 0.5).max(200.0);
+        egui::Panel::bottom("items-under")
+            .exact_size(half)
+            .resizable(false)
+            .show(ui, |ui| tracked(app, ui, items_body));
         return;
     }
     if !app.list.popped || !app.platform.popout {

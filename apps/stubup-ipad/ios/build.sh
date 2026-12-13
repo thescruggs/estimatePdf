@@ -62,7 +62,8 @@ plist "Set :CFBundleVersion $build"
 
 # The icon: compiled into the bundle, and its entries merged into Info.plist.
 xcrun actool "$here/Assets.xcassets" --compile "$app" --platform "$platform" \
-	--minimum-deployment-target 16.0 --app-icon AppIcon --target-device ipad \
+	--minimum-deployment-target 16.0 --app-icon AppIcon \
+	--target-device iphone --target-device ipad \
 	--output-partial-info-plist "$out/icon.plist" >/dev/null
 plist "Merge $out/icon.plist"
 
@@ -110,7 +111,46 @@ fi
 # Signed for a real iPad.
 cp "$STUBUP_PROFILE" "$app/embedded.mobileprovision"
 debuggable=true
-[ "$kind" = ipa ] && debuggable=false
+cloud_environment=Development
+if [ "$kind" = ipa ]; then
+	debuggable=false
+	cloud_environment=Production
+fi
+# iCloud Drive, where the provisioning profile gives the app a container there (the iCloud
+# capability on the App ID, with iCloud Documents and a container): the app is signed to use
+# it, and its folder shows in iCloud Drive under the app's name. Without one the app keeps
+# its files on the device only, and does not offer iCloud Drive.
+security cms -D -i "$STUBUP_PROFILE" >"$out/profile.plist" 2>/dev/null || true
+container="$(/usr/libexec/PlistBuddy -c \
+	"Print :Entitlements:com.apple.developer.icloud-container-identifiers:0" \
+	"$out/profile.plist" 2>/dev/null || true)"
+cloud=""
+case "$container" in
+iCloud.*\**) echo "The profile's iCloud container is not one container: iCloud Drive left out" ;;
+iCloud.*)
+	echo "iCloud Drive: $container"
+	plist "Add :NSUbiquitousContainers dict"
+	plist "Add :NSUbiquitousContainers:$container dict"
+	plist "Add :NSUbiquitousContainers:$container:NSUbiquitousContainerIsDocumentScopePublic bool true"
+	plist "Add :NSUbiquitousContainers:$container:NSUbiquitousContainerName string StubUp"
+	plist "Add :NSUbiquitousContainers:$container:NSUbiquitousContainerSupportedFolderLevels string Any"
+	cloud="	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array>
+		<string>$container</string>
+	</array>
+	<key>com.apple.developer.ubiquity-container-identifiers</key>
+	<array>
+		<string>$container</string>
+	</array>
+	<key>com.apple.developer.icloud-services</key>
+	<array>
+		<string>CloudDocuments</string>
+	</array>
+	<key>com.apple.developer.icloud-container-environment</key>
+	<string>$cloud_environment</string>"
+	;;
+*) echo "No iCloud container in the profile: files are kept on the device only" ;;
+esac
 cat >"$out/entitlements.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -122,9 +162,11 @@ cat >"$out/entitlements.plist" <<PLIST
 	<string>$STUBUP_TEAM</string>
 	<key>get-task-allow</key>
 	<$debuggable/>
+$cloud
 </dict>
 </plist>
 PLIST
+plutil -lint "$out/entitlements.plist" >/dev/null
 codesign --force --sign "$STUBUP_IDENTITY" --entitlements "$out/entitlements.plist" \
 	--timestamp=none "$app"
 codesign --verify --deep --strict "$app"

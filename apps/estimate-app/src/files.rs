@@ -147,11 +147,54 @@ pub trait System {
     fn share(&self, files: &[PathBuf], from: egui::Rect);
     /// What has happened since this was last asked.
     fn events(&self) -> Vec<Event>;
+    /// The app's folder in iCloud Drive, once the system has said where it is. `None` where
+    /// there is none: not signed in, turned off for the app, or not set up for it.
+    fn cloud(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Have what is in a folder of iCloud Drive, but not yet on this device, fetched.
+    fn fetch(&self, _folder: &Path) {}
+}
+
+/// Keep the app's folder where the setting says: on the device, or in iCloud Drive once the
+/// system has said where that is. Every frame: the system finds iCloud Drive in its own
+/// time, and it can be turned off under the app.
+fn place(app: &mut App) {
+    let Some(system) = &app.system else {
+        return;
+    };
+    let cloud = system.cloud();
+    app.cloud_there = cloud.is_some();
+    let Some(now) = app.platform.folder.clone() else {
+        return;
+    };
+    // The folder the app started with is the one on the device.
+    let home = app.home.get_or_insert_with(|| now.clone()).clone();
+    let want = match (app.in_cloud, cloud) {
+        (true, Some(cloud)) => cloud,
+        _ => home,
+    };
+    if want != now {
+        if app.in_cloud {
+            system.fetch(&want);
+        }
+        app.platform.folder = Some(want);
+        // It was open on the other folder.
+        app.browser = None;
+    }
+}
+
+/// Keep the app's files in iCloud Drive, or on the device. What is in the other place stays
+/// there.
+pub fn keep_in_cloud(app: &mut App, on: bool) {
+    app.in_cloud = on;
+    place(app);
 }
 
 /// Take in what the system has to tell: files chosen in its picker, files sent by another
 /// app, the pencil tapped. Every frame.
 pub fn events(app: &mut App) {
+    place(app);
     let Some(system) = &app.system else {
         return;
     };
@@ -311,6 +354,11 @@ pub fn ask(app: &mut App, ask: Ask) {
             // Start where the takeoff is, or beside its first drawing, when that is in the
             // folder.
             let dir = app.job_folder().unwrap_or(folder);
+            if app.in_cloud
+                && let Some(system) = &app.system
+            {
+                system.fetch(&dir);
+            }
             let extension = ask.written(&app.platform);
             let name = match (&ask, app.job_path.as_deref().and_then(Path::file_stem)) {
                 // Its own name, to save it again; a name nothing has yet, for a new one.
@@ -496,6 +544,7 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
     let mut also: Option<Ask> = None;
     let mut new_takeoff = false;
     let mut elsewhere = false;
+    let mut moved = None;
     let mut chosen: Option<Vec<PathBuf>> = None;
     let mut keep = true;
     let screen = ctx.content_rect();
@@ -509,6 +558,17 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(&ctx, |ui| {
             ui.set_width((screen.width() - 80.0).clamp(280.0, 520.0));
+            // The takeoffs on the device and those in iCloud Drive, where there are both.
+            if touch && b.ask == Ask::OpenTakeoff && app.cloud_there {
+                ui.horizontal(|ui| {
+                    let mut cloud = app.in_cloud;
+                    ui.selectable_value(&mut cloud, false, "On this device");
+                    ui.selectable_value(&mut cloud, true, "iCloud Drive");
+                    if cloud != app.in_cloud {
+                        moved = Some(cloud);
+                    }
+                });
+            }
             // Where this is: the folder's own name, and the way down into it.
             ui.horizontal_wrapped(|ui| {
                 let inside = b.dir.strip_prefix(&root).unwrap_or(Path::new(""));
@@ -726,7 +786,10 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
             };
             ui.label(RichText::new(note).small().weak());
         });
-    if new_takeoff {
+    if let Some(cloud) = moved {
+        keep_in_cloud(app, cloud);
+        ask(app, Ask::OpenTakeoff);
+    } else if new_takeoff {
         app.new_job();
     } else if elsewhere {
         if let Some(system) = &app.system {
