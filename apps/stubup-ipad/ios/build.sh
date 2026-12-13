@@ -74,6 +74,11 @@ else
 	plist "Add :CFBundleSupportedPlatforms:0 string iPhoneSimulator"
 fi
 sdk_version="$(xcrun --sdk "$platform" --show-sdk-version)"
+# The App Store refuses an upload built with an older SDK than this (error 90725).
+if [ "$kind" = ipa ] && [ "${sdk_version%%.*}" -lt 26 ]; then
+	echo "The iOS SDK here is $sdk_version: an upload to the App Store needs 26 or later (Xcode 26)" >&2
+	exit 1
+fi
 sdk_build="$(xcrun --sdk "$platform" --show-sdk-build-version)"
 xcode="$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\)\.\([0-9]*\).*/\1\2/p')"
 xcode_build="$(xcodebuild -version | sed -n 's/^Build version //p')"

@@ -21,7 +21,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    # The App Store takes only apps built with the iOS 26 SDK or later: macos-26 has Xcode 26.
+    # From April 2027 it wants the iOS 27 SDK.
+    runs-on: macos-26
     steps:
       # The workspace depends on the PdfCraft fork by path: ../storytold/pdfcraft.
       - uses: actions/checkout@v4
