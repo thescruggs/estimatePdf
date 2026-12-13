@@ -1,5 +1,6 @@
-//! Fingers and a pencil on the screen: which of them draws, what two fingers do, and the
-//! magnifier that comes up under a touch that rests.
+//! Fingers and a pencil on the screen: which of them draws, what two fingers do, the
+//! magnifier that comes up under a touch that rests, and the gestures the system has taught
+//! (three fingers swept left to undo and right to redo, two taps to see the whole sheet).
 
 use std::collections::HashMap;
 
@@ -10,6 +11,28 @@ const LONG_PRESS: f64 = 0.4;
 /// How far a touch may wander and still be a tap or a rest, in screen points; further is a
 /// drag.
 const REST: f32 = 6.0;
+/// Two taps are a double tap when this close together, in seconds and in screen points.
+const DOUBLE_TAP: (f64, f32) = (0.35, 36.0);
+/// How far three fingers go sideways, on average, to be a swipe, in screen points.
+const SWIPE: f32 = 50.0;
+
+/// Three fingers swept across the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Swipe {
+    /// To the left: undo, as the system has it.
+    Left,
+    /// To the right: redo.
+    Right,
+}
+
+/// A touch on the screen.
+#[derive(Clone, Copy)]
+struct Down {
+    pencil: bool,
+    /// Where it came down, and where it is.
+    from: Pos2,
+    at: Pos2,
+}
 
 /// Who draws on the sheet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -75,8 +98,16 @@ pub struct Touch {
     pub mode: PencilMode,
     /// A pencil has touched the screen since the app started.
     pub pencil_seen: bool,
-    /// The touches on the screen, and whether each is a pencil.
-    down: HashMap<u64, bool>,
+    /// The touches on the screen.
+    down: HashMap<u64, Down>,
+    /// Three fingers have been down together since the screen was last clear, and how far
+    /// each of the fingers lifted since had gone.
+    three: bool,
+    went: Vec<Vec2>,
+    /// A swipe of three fingers that nothing has acted on yet.
+    swipe: Option<Swipe>,
+    /// The last quick tap: where and when.
+    tapped: Option<(Pos2, f64)>,
     /// Whether the touch that moves the pointer is a pencil; `None` for a mouse.
     primary: Option<bool>,
     /// Two fingers have been down since the pointer was pressed: a gesture, not the tool.
@@ -101,6 +132,8 @@ pub struct Frame {
     pub tools_off: bool,
     /// One finger is moving the sheet (the pencil draws).
     pub finger_pan: bool,
+    /// Fingers are down together: two moving the sheet, or three in a swipe.
+    pub gesture: bool,
     /// Two fingers: where they are centred, how far they moved, and how much they spread.
     pub two: Option<(Pos2, Vec2, f32)>,
     /// The pointer is held down on the sheet, and how far it went this frame.
@@ -116,6 +149,9 @@ pub struct Frame {
     pub loupe: Option<Pos2>,
     /// A touch with the magnifier up was lifted here: the tool's click.
     pub lifted: Option<Pos2>,
+    /// A finger tapped twice in one place: here. Told whoever draws; the sheet takes it
+    /// when the finger is not the tool.
+    pub double_tap: Option<Pos2>,
 }
 
 impl Frame {
@@ -143,7 +179,11 @@ impl Touch {
         ui.input(|i| {
             for e in &i.events {
                 let egui::Event::Touch {
-                    id, phase, force, ..
+                    id,
+                    phase,
+                    force,
+                    pos,
+                    ..
                 } = e
                 else {
                     continue;
@@ -155,16 +195,53 @@ impl Touch {
                         if self.down.is_empty() {
                             self.primary = Some(pencil);
                             self.gesture = false;
+                            self.three = false;
+                            self.went.clear();
                         }
-                        let was = self.down.entry(id.0).or_insert(pencil);
-                        *was |= pencil;
+                        let was = self.down.entry(id.0).or_insert(Down {
+                            pencil,
+                            from: *pos,
+                            at: *pos,
+                        });
+                        was.pencil |= pencil;
+                        was.at = *pos;
                         if pencil && self.down.len() == 1 {
                             self.primary = Some(true);
                         }
                         self.pencil_seen |= pencil;
+                        if self.down.values().filter(|d| !d.pencil).count() >= 3 {
+                            self.three = true;
+                        }
                     }
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
-                        self.down.remove(&id.0);
+                        if let Some(was) = self.down.remove(&id.0)
+                            && self.three
+                            && !was.pencil
+                            && *phase == egui::TouchPhase::End
+                        {
+                            self.went.push(*pos - was.from);
+                        }
+                        // The last of three fingers is up: a swipe, if they went sideways
+                        // together.
+                        if self.down.is_empty() && self.three {
+                            self.three = false;
+                            if self.went.len() >= 3 {
+                                let n = self.went.len() as f32;
+                                let mean = self.went.iter().fold(Vec2::ZERO, |a, b| a + *b) / n;
+                                let together = self.went.iter().all(|v| v.x * mean.x > 0.0);
+                                if together
+                                    && mean.x.abs() >= SWIPE
+                                    && mean.x.abs() > 2.0 * mean.y.abs()
+                                {
+                                    self.swipe = Some(if mean.x < 0.0 {
+                                        Swipe::Left
+                                    } else {
+                                        Swipe::Right
+                                    });
+                                }
+                            }
+                            self.went.clear();
+                        }
                     }
                 }
             }
@@ -179,7 +256,7 @@ impl Touch {
         });
         // Two touches are a gesture. While the pencil draws, a palm resting beside it is not
         // one: it takes two fingers.
-        let fingers = self.down.values().filter(|pencil| !**pencil).count();
+        let fingers = self.down.values().filter(|d| !d.pencil).count();
         let together = if self.pencil_draws() {
             fingers
         } else {
@@ -188,6 +265,11 @@ impl Touch {
         if together >= 2 {
             self.gesture = true;
         }
+    }
+
+    /// Three fingers were swept across the screen since this was last asked.
+    pub fn take_swipe(&mut self) -> Option<Swipe> {
+        self.swipe.take()
     }
 
     /// What the touches mean for the sheet this frame. `began` is whether the pointer is
@@ -234,16 +316,18 @@ impl Touch {
         let mut frame = Frame {
             tools_off,
             finger_pan,
+            gesture: self.gesture,
             ..Frame::default()
         };
-        // Two fingers move the sheet when the first of them came down on it.
-        let fingers = self.down.values().filter(|pencil| !**pencil).count();
+        // Two fingers move the sheet when the first of them came down on it. Three are a
+        // swipe, and move nothing.
+        let fingers = self.down.values().filter(|d| !d.pencil).count();
         let together = if self.pencil_draws() {
             fingers
         } else {
             self.down.len()
         };
-        if self.press.is_some() && together >= 2 {
+        if self.press.is_some() && together >= 2 && !self.three {
             frame.two = ui
                 .input(|i| i.multi_touch())
                 .map(|m| (m.center_pos, m.translation_delta, m.zoom_delta));
@@ -296,6 +380,26 @@ impl Touch {
             // Let go (or taken away, which does nothing). Off the sheet is a way to call it
             // off: nothing is placed there.
             let at = sheet.contains(press.last).then_some(press.last);
+            // A finger's quick tap, twice in one place.
+            let quick = released
+                && !self.gesture
+                && !self.loupe
+                && !press.wandered
+                && self.primary == Some(false)
+                && now - press.since < LONG_PRESS;
+            if quick {
+                match self.tapped.take() {
+                    Some((was, when))
+                        if now - when <= DOUBLE_TAP.0
+                            && was.distance(press.last) <= DOUBLE_TAP.1 =>
+                    {
+                        frame.double_tap = at;
+                    }
+                    _ => self.tapped = Some((press.last, now)),
+                }
+            } else {
+                self.tapped = None;
+            }
             if released && !tools_off {
                 if self.loupe {
                     frame.lifted = at;

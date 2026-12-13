@@ -1,12 +1,13 @@
-//! Asking for a file: the system's dialogs on a desktop, and the app's own browser over its
-//! one folder where there are none (a tablet).
+//! Asking for a file: the system's dialogs on a desktop; where there are none (a tablet), the
+//! system's own picker for what comes from elsewhere and its sheet for what is handed on,
+//! and the app's own browser over its one folder for the takeoffs kept there.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, RichText};
 
-use crate::App;
+use crate::{App, Platform, fresh_name};
 
 /// What follows a save that had to ask for a name first.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,23 +59,33 @@ impl Ask {
         }
     }
 
-    /// The kind of file, and its extension.
-    fn filter(&self) -> (&'static str, &'static str) {
+    /// The kind of file, and the extensions it goes by.
+    fn filter(&self) -> (&'static str, &'static [&'static str]) {
         match self {
-            Ask::AddDrawings | Ask::Revision(_) | Ask::ExportMarked => ("PDF", "pdf"),
-            Ask::OpenTakeoff | Ask::SaveTakeoff(_) => ("takeoff", "json"),
-            Ask::ExportCsv | Ask::ExportAccubid => ("CSV", "csv"),
+            Ask::AddDrawings | Ask::Revision(_) | Ask::ExportMarked => ("PDF", &["pdf"]),
+            Ask::OpenTakeoff | Ask::SaveTakeoff(_) => {
+                ("takeoff", &[crate::TAKEOFF_EXTENSION, "json"])
+            }
+            Ask::ExportCsv | Ask::ExportAccubid => ("CSV", &["csv"]),
+        }
+    }
+
+    /// The extension of what is written.
+    fn written(&self, platform: &Platform) -> &'static str {
+        match self {
+            Ask::OpenTakeoff | Ask::SaveTakeoff(_) => platform.takeoff_extension(),
+            other => other.filter().1[0],
         }
     }
 
     /// The name offered for what is written.
-    fn offered(&self) -> &'static str {
+    fn offered(&self, platform: &Platform) -> String {
         match self {
-            Ask::SaveTakeoff(_) => "takeoff.json",
-            Ask::ExportCsv => "takeoff.csv",
-            Ask::ExportAccubid => "takeoff-accubid.csv",
-            Ask::ExportMarked => "marked",
-            _ => "",
+            Ask::SaveTakeoff(_) => format!("takeoff.{}", platform.takeoff_extension()),
+            Ask::ExportCsv => "takeoff.csv".to_string(),
+            Ask::ExportAccubid => "takeoff-accubid.csv".to_string(),
+            Ask::ExportMarked => "marked".to_string(),
+            _ => String::new(),
         }
     }
 
@@ -102,9 +113,195 @@ pub struct Browser {
     replacing: Option<PathBuf>,
 }
 
-/// Ask for a file. The answer is acted on at once from a system dialog, or when the app's
-/// own browser is answered.
+/// What the system's picker is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// PDFs, any number of them.
+    Drawings,
+    /// One PDF.
+    Drawing,
+    /// One takeoff.
+    Takeoff,
+}
+
+/// Something the system has to tell the app.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The answer to the last [`System::pick`]: copies of the files chosen, which are the
+    /// app's to move; none when it was called off.
+    Picked(Vec<PathBuf>),
+    /// Files another app sent to be opened: copies, the app's to move.
+    Opened(Vec<PathBuf>),
+    /// The pencil was tapped twice on its side.
+    PencilTap,
+}
+
+/// What the system itself offers for files where the dialogs library does not reach (an
+/// iPad): its picker, which shows every place files are kept (iCloud Drive, other apps'
+/// folders), and its sheet for handing files to other apps.
+pub trait System {
+    /// Ask for files with the system's picker. The answer comes from `events`.
+    fn pick(&self, what: Pick);
+    /// Offer files to other apps (saving to a folder, mail, AirDrop). `from` is the place
+    /// on the screen that was pressed to ask for it.
+    fn share(&self, files: &[PathBuf], from: egui::Rect);
+    /// What has happened since this was last asked.
+    fn events(&self) -> Vec<Event>;
+}
+
+/// Take in what the system has to tell: files chosen in its picker, files sent by another
+/// app, the pencil tapped. Every frame.
+pub fn events(app: &mut App) {
+    let Some(system) = &app.system else {
+        return;
+    };
+    for event in system.events() {
+        match event {
+            Event::Picked(paths) => {
+                let Some(ask) = app.picking.take() else {
+                    continue;
+                };
+                let paths = bring_in(app, paths);
+                if !paths.is_empty() {
+                    answer(app, ask, paths);
+                }
+            }
+            Event::Opened(paths) => {
+                let paths = bring_in(app, paths);
+                app.take_in(paths);
+            }
+            Event::PencilTap => app.pencil_tapped(),
+        }
+    }
+}
+
+/// Move copies the system made into the app's folder, beside the takeoff: each under its
+/// own name, or a name nothing has yet. A file that is there already, the same to the byte,
+/// is used as it is.
+fn bring_in(app: &mut App, copies: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Some(dir) = app.job_folder() else {
+        return copies;
+    };
+    let mut brought = Vec::new();
+    for copy in copies {
+        // What is in the folder already stays where it is.
+        if copy.parent() == Some(dir.as_path())
+            || app
+                .platform
+                .folder
+                .as_ref()
+                .is_some_and(|f| copy.starts_with(f))
+        {
+            brought.push(copy);
+            continue;
+        }
+        let Some(name) = copy.file_name() else {
+            continue;
+        };
+        let mut to = dir.join(name);
+        if to.exists() {
+            if same_bytes(&copy, &to) {
+                let _ = std::fs::remove_file(&copy);
+                brought.push(to);
+                continue;
+            }
+            let stem = copy
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            let extension = copy
+                .extension()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            to = fresh_name(&dir, &stem, &extension);
+        }
+        // Across the edge of the app's folder a file can't always be renamed into place.
+        let moved = std::fs::rename(&copy, &to).or_else(|_| {
+            std::fs::copy(&copy, &to).map(|_| {
+                let _ = std::fs::remove_file(&copy);
+            })
+        });
+        match moved {
+            Ok(()) => brought.push(to),
+            Err(e) => app.say(format!("Couldn't bring in {}: {e}", file_name(&copy))),
+        }
+    }
+    brought
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    size(a).is_some()
+        && size(a) == size(b)
+        && std::fs::read(a)
+            .ok()
+            .is_some_and(|x| std::fs::read(b).ok().as_ref() == Some(&x))
+}
+
+/// Write an export where nothing is kept and offer it to other apps with the system's
+/// sheet: the quantities, the list for Accubid, or the marked-up drawings.
+pub fn share(app: &mut App, what: &Ask) {
+    if app.system.is_none() {
+        return;
+    }
+    let out = std::env::temp_dir().join("StubUp share");
+    let _ = std::fs::remove_dir_all(&out);
+    if let Err(e) = std::fs::create_dir_all(&out) {
+        app.say(format!("Couldn't write it: {e}"));
+        return;
+    }
+    let stem = app
+        .job_path
+        .as_deref()
+        .and_then(Path::file_stem)
+        .map_or_else(
+            || "takeoff".to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+    let files = match what {
+        Ask::ExportCsv => {
+            let path = out.join(format!("{stem}.csv"));
+            app.export_csv(&path);
+            vec![path]
+        }
+        Ask::ExportAccubid => {
+            let path = out.join(format!("{stem}-accubid.csv"));
+            app.export_accubid(&path);
+            vec![path]
+        }
+        Ask::ExportMarked => {
+            app.export_marked(&out);
+            listing(&out, &["pdf"])
+                .map(|(_, files)| files)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let files: Vec<PathBuf> = files.into_iter().filter(|f| f.is_file()).collect();
+    if files.is_empty() {
+        return;
+    }
+    app.say(match files.len() {
+        1 => format!("Choose where {} goes.", file_name(&files[0])),
+        n => format!("Choose where the {n} marked-up PDFs go."),
+    });
+    if let Some(system) = &app.system {
+        system.share(&files, app.share_from);
+    }
+}
+
+/// Ask for a file. The answer is acted on at once from a system dialog, or when the system's
+/// picker or the app's own browser is answered.
 pub fn ask(app: &mut App, ask: Ask) {
+    // What comes from elsewhere is chosen with the system's own picker, where it has one.
+    let pick = match ask {
+        Ask::AddDrawings => Some(Pick::Drawings),
+        Ask::Revision(_) => Some(Pick::Drawing),
+        _ => None,
+    };
+    if let (Some(system), Some(pick)) = (&app.system, pick) {
+        system.pick(pick);
+        app.picking = Some(ask);
+        return;
+    }
     match app.platform.folder.clone() {
         Some(folder) => {
             if let Err(e) = std::fs::create_dir_all(&folder) {
@@ -113,14 +310,8 @@ pub fn ask(app: &mut App, ask: Ask) {
             }
             // Start where the takeoff is, or beside its first drawing, when that is in the
             // folder.
-            let drawing = app.job.sheets.first().map(|s| s.file.as_path());
-            let dir = app
-                .job_path
-                .as_deref()
-                .or(drawing)
-                .and_then(Path::parent)
-                .filter(|d| d.starts_with(&folder) && d.is_dir())
-                .map_or(folder, Path::to_path_buf);
+            let dir = app.job_folder().unwrap_or(folder);
+            let extension = ask.written(&app.platform);
             let name = match (&ask, app.job_path.as_deref().and_then(Path::file_stem)) {
                 // Its own name, to save it again; a name nothing has yet, for a new one.
                 (Ask::SaveTakeoff(_), Some(_)) => {
@@ -128,12 +319,12 @@ pub fn ask(app: &mut App, ask: Ask) {
                 }
                 (Ask::SaveTakeoff(_), None) => (1..)
                     .map(|n| match n {
-                        1 => "takeoff.json".to_string(),
-                        n => format!("takeoff {n}.json"),
+                        1 => format!("takeoff.{extension}"),
+                        n => format!("takeoff {n}.{extension}"),
                     })
                     .find(|name| !dir.join(name).exists())
                     .unwrap_or_default(),
-                (_, None) => ask.offered().to_string(),
+                (_, None) => ask.offered(&app.platform),
                 (Ask::ExportCsv, Some(stem)) => format!("{}.csv", stem.to_string_lossy()),
                 (Ask::ExportAccubid, Some(stem)) => {
                     format!("{}-accubid.csv", stem.to_string_lossy())
@@ -180,7 +371,7 @@ fn follow(app: &mut App, then: Then) {
 }
 
 /// Act on the files chosen for a question.
-fn answer(app: &mut App, ask: Ask, mut paths: Vec<PathBuf>) {
+pub(crate) fn answer(app: &mut App, ask: Ask, mut paths: Vec<PathBuf>) {
     let Some(first) = paths.first().cloned() else {
         return;
     };
@@ -204,21 +395,21 @@ fn answer(app: &mut App, ask: Ask, mut paths: Vec<PathBuf>) {
 
 #[cfg(not(target_os = "ios"))]
 fn system(app: &mut App, ask: Ask) {
-    let (what, extension) = ask.filter();
+    let (what, extensions) = ask.filter();
     let dialog = rfd::FileDialog::new().set_title(ask.title());
     let paths = match ask.kind() {
         Kind::Many => dialog
-            .add_filter(what, &[extension])
+            .add_filter(what, extensions)
             .pick_files()
             .unwrap_or_default(),
         Kind::One => dialog
-            .add_filter(what, &[extension])
+            .add_filter(what, extensions)
             .pick_file()
             .into_iter()
             .collect(),
         Kind::Write => dialog
-            .add_filter(what, &[extension])
-            .set_file_name(ask.offered())
+            .add_filter(what, &[ask.written(&app.platform)])
+            .set_file_name(ask.offered(&app.platform))
             .save_file()
             .into_iter()
             .collect(),
@@ -232,9 +423,10 @@ fn system(app: &mut App, _ask: Ask) {
     app.say("There is no folder to keep files in.");
 }
 
-/// A name typed for a file or folder, as it will be used: inside the folder shown, with the
-/// extension it needs. `Err` says what is wrong with it.
-fn named(dir: &Path, name: &str, extension: Option<&str>) -> Result<PathBuf, String> {
+/// A name typed for a file or folder, as it will be used: inside the folder shown, with an
+/// extension it may have (the first, if it has none of them). `Err` says what is wrong with
+/// it.
+fn named(dir: &Path, name: &str, extensions: &[&str]) -> Result<PathBuf, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Give it a name.".into());
@@ -243,18 +435,18 @@ fn named(dir: &Path, name: &str, extension: Option<&str>) -> Result<PathBuf, Str
         return Err("A name can't start with a dot or have / \\ or : in it.".into());
     }
     let mut path = dir.join(name);
-    if let Some(extension) = extension
+    if let Some(first) = extensions.first()
         && !path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+            .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
     {
-        path = dir.join(format!("{name}.{extension}"));
+        path = dir.join(format!("{name}.{first}"));
     }
     Ok(path)
 }
 
-/// What is in a folder: the folders, then the files with the extension, each by name.
-fn listing(dir: &Path, extension: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+/// What is in a folder: the folders, then the files with one of the extensions, each by name.
+fn listing(dir: &Path, extensions: &[&str]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut folders = Vec::new();
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -271,7 +463,7 @@ fn listing(dir: &Path, extension: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), 
             folders.push(path);
         } else if path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+            .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
         {
             files.push(path);
         }
@@ -294,11 +486,24 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
     };
     let ctx = ui.ctx().clone();
     let kind = b.ask.kind();
-    let (what, extension) = b.ask.filter();
+    let (what, extensions) = b.ask.filter();
+    // What is written takes this platform's extension first.
+    let written = b.ask.written(&app.platform);
+    let mut accepted = vec![written];
+    accepted.extend(extensions.iter().copied().filter(|x| *x != written));
+    let touch = app.platform.touch;
+    // What else the list of takeoffs offers, where there is no File menu to hold it.
+    let mut also: Option<Ask> = None;
+    let mut new_takeoff = false;
+    let mut elsewhere = false;
     let mut chosen: Option<Vec<PathBuf>> = None;
     let mut keep = true;
     let screen = ctx.content_rect();
-    egui::Window::new(b.ask.title())
+    let title = match b.ask {
+        Ask::OpenTakeoff if touch => "Takeoffs",
+        _ => b.ask.title(),
+    };
+    egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -329,7 +534,7 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             ui.separator();
-            let listed = listing(&b.dir, extension);
+            let listed = listing(&b.dir, extensions);
             let height = (screen.height() - 260.0).clamp(120.0, 420.0);
             egui::ScrollArea::vertical()
                 .max_height(height)
@@ -344,6 +549,9 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                     Ok((folders, files)) => {
                         if folders.is_empty() && files.is_empty() {
                             ui.weak(match kind {
+                                Kind::One if touch && b.ask == Ask::OpenTakeoff => {
+                                    "No takeoffs here yet.".to_string()
+                                }
                                 Kind::Many | Kind::One => format!(
                                     "No {what} files here. Put them in this folder (it is in \
                                      the Files app, under this app's name), then come back."
@@ -426,9 +634,37 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                             b.ticked.extend(all.iter().cloned());
                         }
                     }
-                    Kind::One => {}
+                    Kind::One => {
+                        if touch && b.ask == Ask::OpenTakeoff {
+                            if ui
+                                .button("New takeoff")
+                                .on_hover_text("Put this takeoff away and start an empty one")
+                                .clicked()
+                            {
+                                new_takeoff = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !app.job.sheets.is_empty(),
+                                    egui::Button::new("Save as…"),
+                                )
+                                .on_hover_text("Carry on in a copy of this takeoff under another name")
+                                .clicked()
+                            {
+                                also = Some(Ask::SaveTakeoff(Then::Nothing));
+                            }
+                            if app.system.is_some()
+                                && ui
+                                    .button("From elsewhere…")
+                                    .on_hover_text("Bring in a takeoff from iCloud Drive or another app's folder")
+                                    .clicked()
+                            {
+                                elsewhere = true;
+                            }
+                        }
+                    }
                     Kind::Write => {
-                        let target = named(&b.dir, &b.name, Some(extension));
+                        let target = named(&b.dir, &b.name, &accepted);
                         let exists = target.as_ref().is_ok_and(|p| p.exists());
                         let own = matches!(b.ask, Ask::SaveTakeoff(_))
                             && target.as_ref().ok() == app.job_path.as_ref();
@@ -454,7 +690,7 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                     }
                     Kind::Folder => {
                         if ui.button("Export here").clicked() {
-                            match named(&b.dir, &b.name, None) {
+                            match named(&b.dir, &b.name, &[]) {
                                 Ok(path) if path.is_file() => {
                                     b.problem = Some("There is a file of that name.".into());
                                 }
@@ -477,21 +713,34 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                let close = if kind == Kind::One { "Close" } else { "Cancel" };
+                if ui.button(close).clicked() {
                     keep = false;
                 }
             });
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(format!("Showing {what} files and folders."))
-                    .small()
-                    .weak(),
-            );
+            let note = if touch && b.ask == Ask::OpenTakeoff {
+                "A takeoff is saved by itself as you work.".to_string()
+            } else {
+                format!("Showing {what} files and folders.")
+            };
+            ui.label(RichText::new(note).small().weak());
         });
-    match chosen {
-        Some(paths) => answer(app, b.ask, paths),
-        None if keep => app.browser = Some(b),
-        None => {}
+    if new_takeoff {
+        app.new_job();
+    } else if elsewhere {
+        if let Some(system) = &app.system {
+            system.pick(Pick::Takeoff);
+            app.picking = Some(Ask::OpenTakeoff);
+        }
+    } else if let Some(next) = also {
+        ask(app, next);
+    } else {
+        match chosen {
+            Some(paths) => answer(app, b.ask, paths),
+            None if keep => app.browser = Some(b),
+            None => {}
+        }
     }
 }
 
@@ -503,20 +752,26 @@ mod tests {
     fn typed_names_stay_in_the_folder() {
         let dir = Path::new("/files");
         assert_eq!(
-            named(dir, " job ", Some("json")).unwrap(),
+            named(dir, " job ", &["json"]).unwrap(),
             dir.join("job.json")
         );
         assert_eq!(
-            named(dir, "job.JSON", Some("json")).unwrap(),
+            named(dir, "job.JSON", &["json"]).unwrap(),
             dir.join("job.JSON")
         );
+        assert_eq!(named(dir, "v1.2", &["csv"]).unwrap(), dir.join("v1.2.csv"));
+        assert_eq!(named(dir, "marked", &[]).unwrap(), dir.join("marked"));
+        // A takeoff keeps either of the extensions it goes by, and is given the first.
         assert_eq!(
-            named(dir, "v1.2", Some("csv")).unwrap(),
-            dir.join("v1.2.csv")
+            named(dir, "job", &["stubup", "json"]).unwrap(),
+            dir.join("job.stubup")
         );
-        assert_eq!(named(dir, "marked", None).unwrap(), dir.join("marked"));
+        assert_eq!(
+            named(dir, "job.json", &["stubup", "json"]).unwrap(),
+            dir.join("job.json")
+        );
         for bad in ["", "  ", "../up", "a/b", "a\\b", ".hidden", "c:x"] {
-            assert!(named(dir, bad, Some("json")).is_err(), "{bad}");
+            assert!(named(dir, bad, &["json"]).is_err(), "{bad}");
         }
     }
 }

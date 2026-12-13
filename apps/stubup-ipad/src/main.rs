@@ -1,8 +1,8 @@
 //! StubUp for iPad.
 //!
 //! The same takeoff window as the desktop app, set up as a tablet: files live in the app's own
-//! folder (which the Files app shows) and are chosen in the app's own browser; things are
-//! sized for fingers; an Apple Pencil draws while fingers move the sheet; and what needs
+//! folder (which the Files app shows), drawings are brought into it with the system's picker
+//! and exports handed on with its sharing sheet; things are sized for fingers; an Apple Pencil draws while fingers move the sheet; and what needs
 //! another program or window (Claude Code, the popped-out list) is left out.
 //!
 //! On a desktop this runs in a window the size of an iPad, to try the tablet behaviour with a
@@ -71,6 +71,8 @@ fn main() -> eframe::Result {
     if log::set_logger(&Console).is_ok() {
         log::set_max_level(log::LevelFilter::Warn);
     }
+    #[cfg(target_os = "ios")]
+    stubup_uikit::register();
     let folder = folder();
     // An 11-inch iPad on its side, in points.
     let viewport = egui::ViewportBuilder::default()
@@ -102,6 +104,12 @@ fn main() -> eframe::Result {
             let mut app = App::new();
             app.platform = Platform::tablet(folder);
             app.set_context(&cc.egui_ctx);
+            // The system's own picker and sharing, where there is one to ask: an iPad. In a
+            // window on a desktop, the app's own browser over its folder stands in.
+            #[cfg(target_os = "ios")]
+            {
+                app.system = stubup_uikit::system(cc, &cc.egui_ctx);
+            }
             // The window's usual store has nowhere to keep things on an iPad.
             app.keep_settings_in(settings());
             Ok(Box::new(app))

@@ -37,10 +37,8 @@ fn main() -> eframe::Result {
             // Claude Code sessions on this computer can find this window from now on.
             app.ai.announce(Some(cc.egui_ctx.clone()));
             app.restore(cc.storage);
-            let (jobs, drawings): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|p| {
-                p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            });
+            let (jobs, drawings): (Vec<PathBuf>, Vec<PathBuf>) =
+                args.into_iter().partition(|p| estimate_app::is_takeoff(p));
             if let Some(job) = jobs.first() {
                 app.open_job(job);
             }

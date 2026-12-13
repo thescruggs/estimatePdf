@@ -1,9 +1,12 @@
 //! The window set up as a tablet (headless): its files in its own folder and its own file
 //! browser, touch and pencil. Set `TAKEOFF_SHOTS=<dir>` to save screenshots along the way.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use egui_kittest::{Harness, kittest::Queryable};
+use estimate_app::files::{Event, Pick, System};
 use estimate_app::{App, Platform, Tool};
 
 /// A one-page 400×300 PDF with the given resources and content.
@@ -87,6 +90,13 @@ fn shot(h: &mut Harness<'static, App>, name: &str) {
 
 /// A tablet with one drawing in its folder, 11 inches on its side.
 fn tablet(name: &str) -> (Harness<'static, App>, PathBuf) {
+    // A quarter of a second passes between frames, as the harness has it.
+    tablet_at(name, 0.25)
+}
+
+/// The same, with this many seconds passing between frames: for what is told by how quickly
+/// touches follow one another.
+fn tablet_at(name: &str, step: f32) -> (Harness<'static, App>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("stubup-tablet-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(dir.join("Job 12")).unwrap();
@@ -94,6 +104,7 @@ fn tablet(name: &str) -> (Harness<'static, App>, PathBuf) {
     let folder = dir.clone();
     let h = Harness::builder()
         .with_size(egui::vec2(1194.0, 834.0))
+        .with_step_dt(step)
         .build_eframe(move |cc| {
             let mut app = App::new();
             app.platform = Platform::tablet(folder);
@@ -103,15 +114,15 @@ fn tablet(name: &str) -> (Harness<'static, App>, PathBuf) {
     (h, dir)
 }
 
-/// Choose something from the File menu.
-fn file(h: &mut Harness<'static, App>, what: &str) {
-    h.get_by_label("File").click();
-    h.run_steps(3);
+/// Press a button, and let the window take it in.
+fn press(h: &mut Harness<'static, App>, what: &str) {
     h.get_by_label(what).click();
     h.run_steps(3);
 }
 
-/// Drawings are added, and the takeoff saved and exported, in the app's own folder.
+/// Where the system offers no picker of its own, drawings are added, and the takeoff kept
+/// and exported, in the app's own folder. There is no File menu and no Save: a button for
+/// each thing, and the takeoff saves itself.
 #[test]
 fn files_are_chosen_in_the_apps_own_folder() {
     let (mut h, dir) = tablet("files");
@@ -119,60 +130,201 @@ fn files_are_chosen_in_the_apps_own_folder() {
     // What a tablet can't do is not offered.
     assert!(h.query_by_label("Claude").is_none());
     assert!(h.query_by_label("Pop out").is_none());
+    assert!(h.query_by_label("File").is_none());
+    assert!(h.query_by_label("Save").is_none());
 
-    file(&mut h, "Add drawings…");
+    // With nothing open, the thing to do is in the middle of the screen too.
+    press(&mut h, "Add PDF drawings");
     shot(&mut h, "tablet-browse");
     h.get_by_label_contains("Job 12").click();
     h.run_steps(3);
     h.get_by_label("E-101.pdf").click();
     h.run_steps(3);
     shot(&mut h, "tablet-browse-ticked");
-    h.get_by_label("Add 1").click();
+    press(&mut h, "Add 1");
     settle(&mut h, "the sheet", |a| {
         a.page().is_some() && a.view.rendered()
     });
     assert_eq!(h.state().job.sheets.len(), 1);
     assert!(h.state().browser.is_none());
+    assert!(h.query_by_label("Add PDF drawings").is_none());
 
-    // Saving asks for a name there, beside the drawing.
+    // Saving under a name of one's own choosing asks for it there, beside the drawing.
     h.state_mut().set_tool(Tool::Select);
-    file(&mut h, "Save");
+    press(&mut h, "Takeoffs");
+    shot(&mut h, "tablet-takeoffs");
+    press(&mut h, "Save as…");
     shot(&mut h, "tablet-save");
-    h.get_by_label("Save here").click();
-    h.run_steps(3);
+    press(&mut h, "Save here");
     assert!(h.state().browser.is_none());
     let saved = h.state().job_path.clone().expect("saved");
-    assert_eq!(saved, dir.join("Job 12").join("takeoff.json"));
+    assert_eq!(saved, dir.join("Job 12").join("takeoff.stubup"));
     assert!(saved.is_file());
 
-    // The quantities go beside it, named after it; a name that leaves the folder is refused.
-    file(&mut h, "Export CSV ⏵");
-    h.get_by_label("Quantities…").click();
-    h.run_steps(3);
-    h.get_by_label("Save here").click();
-    h.run_steps(3);
+    // The quantities go beside it, named after it.
+    press(&mut h, "Share");
+    shot(&mut h, "tablet-share");
+    press(&mut h, "Quantities");
+    press(&mut h, "Save here");
     let csv = saved.with_extension("csv");
     assert!(csv.is_file(), "{}", csv.display());
 
     // What is there already is written over only on the second asking.
     std::fs::write(&csv, "old").unwrap();
-    file(&mut h, "Export CSV ⏵");
-    h.get_by_label("Quantities…").click();
-    h.run_steps(3);
-    h.get_by_label("Replace").click();
-    h.run_steps(3);
+    press(&mut h, "Share");
+    press(&mut h, "Quantities");
+    press(&mut h, "Replace");
     assert!(h.state().browser.is_some(), "asked first");
     assert_eq!(std::fs::read_to_string(&csv).unwrap(), "old");
-    h.get_by_label("Replace").click();
-    h.run_steps(3);
+    press(&mut h, "Replace");
     assert!(h.state().browser.is_none());
     assert_ne!(std::fs::read_to_string(&csv).unwrap(), "old");
     // Saving the takeoff again under its own name is not asked about.
-    file(&mut h, "Save as…");
-    h.get_by_label("Replace").click();
-    h.run_steps(3);
+    press(&mut h, "Takeoffs");
+    press(&mut h, "Save as…");
+    press(&mut h, "Replace");
     assert!(h.state().browser.is_none());
+
+    // A new takeoff puts this one away, and it is there to open again.
+    press(&mut h, "Takeoffs");
+    press(&mut h, "New takeoff");
+    assert!(h.state().job.sheets.is_empty());
+    assert!(h.state().job_path.is_none());
+    press(&mut h, "Takeoffs");
+    h.get_by_label_contains("Job 12").click();
+    h.run_steps(3);
+    press(&mut h, "takeoff.stubup");
+    assert_eq!(h.state().job_path.as_ref(), Some(&saved));
+    assert_eq!(h.state().job.sheets.len(), 1);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A system that says what it was asked, and tells what the test has it tell.
+#[derive(Clone, Default)]
+struct Fake {
+    picks: Rc<RefCell<Vec<Pick>>>,
+    shared: Rc<RefCell<Vec<Vec<PathBuf>>>>,
+    events: Rc<RefCell<Vec<Event>>>,
+}
+
+impl System for Fake {
+    fn pick(&self, what: Pick) {
+        self.picks.borrow_mut().push(what);
+    }
+
+    fn share(&self, files: &[PathBuf], _from: egui::Rect) {
+        self.shared.borrow_mut().push(files.to_vec());
+    }
+
+    fn events(&self) -> Vec<Event> {
+        std::mem::take(&mut self.events.borrow_mut())
+    }
+}
+
+/// Where the system has a picker and a sheet for sharing, they are used: drawings chosen
+/// anywhere are copied into the app's folder, exports are handed to the system, and what
+/// another app sends is taken in.
+#[test]
+fn the_systems_picker_and_sharing_are_used() {
+    let (mut h, dir) = tablet("system");
+    let fake = Fake::default();
+    h.state_mut().system = Some(Box::new(fake.clone()));
+    h.run_steps(2);
+    // Somewhere that is not the app's folder: iCloud Drive, say. The system hands over copies.
+    let away = std::env::temp_dir().join(format!("stubup-away-{}", std::process::id()));
+    std::fs::remove_dir_all(&away).ok();
+    std::fs::create_dir_all(&away).unwrap();
+    let copy = away.join("E-201.pdf");
+    std::fs::write(&copy, drawing()).unwrap();
+
+    press(&mut h, "Add drawings");
+    assert_eq!(*fake.picks.borrow(), [Pick::Drawings]);
+    assert!(
+        h.state().browser.is_none(),
+        "the system's picker, not the app's"
+    );
+    fake.events
+        .borrow_mut()
+        .push(Event::Picked(vec![copy.clone()]));
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    let kept = dir.join("E-201.pdf");
+    assert!(kept.is_file() && !copy.exists(), "moved into the folder");
+    assert_eq!(h.state().job.sheets[0].file, kept);
+
+    // The same drawing chosen again is the one already there; another of its name is kept
+    // beside it.
+    std::fs::write(&copy, drawing()).unwrap();
+    press(&mut h, "Add drawings");
+    fake.events
+        .borrow_mut()
+        .push(Event::Picked(vec![copy.clone()]));
+    h.run_steps(3);
+    assert!(!dir.join("E-201 (2).pdf").exists());
+    std::fs::write(&copy, pdf_bytes("", "0 0 m 9 9 l S")).unwrap();
+    press(&mut h, "Add drawings");
+    fake.events
+        .borrow_mut()
+        .push(Event::Picked(vec![copy.clone()]));
+    h.run_steps(3);
+    assert!(dir.join("E-201 (2).pdf").is_file());
+    // Called off: nothing happens, and the next answer is not taken for it.
+    press(&mut h, "Add drawings");
+    fake.events.borrow_mut().push(Event::Picked(Vec::new()));
+    h.run_steps(3);
+    let sheets = h.state().job.sheets.len();
+
+    // An export is written where nothing is kept and handed to the system's sheet.
+    press(&mut h, "Share");
+    press(&mut h, "Quantities");
+    assert!(h.state().browser.is_none());
+    let shared = fake.shared.borrow().clone();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].len(), 1);
+    assert!(shared[0][0].is_file() && !shared[0][0].starts_with(&dir));
+    assert!(shared[0][0].extension().is_some_and(|e| e == "csv"));
+    press(&mut h, "Share");
+    press(&mut h, "Marked-up drawings");
+    let marked = fake.shared.borrow()[1].clone();
+    assert!(
+        !marked.is_empty() && marked.iter().all(|f| f.is_file()),
+        "{marked:?}"
+    );
+
+    // The pencil tapped on its side goes to Select and back.
+    h.state_mut().set_tool(Tool::Trace);
+    fake.events.borrow_mut().push(Event::PencilTap);
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Select);
+    fake.events.borrow_mut().push(Event::PencilTap);
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Trace);
+
+    // A drawing another app sends is added; a takeoff it sends is opened, this one saved
+    // first without asking.
+    std::fs::write(&copy, pdf_bytes("", "0 0 m 5 5 l S")).unwrap();
+    std::fs::rename(&copy, away.join("E-301.pdf")).unwrap();
+    fake.events
+        .borrow_mut()
+        .push(Event::Opened(vec![away.join("E-301.pdf")]));
+    h.run_steps(3);
+    assert_eq!(h.state().job.sheets.len(), sheets + 1);
+    assert!(dir.join("E-301.pdf").is_file());
+    let sent = away.join("Sent.stubup");
+    takeoff::job::Job::new().save(&sent).unwrap();
+    fake.events.borrow_mut().push(Event::Opened(vec![sent]));
+    h.run_steps(3);
+    assert_eq!(h.state().job_path, Some(dir.join("Sent.stubup")));
+    assert!(h.state().job.sheets.is_empty());
+    let own: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.starts_with("Takeoff 20") && n.ends_with(".stubup"))
+        .collect();
+    assert_eq!(own.len(), 1, "the takeoff that was open was saved: {own:?}");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&away).ok();
 }
 
 /// What the system sends for a touch: the touch itself, and for the first one down the
@@ -224,7 +376,11 @@ fn tap(h: &mut Harness<'static, App>, pos: egui::Pos2, pencil: bool) {
 
 /// A tablet with the drawing on screen and a line being measured.
 fn measuring(name: &str) -> (Harness<'static, App>, PathBuf) {
-    let (mut h, dir) = tablet(name);
+    measuring_at(name, 0.25)
+}
+
+fn measuring_at(name: &str, step: f32) -> (Harness<'static, App>, PathBuf) {
+    let (mut h, dir) = tablet_at(name, step);
     let pdf = dir.join("Job 12").join("E-101.pdf");
     h.state_mut().add_files(&[pdf]);
     settle(&mut h, "the sheet", |a| {
@@ -395,6 +551,85 @@ fn a_resting_touch_magnifies_and_places_on_lifting() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Three fingers swept left undo and swept right redo; two taps of a finger that is not the
+/// tool show the whole sheet, or a closer look from the whole sheet.
+#[test]
+fn the_systems_gestures_are_taken() {
+    // Taps a fifteenth of a second long: two of them are a double tap.
+    let (mut h, dir) = measuring_at("gestures", 1.0 / 30.0);
+    let centre = h.state().view.rect.center();
+    tap(&mut h, centre + egui::vec2(-80.0, 0.0), false);
+    tap(&mut h, centre + egui::vec2(40.0, 0.0), false);
+    h.state_mut().finish_measure();
+    h.run_steps(2);
+    let drawn = h.state().job.clone();
+    assert!(h.state().can_undo());
+
+    let sweep = |h: &mut Harness<'static, App>, by: f32| {
+        let at = |finger: u64, along: f32| {
+            centre + egui::vec2(along - 30.0, 60.0 * finger as f32 - 120.0)
+        };
+        for finger in 1..=3 {
+            touch(
+                h,
+                finger,
+                egui::TouchPhase::Start,
+                at(finger, 0.0),
+                false,
+                finger == 1,
+            );
+        }
+        h.run_steps(1);
+        for step in 1..=4 {
+            for finger in 1..=3 {
+                let pos = at(finger, by * step as f32 / 4.0);
+                touch(h, finger, egui::TouchPhase::Move, pos, false, finger == 1);
+            }
+            h.run_steps(1);
+        }
+        for finger in 1..=3 {
+            touch(
+                h,
+                finger,
+                egui::TouchPhase::End,
+                at(finger, by),
+                false,
+                finger == 1,
+            );
+        }
+        h.run_steps(2);
+    };
+    let view = (h.state().view.zoom, h.state().view.offset);
+    sweep(&mut h, -120.0);
+    assert_ne!(h.state().job, drawn, "swept left: undone");
+    assert!(h.state().can_redo());
+    assert_eq!(
+        (h.state().view.zoom, h.state().view.offset),
+        view,
+        "the sheet stays put"
+    );
+    sweep(&mut h, 120.0);
+    assert_eq!(h.state().job, drawn, "swept right: done again");
+    // Three fingers that go nowhere, or up the screen, are nothing.
+    sweep(&mut h, 10.0);
+    assert_eq!(h.state().job, drawn);
+
+    // The pencil draws, so a finger's two taps are for looking.
+    h.state_mut().touch.mode = estimate_app::touch::PencilMode::PencilOnly;
+    let whole = h.state().view.zoom;
+    let points = h.state().measure.len();
+    tap(&mut h, centre + egui::vec2(50.0, 40.0), false);
+    tap(&mut h, centre + egui::vec2(52.0, 41.0), false);
+    let closer = h.state().view.zoom / whole;
+    assert!((2.4..2.6).contains(&closer), "{closer}");
+    tap(&mut h, centre, false);
+    tap(&mut h, centre, false);
+    h.run_steps(2);
+    assert!((h.state().view.zoom / whole - 1.0).abs() < 0.01);
+    assert_eq!(h.state().measure.len(), points, "nothing was drawn by it");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A takeoff is saved by itself soon after a change, under a name of its own beside its
 /// first drawing, and then where it is.
 #[test]
@@ -412,7 +647,7 @@ fn the_takeoff_saves_itself() {
     assert_eq!(saved.parent(), Some(dir.join("Job 12").as_path()));
     let name = saved.file_name().unwrap().to_string_lossy().into_owned();
     assert!(
-        name.starts_with("Takeoff 20") && name.ends_with(".json"),
+        name.starts_with("Takeoff 20") && name.ends_with(".stubup"),
         "{name}"
     );
     let first = std::fs::read_to_string(&saved).unwrap();
@@ -569,7 +804,7 @@ fn a_touch_taken_away_or_slid_off_places_nothing() {
 fn the_status_bar_and_home_indicator_are_kept_clear() {
     let (mut h, dir) = tablet("edges");
     h.run_steps(2);
-    assert!(h.get_by_label("File").rect().top() < 32.0);
+    assert!(h.get_by_label("Takeoffs").rect().top() < 32.0);
     h.input_mut().safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
         left: 0.0,
         right: 0.0,
@@ -577,7 +812,7 @@ fn the_status_bar_and_home_indicator_are_kept_clear() {
         bottom: 25.0,
     }));
     h.run_steps(3);
-    assert!(h.get_by_label("File").rect().top() >= 32.0);
+    assert!(h.get_by_label("Takeoffs").rect().top() >= 32.0);
     assert!(h.get_by_label("100%").rect().bottom() <= 834.0 - 25.0);
     shot(&mut h, "edges");
     std::fs::remove_dir_all(&dir).ok();

@@ -131,6 +131,22 @@ jobs:
             tail -60 "$out/console.txt" >&2; tail -30 "$out/system-log.txt" >&2 || true
             exit 1
           fi
+          # The system's file picker and its sharing sheet, which a touch would bring up:
+          # the app brings each up by itself when started with STUBUP_TRY, to be seen in a
+          # picture. It must still be running afterwards.
+          for try in pick share; do
+            xcrun simctl terminate "$udid" org.thescruggs.stubup || true
+            SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_STUBUP_TRY="$try" xcrun simctl launch \
+              --stdout="$out/$try-stdout.txt" --stderr="$out/$try-console.txt" \
+              "$udid" org.thescruggs.stubup
+            sleep 16
+            xcrun simctl io "$udid" screenshot "$out/$try.png" || true
+            if ! xcrun simctl spawn "$udid" launchctl list | grep -q org.thescruggs.stubup; then
+              echo "StubUp stopped when it brought up the system's $try sheet" >&2
+              tail -60 "$out/$try-console.txt" >&2
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@v4
         if: always() && inputs.kind == 'sim'
         with:
