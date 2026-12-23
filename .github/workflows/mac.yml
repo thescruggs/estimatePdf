@@ -67,6 +67,11 @@ jobs:
             -t cert -f pkcs12 -k "$RUNNER_TEMP/ci.keychain"
           security set-key-partition-list -S apple-tool:,apple: -k ci "$RUNNER_TEMP/ci.keychain"
           security list-keychain -d user -s "$RUNNER_TEMP/ci.keychain"
+          # The .p12 holds the certificate and its key only: Apple's certificate between it
+          # and the root is fetched, so the signature's chain can be built.
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$RUNNER_TEMP/ci.keychain"
           echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/asc.p8"
           rm -f "$RUNNER_TEMP/cert.p12"
       - name: App and .dmg, signed and notarized
