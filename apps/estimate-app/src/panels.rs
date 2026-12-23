@@ -1,5 +1,6 @@
 //! The chrome around the sheet: toolbar, sheet list, the takeoff list and its details, dialogs.
 
+use crate::theme::ActionUi;
 use std::path::PathBuf;
 
 use egui::{Align, Align2, Color32, Key, Layout, Modifiers, RichText};
@@ -9,6 +10,7 @@ use takeoff::job::Kind;
 
 use crate::{
     App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, Totals, ZoneTarget,
+    bars::{Bar, Drop, Edge, Spot},
     files::{self, Ask, Then},
     fmt_length, fmt_quantity,
     keys::{self, Action},
@@ -152,7 +154,7 @@ fn touch_bar(app: &mut App, ui: &mut egui::Ui) {
     }
     if (app.selected.is_some() || app.selected_region.is_some())
         && ui
-            .button("Delete")
+            .action_button("Delete")
             .on_hover_text("Remove the selected measurement or region")
             .clicked()
     {
@@ -263,6 +265,59 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                 return;
             }
             ui.separator();
+            // The toolbars are only where there is a pointer.
+            if !app.platform.touch {
+                ui.collapsing("Toolbars", |ui| {
+                    ui.label(
+                        "Drag a toolbar by the dots at its start to any edge of the window or beside \
+                         another, or choose its edge here.",
+                    );
+                    egui::Grid::new("toolbars").num_columns(2).show(ui, |ui| {
+                        for bar in Bar::ALL {
+                            let mut shown = app.bars.shown(bar);
+                            if ui
+                                .add_enabled(
+                                    bar.can_hide(),
+                                    egui::Checkbox::new(&mut shown, bar.label()),
+                                )
+                                .on_disabled_hover_text("Settings is on this one, so it stays.")
+                                .changed()
+                            {
+                                app.bars.set_shown(bar, shown);
+                            }
+                            let now = app.bars.edge(bar);
+                            let mut edge = now;
+                            egui::ComboBox::from_id_salt(("toolbar-edge", bar.label()))
+                                .width(80.0)
+                                .selected_text(edge.label())
+                                .show_ui(ui, |ui| {
+                                    for e in Edge::ALL {
+                                        ui.selectable_value(&mut edge, e, e.label());
+                                    }
+                                });
+                            if edge != now {
+                                app.bars.put(bar, Drop::NewRow(edge));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.checkbox(&mut app.bars.locked, "Lock toolbars")
+                        .on_hover_text(
+                            "Keep the toolbars where they are, with nothing to drag them by.",
+                        );
+                    if ui
+                        .add_enabled(
+                            app.bars != crate::bars::Bars::default(),
+                            egui::Button::new("Usual toolbars"),
+                        )
+                        .on_hover_text("Put every toolbar back where it was at first")
+                        .clicked()
+                    {
+                        app.bars = crate::bars::Bars::default();
+                    }
+                });
+            }
+            ui.separator();
             ui.label(RichText::new("Keys").strong());
             ui.label(
                 "Click a key, then press the one to use instead. Backspace takes the key away; \
@@ -271,14 +326,10 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             if !app.keys_note.is_empty() {
                 ui.colored_label(Color32::from_rgb(200, 120, 0), &app.keys_note);
             }
-            // What is above the keys is taller where it is sized for fingers.
-            let room = if app.platform.touch {
-                (ui.ctx().content_rect().height() - 560.0).clamp(140.0, 430.0)
-            } else {
-                430.0
-            };
+            // As much of the list as there is room for below what is above it.
+            let room = ctx.content_rect().bottom() - ui.cursor().top() - 70.0;
             egui::ScrollArea::vertical()
-                .max_height(room)
+                .max_height(room.clamp(120.0, 430.0))
                 .show(ui, |ui| {
                     for group in keys::GROUPS {
                         ui.add_space(6.0);
@@ -346,7 +397,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             if ui
                 .add_enabled(
                     app.keys != keys::Keys::default(),
-                    egui::Button::new("Usual keys"),
+                    crate::theme::ActionButton::new("Usual keys"),
                 )
                 .on_hover_text("Set every key back to what it was at first")
                 .clicked()
@@ -393,39 +444,35 @@ fn tracked(app: &mut App, ui: &mut egui::Ui, panel: impl FnOnce(&mut App, &mut e
     app.tweaked(before, epoch, held);
 }
 
-pub fn top(app: &mut App, ui: &mut egui::Ui) {
-    tracked(app, ui, top_panel);
-}
-
 /// Adding, opening, saving and exporting: buttons along the toolbar, or under one File menu
 /// where room is short.
 fn file_buttons(app: &mut App, ui: &mut egui::Ui) {
-    if ui.button("Add drawings…").clicked() {
+    if ui.action_button("Add drawings…").clicked() {
         files::ask(app, Ask::AddDrawings);
     }
-    if ui.button("Open takeoff…").clicked() {
+    if ui.action_button("Open takeoff…").clicked() {
         files::ask(app, Ask::OpenTakeoff);
     }
     if ui
-        .button("Save")
+        .action_button("Save")
         .on_hover_text(format!("Save the takeoff{}", app.keys.hint(Action::Save)))
         .clicked()
     {
         files::save(app, Then::Nothing);
     }
-    if ui.button("Save as…").clicked() {
+    if ui.action_button("Save as…").clicked() {
         files::ask(app, Ask::SaveTakeoff(Then::Nothing));
     }
-    ui.menu_button("Export CSV", |ui| {
+    ui.action_menu("Export CSV", |ui| {
         if ui
-            .button("Quantities…")
+            .action_button("Quantities…")
             .on_hover_text("Every item by sheet with totals, named measurements and quantities by zone, for a spreadsheet")
             .clicked()
         {
             files::ask(app, Ask::ExportCsv);
         }
         if ui
-            .button("For Accubid…")
+            .action_button("For Accubid…")
             .on_hover_text("A flat list to import into Accubid: one row per item (and zone) with Item, Qty, Unit, Part, Location, Group and Note. Accubid's import asks which column is which. Part is the code you give an item in its details.")
             .clicked()
         {
@@ -433,7 +480,7 @@ fn file_buttons(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     if ui
-        .button("Export marked PDF…")
+        .action_button("Export marked PDF…")
         .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
         .clicked()
     {
@@ -775,167 +822,409 @@ pub fn share_window(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn top_panel(app: &mut App, ui: &mut egui::Ui) {
-    if app.platform.touch {
-        touch_panel(app, ui);
+/// The toolbar where the screen is touched. With a pointer it is the toolbars, in `dock`.
+pub fn top(app: &mut App, ui: &mut egui::Ui) {
+    tracked(app, ui, touch_panel);
+}
+
+/// The toolbars along one edge of the window.
+pub fn dock(app: &mut App, ui: &mut egui::Ui, edge: Edge) {
+    if edge == Edge::Top {
+        // The first drawn each frame: where they were last frame is forgotten.
+        app.bar_move.spots.clear();
+        app.bar_move.docks.clear();
+    }
+    let rows = app.bars.rows(edge);
+    // A screen that is touched has rows of its own, in `top`.
+    if rows.is_empty() || app.platform.touch {
         return;
     }
-    egui::Panel::top("toolbar").show(ui, |ui| {
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            file_buttons(app, ui);
+    tracked(app, ui, |app, ui| {
+        let id = format!("toolbar-{}", edge.name());
+        let panel = match edge {
+            Edge::Top => egui::Panel::top(id),
+            Edge::Bottom => egui::Panel::bottom(id),
+            // As wide as what is on them.
+            Edge::Left => egui::Panel::left(id)
+                .resizable(false)
+                .min_size(0.0)
+                .default_size(0.0),
+            Edge::Right => egui::Panel::right(id)
+                .resizable(false)
+                .min_size(0.0)
+                .default_size(0.0),
+        };
+        let shown = panel.show(ui, |ui| {
+            if edge.across() {
+                ui.add_space(3.0);
+                for row in &rows {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, bar) in row.iter().enumerate() {
+                            bar_ui(app, ui, *bar, edge, i == 0);
+                        }
+                    });
+                }
+                ui.add_space(3.0);
+            } else {
+                ui.horizontal_top(|ui| {
+                    for row in &rows {
+                        ui.vertical(|ui| {
+                            ui.add_space(3.0);
+                            for (i, bar) in row.iter().enumerate() {
+                                bar_ui(app, ui, *bar, edge, i == 0);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        app.bar_move.docks.push((edge, shown.response.rect));
+    });
+}
+
+/// One toolbar: what it is dragged by, then its buttons.
+fn bar_ui(app: &mut App, ui: &mut egui::Ui, bar: Bar, edge: Edge, first: bool) {
+    let across = edge.across();
+    let rect = if across {
+        let grip = bar_start(app, ui, bar, across, first);
+        bar_body(app, ui, bar);
+        let end = ui.cursor().min;
+        // Up to where the next begins; to the end of the line, when it has wrapped onto another.
+        let right = if end.y < grip.bottom() {
+            end.x - ui.spacing().item_spacing.x
+        } else {
+            ui.max_rect().right()
+        };
+        egui::Rect::from_min_max(grip.min, egui::pos2(right.max(grip.right()), grip.bottom()))
+    } else {
+        ui.vertical(|ui| {
+            bar_start(app, ui, bar, across, first);
+            bar_body(app, ui, bar);
+        })
+        .response
+        .rect
+    };
+    app.bar_move.spots.push(Spot { bar, edge, rect });
+}
+
+/// The dots a toolbar is dragged by, or a line between it and the one before where they
+/// are locked.
+fn bar_start(app: &mut App, ui: &mut egui::Ui, bar: Bar, across: bool, first: bool) -> egui::Rect {
+    if app.bars.locked {
+        if !first {
             ui.separator();
+        }
+        return egui::Rect::from_min_size(ui.cursor().min, egui::vec2(0.0, 24.0));
+    }
+    // The dots go to the next line with the toolbar they belong to, not left at a line's end.
+    if across && !first && ui.available_size_before_wrap().x < 120.0 {
+        ui.end_row();
+    }
+    // As tall as a button, so a line is as high whichever toolbar begins it.
+    let button = if crate::theme::desktop(ui.ctx()) {
+        32.0
+    } else {
+        let text = ui.text_style_height(&egui::TextStyle::Button);
+        (text + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y)
+    };
+    let size = if across {
+        egui::vec2(10.0, button)
+    } else {
+        egui::vec2(button, 10.0)
+    };
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let label = format!("Move the {} toolbar", bar.label());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    let held = app.bar_move.bar == Some(bar);
+    let colour = if held || response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    for i in 0..2 {
+        for j in 0..3 {
+            let (a, b) = (i as f32 * 4.0 - 2.0, j as f32 * 5.0 - 5.0);
+            let offset = if across {
+                egui::vec2(a, b)
+            } else {
+                egui::vec2(b, a)
+            };
+            ui.painter()
+                .circle_filled(rect.center() + offset, 1.2, colour);
+        }
+    }
+    if response.drag_started() {
+        app.bar_move.bar = Some(bar);
+    }
+    response.context_menu(|ui| {
+        let now = app.bars.edge(bar);
+        for edge in Edge::ALL {
+            if ui.radio(now == edge, edge.label()).clicked() {
+                if now != edge {
+                    app.bars.put(bar, Drop::NewRow(edge));
+                }
+                ui.close();
+            }
+        }
+        ui.separator();
+        if bar.can_hide()
+            && ui
+                .button("Put away")
+                .on_hover_text("Bring it back in Settings, under Toolbars")
+                .clicked()
+        {
+            app.bars.set_shown(bar, false);
+            ui.close();
+        }
+        if ui
+            .button("Lock toolbars")
+            .on_hover_text(
+                "Keep the toolbars where they are and hide these dots. Unlock them in Settings.",
+            )
+            .clicked()
+        {
+            app.bars.locked = true;
+            ui.close();
+        }
+        if ui.button("Customize…").clicked() {
+            app.settings_open = true;
+            ui.close();
+        }
+    });
+    if app.bar_move.bar.is_none() {
+        response
+            .on_hover_cursor(egui::CursorIcon::Grab)
+            .on_hover_text(format!(
+                "Drag to move the {} toolbar to any edge of the window, or beside another. Right-click for more.",
+                bar.label()
+            ));
+    }
+    rect
+}
+
+/// While a toolbar is dragged: show where it would go, and put it there when it is let go.
+pub fn moving_bar(app: &mut App, ui: &mut egui::Ui) {
+    let Some(bar) = app.bar_move.bar else {
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    let (down, pos, esc) = ctx.input(|i| {
+        (
+            i.pointer.any_down(),
+            i.pointer.latest_pos(),
+            i.key_pressed(Key::Escape),
+        )
+    });
+    if esc {
+        app.bar_move.bar = None;
+        return;
+    }
+    let drop = pos.and_then(|pos| app.bar_move.drop_at(bar, pos));
+    if !down {
+        app.bar_move.bar = None;
+        if let Some((drop, _)) = drop {
+            app.bars.put(bar, drop);
+        }
+        return;
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("moving-toolbar"),
+    ));
+    let accent = ctx.global_style().visuals.selection.bg_fill;
+    if let Some((_, mark)) = drop {
+        painter.rect_filled(mark, 2.0, accent);
+    }
+    if let Some(pos) = pos {
+        let text = painter.layout_no_wrap(
+            format!("{} toolbar", bar.label()),
+            egui::FontId::proportional(13.0),
+            Color32::WHITE,
+        );
+        let at = pos + egui::vec2(14.0, 14.0);
+        let back = egui::Rect::from_min_size(at, text.size()).expand2(egui::vec2(6.0, 3.0));
+        painter.rect_filled(back, 4.0, accent.gamma_multiply(0.9));
+        painter.galley(at, text, Color32::WHITE);
+    }
+}
+
+fn bar_body(app: &mut App, ui: &mut egui::Ui, bar: Bar) {
+    match bar {
+        Bar::File => {
+            crate::theme::brand(ui);
+            file_buttons(app, ui);
+        }
+        Bar::Edit => {
             if ui
-                .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+                .add_enabled(app.can_undo(), crate::theme::ActionButton::new("Undo"))
                 .on_hover_text(format!("Undo{}", app.keys.hint(Action::Undo)))
                 .clicked()
             {
                 app.undo();
             }
             if ui
-                .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+                .add_enabled(app.can_redo(), crate::theme::ActionButton::new("Redo"))
                 .on_hover_text(format!("Redo{}", app.keys.hint(Action::Redo)))
                 .clicked()
             {
                 app.redo();
             }
-            ui.separator();
-            if ui
-                .button("Fit")
-                .on_hover_text(format!("Show the whole sheet{}", app.keys.hint(Action::Fit)))
-                .clicked()
-            {
-                app.view.fit();
-            }
-            let mut dark = app.dark;
-            if ui
-                .checkbox(&mut dark, "Dark sheet")
-                .on_hover_text(format!("Show the drawing as light lines on a dark background{}. Colours keep their hue. Only the view changes, not the PDF.", app.keys.hint(Action::Dark)))
-                .changed()
-            {
-                app.set_dark(dark);
-            }
-            if ui
-                .selectable_label(app.settings_open, "Settings")
-                .on_hover_text("The keys for the tools and the view, and how sheets are shown.")
-                .clicked()
-            {
-                app.settings_open = !app.settings_open;
-            }
-            ui.separator();
-            if app.platform.claude
-                && ui
-                    .selectable_label(app.ai.open, "Claude")
-                .on_hover_text("Have Claude Code work on this takeoff from a window of its own: find symbols, measure conduit, set scales, mark what is outside the cut lines.")
-                .clicked()
-            {
-                app.ai.open = !app.ai.open;
-                // The sheet has more or less room now.
-                app.view.fit();
-            }
-            if app.revised() {
-                ui.separator();
-                ui.checkbox(&mut app.show_changes, "Show changes")
-                    .on_hover_text("Draw what this revision changed: green added, red removed, orange boxes around each change.");
-                if app.show_changes
-                    && let Some(n) = app.changes().map(|d| d.boxes.len())
-                {
-                    ui.label(RichText::new(format!("{n} changed")).weak());
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for tool in Tool::ALL {
-                if tool == Tool::Measure {
-                    measure_menu(app, ui);
-                    continue;
-                }
-                if tool == Tool::Region {
-                    region_menu(app, ui);
-                    continue;
-                }
-                if ui
-                    .selectable_label(app.tool == tool, tool.label())
-                    .on_hover_text(format!("{}{}", tool.hint(), app.keys.hint(tool.action())))
-                    .clicked()
-                    && app.may_switch()
-                {
-                    app.set_tool(tool);
-                }
-            }
-            if app.tool == Tool::Measure
-                && (app.mode == Mode::Line || app.mode.polygon())
-                && !app.measure.is_empty()
-            {
-                let needed = if app.mode.polygon() { 3 } else { 2 };
-                if ui
-                    .add_enabled(app.measure.len() >= needed, egui::Button::new("Finish"))
-                    .on_hover_text("Add what is drawn so far (Enter)")
-                    .clicked()
-                {
-                    app.finish_measure();
-                }
-                if ui.button("Cancel").on_hover_text("Discard this run (Esc)").clicked() {
-                    app.measure.clear();
-                }
-            }
-            if app.tool == Tool::Trace {
-                ui.checkbox(&mut app.trace_whole_style, "Whole line style on the sheet");
-            }
-            ui.separator();
-            scale_controls(app, ui);
-        });
-        ui.add_space(3.0);
-    });
+        }
+        Bar::View => view_bar(app, ui),
+        Bar::Tools => tools_bar(app, ui),
+        Bar::Scale => scale_controls(app, ui),
+    }
+}
+
+fn view_bar(app: &mut App, ui: &mut egui::Ui) {
+    if ui
+        .action_button("Fit")
+        .on_hover_text(format!(
+            "Show the whole sheet{}",
+            app.keys.hint(Action::Fit)
+        ))
+        .clicked()
+    {
+        app.view.fit();
+    }
+    let mut dark = app.dark;
+    if ui
+        .checkbox(&mut dark, "Dark sheet")
+        .on_hover_text(format!("Show the drawing as light lines on a dark background{}. Colours keep their hue. Only the view changes, not the PDF.", app.keys.hint(Action::Dark)))
+        .changed()
+    {
+        app.set_dark(dark);
+    }
+    if ui
+        .action_selected(app.settings_open, "Settings")
+        .on_hover_text("The keys for the tools and the view, where the toolbars are, and how sheets are shown.")
+        .clicked()
+    {
+        app.settings_open = !app.settings_open;
+    }
+    if app.platform.claude {
+        ui.separator();
+    }
+    if app.platform.claude
+        && ui
+            .action_selected(app.ai.open, "Claude")
+            .on_hover_text("Have Claude Code work on this takeoff from a window of its own: find symbols, measure conduit, set scales, mark what is outside the cut lines.")
+            .clicked()
+    {
+        app.ai.open = !app.ai.open;
+        // The sheet has more or less room now.
+        app.view.fit();
+    }
+    if app.revised() {
+        ui.separator();
+        ui.checkbox(&mut app.show_changes, "Show changes")
+            .on_hover_text("Draw what this revision changed: green added, red removed, orange boxes around each change.");
+        if app.show_changes
+            && let Some(n) = app.changes().map(|d| d.boxes.len())
+        {
+            ui.label(RichText::new(format!("{n} changed")).weak());
+        }
+    }
+}
+
+fn tools_bar(app: &mut App, ui: &mut egui::Ui) {
+    for tool in Tool::ALL {
+        if tool == Tool::Measure {
+            measure_menu(app, ui);
+            continue;
+        }
+        if tool == Tool::Region {
+            region_menu(app, ui);
+            continue;
+        }
+        if ui
+            .action_selected(app.tool == tool, tool.label())
+            .on_hover_text(format!("{}{}", tool.hint(), app.keys.hint(tool.action())))
+            .clicked()
+            && app.may_switch()
+        {
+            app.set_tool(tool);
+        }
+    }
+    if app.tool == Tool::Measure
+        && (app.mode == Mode::Line || app.mode.polygon())
+        && !app.measure.is_empty()
+    {
+        let needed = if app.mode.polygon() { 3 } else { 2 };
+        if ui
+            .add_enabled(
+                app.measure.len() >= needed,
+                crate::theme::ActionButton::new("Finish"),
+            )
+            .on_hover_text("Add what is drawn so far (Enter)")
+            .clicked()
+        {
+            app.finish_measure();
+        }
+        if ui
+            .action_button("Cancel")
+            .on_hover_text("Discard this run (Esc)")
+            .clicked()
+        {
+            app.measure.clear();
+        }
+    }
+    if app.tool == Tool::Trace {
+        ui.checkbox(&mut app.trace_whole_style, "Whole line style on the sheet");
+    }
 }
 
 /// The Measure tool's entry in the toolbar: a menu of what to measure.
 fn measure_menu(app: &mut App, ui: &mut egui::Ui) {
     let mut pick = None;
-    let button =
-        egui::Button::selectable(app.tool == Tool::Measure, format!("{} ⏷", app.mode.label()));
-    egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
-        if ui
-            .button("Line")
-            .on_hover_text(format!(
-                "A run, clicked along: a length{}",
-                app.keys.hint(Action::Line)
-            ))
-            .clicked()
-        {
-            pick = Some(Mode::Line);
-        }
-        // Keys: A area, O volume, X cut-out, each with the shape used last.
-        ui.menu_button("Area", |ui| {
-            for shape in ShapeKind::ALL {
-                if ui.button(shape.label()).clicked() {
-                    pick = Some(Mode::Area(shape));
-                }
+    crate::theme::menu(
+        ui,
+        &format!("{} ⏷", app.mode.label()),
+        app.tool == Tool::Measure,
+        |ui| {
+            if ui
+                .action_button("Line")
+                .on_hover_text(format!(
+                    "A run, clicked along: a length{}",
+                    app.keys.hint(Action::Line)
+                ))
+                .clicked()
+            {
+                pick = Some(Mode::Line);
             }
-        });
-        ui.menu_button("Volume", |ui| {
-            for shape in ShapeKind::ALL {
-                if ui
-                    .button(shape.label())
-                    .on_hover_text("Draw the shape, then type its height or depth")
-                    .clicked()
-                {
-                    pick = Some(Mode::Volume(shape));
+            // Keys: A area, O volume, X cut-out, each with the shape used last.
+            ui.action_menu("Area", |ui| {
+                for shape in ShapeKind::ALL {
+                    if ui.action_button(shape.label()).clicked() {
+                        pick = Some(Mode::Area(shape));
+                    }
                 }
-            }
-        });
-        ui.menu_button("Cut-out", |ui| {
-            for shape in ShapeKind::ALL {
-                if ui
-                    .button(shape.label())
-                    .on_hover_text("Draw an opening inside an area or volume: it is taken off")
-                    .clicked()
-                {
-                    pick = Some(Mode::Cutout(shape));
+            });
+            ui.action_menu("Volume", |ui| {
+                for shape in ShapeKind::ALL {
+                    if ui
+                        .action_button(shape.label())
+                        .on_hover_text("Draw the shape, then type its height or depth")
+                        .clicked()
+                    {
+                        pick = Some(Mode::Volume(shape));
+                    }
                 }
-            }
-        });
-    });
+            });
+            ui.action_menu("Cut-out", |ui| {
+                for shape in ShapeKind::ALL {
+                    if ui
+                        .action_button(shape.label())
+                        .on_hover_text("Draw an opening inside an area or volume: it is taken off")
+                        .clicked()
+                    {
+                        pick = Some(Mode::Cutout(shape));
+                    }
+                }
+            });
+        },
+    );
     if let Some(mode) = pick
         && app.may_switch()
     {
@@ -953,11 +1242,10 @@ fn region_menu(app: &mut App, ui: &mut egui::Ui) {
     } else {
         "Regions ⏷".to_string()
     };
-    let button = egui::Button::selectable(app.tool == Tool::Region, label);
-    egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+    crate::theme::menu(ui, &label, app.tool == Tool::Region, |ui| {
         for region in RegionDraw::ALL {
             if ui
-                .button(region.label())
+                .action_button(region.label())
                 .on_hover_text(region.hint())
                 .clicked()
             {
@@ -968,7 +1256,7 @@ fn region_menu(app: &mut App, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
                 !app.overlapping(),
-                egui::Button::new("Find what is drawn twice…"),
+                crate::theme::ActionButton::new("Find what is drawn twice…"),
             )
             .on_hover_text(
                 "Compare the sheets by their column lines and offer the parts that two sheets both show as \"Don't count here\" boxes",
@@ -1019,7 +1307,7 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
     let typed = !text.trim().is_empty();
     let first = "Type a scale first, such as 1/8in=1ft or 1:100";
     if (ui
-        .add_enabled(typed, egui::Button::new("Set"))
+        .add_enabled(typed, crate::theme::ActionButton::new("Set"))
         .on_hover_text("Set this sheet's scale")
         .on_disabled_hover_text(first)
         .clicked()
@@ -1029,7 +1317,7 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
         app.set_scale(&text, Scope::Sheet);
     }
     if ui
-        .add_enabled(typed, egui::Button::new("Set all sheets"))
+        .add_enabled(typed, crate::theme::ActionButton::new("Set all sheets"))
         .on_hover_text("Set this scale on every sheet")
         .on_disabled_hover_text(first)
         .clicked()
@@ -1045,7 +1333,7 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
             let notes = app.page().map(|l| l.scales.clone()).unwrap_or_default();
             for note in notes.iter().take(2) {
                 if ui
-                    .button(format!("Use {note}"))
+                    .action_button(format!("Use {note}"))
                     .on_hover_text("This scale is written on the sheet. Check it is the one for the drawing you are measuring.")
                     .clicked()
                 {
@@ -1161,7 +1449,7 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
             if !app.job.sheets.is_empty() {
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!app.naming(), egui::Button::new("Name from title blocks"))
+                        .add_enabled(!app.naming(), crate::theme::ActionButton::new("Name from title blocks"))
                         .on_hover_text("Read the sheet number from each sheet's title block and offer it as the sheet's name")
                         .clicked()
                     {
@@ -1215,7 +1503,7 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                                     ("Replace with revision…", SheetAct::Revise),
                                     ("Remove sheet", SheetAct::Remove),
                                 ] {
-                                    if ui.button(label).clicked() {
+                                    if ui.action_button(label).clicked() {
                                         picked = Some(act);
                                     }
                                 }
@@ -1567,16 +1855,16 @@ fn item_row(
 
 /// What can be done with an item in the takeoff list.
 fn item_menu(ui: &mut egui::Ui, id: u64, groups: &[String], acts: &mut Vec<Act>) {
-    if ui.button("Rename").clicked() {
+    if ui.action_button("Rename").clicked() {
         acts.push(Act::Rename(id));
     }
-    ui.menu_button("Put in group", |ui| {
+    ui.action_menu("Put in group", |ui| {
         for group in groups {
             if ui.button(group).clicked() {
                 acts.push(Act::Group(id, group.clone()));
             }
         }
-        if ui.button("No group").clicked() {
+        if ui.action_button("No group").clicked() {
             acts.push(Act::Group(id, String::new()));
         }
         ui.label(
@@ -1585,7 +1873,7 @@ fn item_menu(ui: &mut egui::Ui, id: u64, groups: &[String], acts: &mut Vec<Act>)
                 .small(),
         );
     });
-    if ui.button("Delete item").clicked() {
+    if ui.action_button("Delete item").clicked() {
         acts.push(Act::Delete(id));
     }
 }
@@ -1656,7 +1944,7 @@ fn list_controls(app: &mut App, ui: &mut egui::Ui) {
         // Here rather than beside the filter, where it would not fit at the docked width.
         if app.list.filtering()
             && ui
-                .button("Clear")
+                .action_button("Clear")
                 .on_hover_text("List every item again")
                 .clicked()
         {
@@ -1680,7 +1968,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
                     "Show the list in a window of its own, to put on another screen",
                 )
             };
-            if app.platform.popout && ui.small_button(label).on_hover_text(hint).clicked() {
+            if app.platform.popout && ui.action_small_button(label).on_hover_text(hint).clicked() {
                 app.list.popped = !app.list.popped;
                 app.view.fit();
             }
@@ -1688,7 +1976,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
                 let all_shown = app.job.items.iter().all(|i| !i.hidden);
                 let label = if all_shown { "Hide all" } else { "Show all" };
                 if ui
-                    .small_button(label)
+                    .action_small_button(label)
                     .on_hover_text(
                         "Show or hide every item on the sheets. Hidden items are still counted.",
                     )
@@ -1723,7 +2011,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
             ),
         ];
         for (kind, label, hint) in kinds {
-            if ui.button(label).on_hover_text(hint).clicked() && app.may_switch() {
+            if ui.action_button(label).on_hover_text(hint).clicked() && app.may_switch() {
                 let id = app.new_item(kind);
                 match app.mode_for(kind) {
                     Some(mode) => app.set_mode(mode),
@@ -1738,7 +2026,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(!app.finding(), egui::Button::new("Find symbols…"))
+            .add_enabled(!app.finding(), crate::theme::ActionButton::new("Find symbols…"))
             .on_hover_text("Look through every sheet for shapes that repeat, and choose which to add as counts")
             .clicked()
         {
@@ -1748,7 +2036,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
             ui.spinner();
         }
         if ui
-            .add_enabled(!app.tagging(), egui::Button::new("Find tags…"))
+            .add_enabled(!app.tagging(), crate::theme::ActionButton::new("Find tags…"))
             .on_hover_text("Look through every sheet for tags written on it, such as LP-1 or EF-3, and choose which to count")
             .clicked()
         {
@@ -1758,7 +2046,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
             ui.spinner();
         }
         if ui
-            .button("Count text…")
+            .action_button("Count text…")
             .on_hover_text("Count a tag written on the sheets, such as LP-1, on every sheet")
             .clicked()
         {
@@ -1975,13 +2263,13 @@ fn details(
                 }
                 let known = app.job.group_names();
                 if !known.is_empty() {
-                    ui.menu_button("Choose", |ui| {
+                    ui.action_menu("Choose", |ui| {
                         for name in known {
                             if ui.button(&name).clicked() {
                                 acts.push(Act::Group(id, name));
                             }
                         }
-                        if ui.button("No group").clicked() {
+                        if ui.action_button("No group").clicked() {
                             acts.push(Act::Group(id, String::new()));
                         }
                     });
@@ -2043,7 +2331,7 @@ fn details(
                 .on_hover_text("Don't count it inside a longer word or number")
                 .changed();
             if ui
-                .button("Count again")
+                .action_button("Count again")
                 .on_hover_text("Search every sheet again. Your added and removed marks are kept.")
                 .clicked()
             {
@@ -2108,7 +2396,7 @@ fn details(
                         }
                     });
                     if ui
-                        .button("Count again")
+                        .action_button("Count again")
                         .on_hover_text(
                             "Search every sheet again. Your added and removed marks are kept.",
                         )
@@ -2378,7 +2666,7 @@ fn details(
     // Set apart from the item's data.
     ui.add_space(12.0);
     ui.separator();
-    if ui.button("Delete item").clicked() {
+    if ui.action_button("Delete item").clicked() {
         acts.push(Act::Delete(id));
     }
 }
@@ -2451,7 +2739,7 @@ fn measurements(
                     acts.push(Act::Select(id, run, sheet));
                 }
                 if ui
-                    .small_button("×")
+                    .action_small_button("×")
                     .on_hover_text("Remove this measurement")
                     .clicked()
                 {
@@ -2551,7 +2839,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.radio_value(scope, Scope::All, "Every sheet");
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Set scale").clicked() || entered {
+                        if ui.action_button("Set scale").clicked() || entered {
                             if app.apply_calibration(*a, *b, text, *scope) {
                                 keep = false;
                             } else if entered {
@@ -2559,7 +2847,8 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                                 field.request_focus();
                             }
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             app.calibrate.clear();
                             keep = false;
@@ -2625,18 +2914,18 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         let ticked = list.iter().filter(|f| f.add).count();
                         if ui
-                            .add_enabled(ticked > 0, egui::Button::new(format!("Add {ticked} as counts")))
+                            .add_enabled(ticked > 0, crate::theme::ActionButton::new(format!("Add {ticked} as counts")))
                             .clicked()
                         {
                             add = true;
                         }
-                        if ui.button("Tick all").clicked() {
+                        if ui.action_button("Tick all").clicked() {
                             list.iter_mut().for_each(|f| f.add = true);
                         }
-                        if ui.button("Untick all").clicked() {
+                        if ui.action_button("Untick all").clicked() {
                             list.iter_mut().for_each(|f| f.add = false);
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -2672,7 +2961,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Add volume").clicked() || entered {
+                        if ui.action_button("Add volume").clicked() || entered {
                             if app.add_shape(outline.clone(), Some(text)) {
                                 keep = false;
                             } else if entered {
@@ -2680,7 +2969,8 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                                 field.request_focus();
                             }
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -2722,7 +3012,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Set zone").clicked() || entered {
+                        if ui.action_button("Set zone").clicked() || entered {
                             if app.set_zone(*target, text) {
                                 keep = false;
                             } else if entered {
@@ -2730,7 +3020,8 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                                 field.request_focus();
                             }
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -2781,12 +3072,12 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         // No field here: Enter on the page number or the tick box is theirs.
                         let entered = enter && ctx.memory(|m| m.focused()).is_none();
-                        if (ui.button("Replace").clicked() || entered)
+                        if (ui.action_button("Replace").clicked() || entered)
                             && app.revise(*sheet, file, page.saturating_sub(1), *all)
                         {
                             keep = false;
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -2819,7 +3110,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Count").clicked() || entered {
+                        if ui.action_button("Count").clicked() || entered {
                             if app.count_text(text, *whole_word) {
                                 keep = false;
                             } else if entered {
@@ -2827,7 +3118,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                                 field.request_focus();
                             }
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -2868,18 +3159,18 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         let ticked = list.iter().filter(|t| t.add).count();
                         if ui
-                            .add_enabled(ticked > 0, egui::Button::new(format!("Add {ticked} as counts")))
+                            .add_enabled(ticked > 0, crate::theme::ActionButton::new(format!("Add {ticked} as counts")))
                             .clicked()
                         {
                             add = true;
                         }
-                        if ui.button("Tick all").clicked() {
+                        if ui.action_button("Tick all").clicked() {
                             list.iter_mut().for_each(|t| t.add = true);
                         }
-                        if ui.button("Untick all").clicked() {
+                        if ui.action_button("Untick all").clicked() {
                             list.iter_mut().for_each(|t| t.add = false);
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -2918,12 +3209,12 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         let ticked = list.iter().filter(|n| n.apply).count();
                         if ui
-                            .add_enabled(ticked > 0, egui::Button::new(format!("Rename {ticked}")))
+                            .add_enabled(ticked > 0, crate::theme::ActionButton::new(format!("Rename {ticked}")))
                             .clicked()
                         {
                             apply = true;
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -2975,7 +3266,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                                 let inside = app.job.counted_inside(o.found.sheet, o.found.rect);
                                 ui.label(format!("{inside} counted"));
                                 if ui
-                                    .button("Show")
+                                    .action_button("Show")
                                     .on_hover_text("Show this sheet, with the box drawn on it")
                                     .clicked()
                                 {
@@ -2989,12 +3280,12 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         let ticked = list.iter().filter(|o| o.apply).count();
                         if ui
-                            .add_enabled(ticked > 0, egui::Button::new(format!("Leave out {ticked}")))
+                            .add_enabled(ticked > 0, crate::theme::ActionButton::new(format!("Leave out {ticked}")))
                             .clicked()
                         {
                             apply = true;
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -3025,15 +3316,16 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save, then open").clicked() {
+                        if ui.action_button("Save, then open").clicked() {
                             keep = false;
                             files::save(app, Then::Open(path.clone()));
                         }
-                        if ui.button("Open without saving").clicked() {
+                        if ui.action_button("Open without saving").clicked() {
                             keep = false;
                             app.open_job(&path);
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -3049,16 +3341,17 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.label("Save your changes before closing?");
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
+                        if ui.action_button("Save").clicked() {
                             keep = false;
                             files::save(app, Then::Close);
                         }
-                        if ui.button("Don't save").clicked() {
+                        if ui.action_button("Don't save").clicked() {
                             keep = false;
                             app.allow_close = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if ui.action_button("Cancel").clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }

@@ -34,3 +34,6 @@ Rust libraries
   THIRD-PARTY-CRATES.txt. All are under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib,
   Unicode, BSL-1.0 and similar); where a library offers a choice of licences, StubUp takes the
   MIT or Apache-2.0 one.
+
+Windows executable icon resources are generated with winresource (MIT),
+https://github.com/BenjaminRi/winresource. Its Rust code is build-time tooling only.

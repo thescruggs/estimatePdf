@@ -8,6 +8,7 @@
 //! Claude Code signs in for itself, with a Claude subscription or an API key: nothing of that
 //! passes through here.
 
+use crate::theme::ActionUi;
 use std::{
     collections::{HashSet, VecDeque},
     io::{BufRead, BufReader, Read, Write},
@@ -1110,7 +1111,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             );
             ui.add_space(4.0);
             if ui
-                .button("Open Claude")
+                .action_button("Open Claude")
                 .on_hover_text("Open a terminal window running Claude Code, connected to this takeoff. It signs in for itself, with your Claude subscription or an API key.")
                 .clicked()
             {
@@ -1121,7 +1122,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for (label, hint, request) in REQUESTS {
                     if ui
-                        .add_enabled(!app.job.sheets.is_empty(), egui::Button::new(label))
+                        .add_enabled(!app.job.sheets.is_empty(), crate::theme::ActionButton::new(label))
                         .on_hover_text(hint)
                         .clicked()
                     {
@@ -1132,7 +1133,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             ui.label(RichText::new("Or use it from any Claude Code session:").weak());
             if ui
-                .button("Connect Claude Code")
+                .action_button("Connect Claude Code")
                 .on_hover_text("Add this takeoff's tools to Claude Code for good (it runs: claude mcp add --scope user stubup). Any session you start then has them while StubUp is open. Do it again if you move StubUp to another folder.")
                 .clicked()
             {
@@ -1154,7 +1155,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("Copy command")
+                        .action_small_button("Copy command")
                         .on_hover_text(format!("To start Claude Code in a terminal of your own while this window is open:\n{command}"))
                         .clicked()
                     {
@@ -1172,7 +1173,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.strong("What it did");
-                if !app.ai.log.is_empty() && ui.small_button("Clear").clicked() {
+                if !app.ai.log.is_empty() && ui.action_small_button("Clear").clicked() {
                     app.ai.log.retain(|e| e.done.is_none());
                 }
             });
