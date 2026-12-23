@@ -10,7 +10,7 @@ It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so 
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
 
-> **Alpha.** Version 0.1.0-alpha.14. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.15. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -83,7 +83,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ### macOS (11 Big Sur or later, Apple silicon and Intel)
 
-1. Download `StubUp-0.1.0-alpha.14-macos-universal.dmg`.
+1. Download `StubUp-0.1.0-alpha.15-macos-universal.dmg`.
 2. Open it and drag **StubUp** onto **Applications**.
 3. Open StubUp from Applications.
 
