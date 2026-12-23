@@ -81,6 +81,25 @@ To check a download, compare it with `SHA256SUMS` from the same release:
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
+### macOS (11 Big Sur or later, Apple silicon and Intel)
+
+1. Download `StubUp-0.1.0-alpha.14-macos-universal.dmg`.
+2. Open it and drag **StubUp** onto **Applications**.
+3. Open StubUp from Applications.
+
+If the build is not notarized by Apple, the first run is refused ("Apple could not verify…", or
+"from an unidentified developer"). On macOS 14 and earlier, right-click StubUp, choose **Open**,
+then **Open** again. On macOS 15 and later, try to open it once, then choose **Open Anyway** in
+**System Settings → Privacy & Security**. This is needed only once.
+
+The command-line tool is inside the app:
+
+```sh
+/Applications/StubUp.app/Contents/MacOS/estimate --help
+```
+
+To check the download on a Mac: `shasum -a 256 -c SHA256SUMS --ignore-missing`.
+
 ## Usage
 
 ### 1. Open the drawings
@@ -568,7 +587,17 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 # Linux, built in Debian 12 so the binary runs on older distributions (run from takeoff-src/)
 docker run --rm -v "$PWD":/w -w /w/estimatePdf rust:bookworm cargo build --release --locked
+
+# macOS, on a Mac (Command Line Tools are enough): target/mac/StubUp-<version>-macos-universal.dmg
+apps/estimate-app/macos/build.sh
 ```
+
+The Mac script signs for the Mac it runs on only, unless `STUBUP_IDENTITY` names a "Developer ID
+Application" certificate; it also has Apple notarize the build when `STUBUP_NOTARY_PROFILE`, or
+`STUBUP_ASC_KEY`, `STUBUP_ASC_KEY_ID` and `STUBUP_ASC_ISSUER`, are set (see the top of the
+script). The "Mac build" workflow (`.github/workflows/mac.yml`, started by hand) does the same.
+Its `.dmg` holds the app, both programs and the licence files, and `target/mac/SHA256SUMS` has its
+checksum line for the release's `SHA256SUMS`.
 
 An archive holds the two programs, a quick-start text, and a `licenses` folder: this
 repository's `licenses/` plus `LICENSE-MIT` and `LICENSE-APACHE`. When dependencies change,
