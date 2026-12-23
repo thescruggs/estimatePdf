@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>StubUp</string>
+	<key>CFBundleName</key>
+	<string>StubUp</string>
+	<key>CFBundleExecutable</key>
+	<string>estimate-app</string>
+	<!-- The file of this name in Resources, which build.sh makes. -->
+	<key>CFBundleIconFile</key>
+	<string>StubUp</string>
+	<!-- Set by build.sh from STUBUP_BUNDLE_ID. -->
+	<key>CFBundleIdentifier</key>
+	<string>org.thescruggs.stubup.mac</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<!-- Set by build.sh from the workspace version and STUBUP_BUILD. -->
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<!-- Set by build.sh from LICENSE-MIT. -->
+	<key>NSHumanReadableCopyright</key>
+	<string>StubUp</string>
+	<!-- The oldest macOS an Apple silicon program from Rust runs on. build.sh builds both
+	     halves for it (MACOSX_DEPLOYMENT_TARGET): change the two together. -->
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- A takeoff is this app's own kind of file (.stubup). It can also open PDFs and the
+	     .json takeoffs, but only as a second choice: it never takes over as the default. -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>StubUp takeoff</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.thescruggs.stubup.takeoff</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>PDF drawing</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.adobe.pdf</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>JSON takeoff</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.json</string>
+			</array>
+		</dict>
+	</array>
+	<!-- The same type the iPad app declares (apps/stubup-ipad/ios/Info.plist). -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.thescruggs.stubup.takeoff</string>
+			<key>UTTypeDescription</key>
+			<string>StubUp takeoff</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>stubup</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

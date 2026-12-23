@@ -882,12 +882,21 @@ fn script_text(claude: &str, config: &Path, dir: &Path, prompt: Option<&str>) ->
 #[cfg(not(windows))]
 fn open_terminal(config: &Path, dir: &Path, prompt: Option<&str>) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    let claude = std::env::var("STUBUP_CLAUDE").unwrap_or_else(|_| "claude".to_string());
+    // Found in none of the usual places, the name alone is left for the terminal's own shell,
+    // which knows the user's PATH.
+    let claude = std::env::var("STUBUP_CLAUDE").unwrap_or_else(|_| {
+        crate::ai_find::find().map_or_else(|| "claude".to_string(), |p| p.display().to_string())
+    });
     // Beside the configuration, in this run's own folder.
     let script = config
         .parent()
         .ok_or("The configuration has no folder.")?
-        .join("claude.sh");
+        .join(if cfg!(target_os = "macos") {
+            // The kind of file Terminal runs, whatever else is set to open scripts.
+            "claude.command"
+        } else {
+            "claude.sh"
+        });
     write_private(&script, &script_text(&claude, config, dir, prompt), true)?;
     // Each terminal and the arguments it wants before the command to run.
     let mut terminals: Vec<(String, Vec<&str>)> = Vec::new();
@@ -977,6 +986,19 @@ pub fn connect(app: &mut App) {
             return;
         }
     };
+    // A Mac runs an app that was downloaded and not yet moved from a copy in a place of its
+    // own, gone when the app is closed: Claude Code could not start it from there later.
+    if cfg!(target_os = "macos")
+        && exe
+            .components()
+            .any(|c| c.as_os_str() == "AppTranslocation")
+    {
+        app.ai.note = Some(
+            "Move StubUp to the Applications folder with Finder and open it from there, then try again."
+                .to_string(),
+        );
+        return;
+    }
     app.ai.note = Some("Connecting…".to_string());
     let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
     std::thread::spawn(move || {
@@ -994,6 +1016,8 @@ pub fn connect(app: &mut App) {
 fn register(exe: &Path) -> String {
     use std::process::{Command, Stdio};
     let named = std::env::var("STUBUP_CLAUDE").ok();
+    #[cfg(unix)]
+    let named = named.or_else(|| Some(crate::ai_find::find_or_ask()?.display().to_string()));
     let programs: Vec<&str> = match &named {
         Some(name) => vec![name.as_str()],
         None if cfg!(windows) => vec!["claude", "claude.exe", "claude.cmd"],
@@ -1003,6 +1027,10 @@ fn register(exe: &Path) -> String {
         let run = |args: &[&str]| {
             let mut command = Command::new(program);
             command.args(args).stdin(Stdio::null());
+            #[cfg(unix)]
+            if let Some(path) = crate::ai_find::path_for(Path::new(program)) {
+                command.env("PATH", path);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
