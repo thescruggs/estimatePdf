@@ -15,13 +15,19 @@ on:
         type: choice
         options: [sim, ipa]
         default: sim
+      upload:
+        description: "With ipa: send the build to App Store Connect for TestFlight (needs the ASC_ secrets)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-15
+    # The App Store takes only apps built with the iOS 26 SDK or later: macos-26 has Xcode 26.
+    # From April 2027 it wants the iOS 27 SDK.
+    runs-on: macos-26
     steps:
       # The workspace depends on the PdfCraft fork by path: ../storytold/pdfcraft.
       - uses: actions/checkout@v4
@@ -67,6 +73,25 @@ jobs:
           STUBUP_PROFILE: ${{ runner.temp }}/stubup.mobileprovision
           STUBUP_BUILD: ${{ github.run_number }}
         run: apps/stubup-ipad/ios/build.sh ipa
+      # Send the signed build to App Store Connect, where it shows under TestFlight once it
+      # has been processed. With an App Store Connect API key (Users and Access ▸
+      # Integrations): ASC_KEY_P8 is the .p8 file in base64, ASC_KEY_ID and ASC_ISSUER_ID
+      # are shown beside it there.
+      - name: Upload to TestFlight
+        if: inputs.kind == 'ipa' && inputs.upload
+        working-directory: estimatePdf
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          test -n "$ASC_KEY_P8" || { echo "Set the ASC_KEY_P8, ASC_KEY_ID and ASC_ISSUER_ID secrets" >&2; exit 1; }
+          # Where altool looks for the key, by its id.
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$ASC_KEY_P8" | base64 --decode > ~/.appstoreconnect/private_keys/"AuthKey_$ASC_KEY_ID.p8"
+          xcrun altool --upload-app -f target/ipad/ipa/StubUp.ipa -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          rm -f ~/.appstoreconnect/private_keys/"AuthKey_$ASC_KEY_ID.p8"
       # An uploaded folder loses its files' permissions, and the app's program must stay
       # runnable: the Simulator app goes up as one archive.
       - name: Archive the Simulator app
@@ -80,3 +105,83 @@ jobs:
             estimatePdf/target/ipad/sim/StubUp-simulator.tar.gz
             estimatePdf/target/ipad/ipa/StubUp.ipa
           if-no-files-found: error
+      # Start the app on an iPad and on an iPhone in the Simulator and take pictures of the
+      # screen. Nothing can touch the screen from here: this shows that it starts, stays up
+      # and draws, and that the system's file picker and sharing sheet come up.
+      - name: Run it in the Simulator
+        if: inputs.kind == 'sim'
+        working-directory: estimatePdf
+        run: |
+          out="$RUNNER_TEMP/simtest"
+          mkdir -p "$out"
+          # The newest system's 11-inch iPad, or any iPad; and its newest plain iPhone.
+          device() {
+            xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          kind = sys.argv[1]
+          found = []
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  name = d["name"]
+                  if kind not in name:
+                      continue
+                  liked = "11-inch" in name if kind == "iPad" else not any(
+                      w in name for w in ("Pro", "Max", "Plus", "Air", "SE", "16e", "17e"))
+                  found.append((runtime, liked, name, d["udid"]))
+          found.sort()
+          print(found[-1][3] if found else "")
+          sys.stderr.write("%s: %s\n" % (kind, found[-1][:3] if found else "none"))
+          ' "$1"
+          }
+          running() {
+            xcrun simctl spawn "$1" launchctl list | grep -q org.thescruggs.stubup
+          }
+          # Start it on a device, wait, and take a picture: $1 the device, $2 the name the
+          # picture and what the app wrote go by, $3 what it is to try by itself (or nothing).
+          start() {
+            xcrun simctl terminate "$1" org.thescruggs.stubup 2>/dev/null || true
+            # What the app writes goes to these files, with a backtrace if it panics.
+            SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_STUBUP_TRY="$3" xcrun simctl launch \
+              --stdout="$out/$2-stdout.txt" --stderr="$out/$2-console.txt" \
+              "$1" org.thescruggs.stubup
+            sleep 30
+            xcrun simctl io "$1" screenshot "$out/$2.png" || true
+            if running "$1"; then
+              echo "$2: StubUp is still running 20 seconds after it started"
+            else
+              echo "$2: StubUp is not running: it stopped or never started" >&2
+              tail -60 "$out/$2-console.txt" >&2
+              return 1
+            fi
+          }
+          failed=0
+          for kind in iPad iPhone; do
+            udid="$(device "$kind")"
+            test -n "$udid"
+            xcrun simctl boot "$udid"
+            xcrun simctl bootstatus "$udid" -b
+            xcrun simctl install "$udid" target/ipad/sim/StubUp.app
+            start "$udid" "$kind" "" || failed=1
+            # The system's file picker and its sharing sheet, which a touch would bring up:
+            # the app brings each up by itself when started with STUBUP_TRY.
+            start "$udid" "$kind-pick" pick || failed=1
+            start "$udid" "$kind-share" share || failed=1
+            xcrun simctl spawn "$udid" log show --last 10m --style compact \
+              --predicate 'process == "stubup-ipad"' > "$out/$kind-log.txt" 2>&1 || true
+            # What the system said about it: why it ended, if it did.
+            xcrun simctl spawn "$udid" log show --last 10m --style compact \
+              --predicate 'process != "stubup-ipad" AND eventMessage CONTAINS[c] "stubup"' \
+              > "$out/$kind-system-log.txt" 2>&1 || true
+            find ~/Library/Logs/DiagnosticReports ~/Library/Developer/CoreSimulator/Devices/"$udid"/data/Library/Logs \
+              -type f -mmin -15 \( -name '*.ips' -o -name '*.crash' \) -exec cp {} "$out/" \; 2>/dev/null || true
+            xcrun simctl shutdown "$udid" || true
+          done
+          ls -la "$out"
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.kind == 'sim'
+        with:
+          name: stubup-ipad-simulator-run
+          path: ${{ runner.temp }}/simtest

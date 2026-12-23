@@ -8,86 +8,11 @@ use takeoff::{scale::Unit, symbol::Rotation};
 use takeoff::job::Kind;
 
 use crate::{
-    App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, Totals, ZoneTarget, fmt_length,
-    fmt_quantity,
+    App, Dialog, Mode, Named, RegionDraw, Scope, ShapeKind, Tool, Totals, ZoneTarget,
+    files::{self, Ask, Then},
+    fmt_length, fmt_quantity,
     keys::{self, Action},
 };
-
-fn pick_pdfs() -> Option<Vec<PathBuf>> {
-    rfd::FileDialog::new()
-        .set_title("Add drawings")
-        .add_filter("PDF drawings", &["pdf"])
-        .pick_files()
-}
-
-fn open_job(app: &mut App) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open takeoff")
-        .add_filter("Takeoff", &["json"])
-        .pick_file()
-    {
-        app.request_open(&path);
-    }
-}
-
-fn save_as(app: &mut App) -> bool {
-    let picked = rfd::FileDialog::new()
-        .set_title("Save takeoff")
-        .add_filter("Takeoff", &["json"])
-        .set_file_name("takeoff.json")
-        .save_file();
-    picked.is_some_and(|path| app.save_job(&path))
-}
-
-fn save(app: &mut App) -> bool {
-    match app.job_path.clone() {
-        Some(path) => app.save_job(&path),
-        None => save_as(app),
-    }
-}
-
-fn export(app: &mut App) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Export quantities")
-        .add_filter("CSV", &["csv"])
-        .set_file_name("takeoff.csv")
-        .save_file()
-    {
-        app.export_csv(&path);
-    }
-}
-
-fn export_accubid(app: &mut App) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Export for Accubid")
-        .add_filter("CSV", &["csv"])
-        .set_file_name("takeoff-accubid.csv")
-        .save_file()
-    {
-        app.export_accubid(&path);
-    }
-}
-
-fn export_marked(app: &mut App) {
-    if let Some(dir) = rfd::FileDialog::new()
-        .set_title("Folder for the marked-up PDFs")
-        .pick_folder()
-    {
-        app.export_marked(&dir);
-    }
-}
-
-/// Pick a revised PDF for a sheet and ask which page of it the sheet becomes.
-fn pick_revision(app: &mut App, sheet: u64) {
-    let Some(file) = rfd::FileDialog::new()
-        .set_title("Revised drawing")
-        .add_filter("PDF drawings", &["pdf"])
-        .pick_file()
-    else {
-        return;
-    };
-    app.ask_revision(sheet, file);
-}
 
 /// The name being typed, in place of its row's label. Enter or a click elsewhere applies it;
 /// Esc leaves the old name.
@@ -127,18 +52,13 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             .collect()
     });
     if !dropped.is_empty() {
-        let (jobs, pdfs): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| {
-            p.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        });
-        if let Some(job) = jobs.first() {
-            app.request_open(job);
-        }
-        if !pdfs.is_empty() {
-            app.add_files(&pdfs);
-        }
+        app.take_in(dropped);
     }
-    if app.dialog.is_some() || app.choosing.is_some() || ui.ctx().egui_wants_keyboard_input() {
+    if app.dialog.is_some()
+        || app.browser.is_some()
+        || app.choosing.is_some()
+        || ui.ctx().egui_wants_keyboard_input()
+    {
         return;
     }
     // ---- the keys that can be chosen ----
@@ -157,9 +77,7 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             }
         };
         match action {
-            Action::Save => {
-                save(app);
-            }
+            Action::Save => files::save(app, Then::Nothing),
             Action::Undo => app.undo(),
             Action::Redo => app.redo(),
             Action::Fit => app.view.fit(),
@@ -222,6 +140,26 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// What a keyboard's held keys and Delete do, as buttons: on a screen that is touched.
+fn touch_bar(app: &mut App, ui: &mut egui::Ui) {
+    if matches!(app.tool, Tool::Measure | Tool::Calibrate) {
+        if app.tool == Tool::Measure {
+            ui.toggle_value(&mut app.sticky_square, "Square")
+                .on_hover_text("Keep measured lines straight across or straight up");
+        }
+        ui.toggle_value(&mut app.sticky_no_snap, "No snap")
+            .on_hover_text("Place points exactly where touched, not on the nearest line end");
+    }
+    if (app.selected.is_some() || app.selected_region.is_some())
+        && ui
+            .button("Delete")
+            .on_hover_text("Remove the selected measurement or region")
+            .clicked()
+    {
+        app.delete_selected();
+    }
+}
+
 /// The settings window: the dark sheet, and the key for each thing done from the keyboard.
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     if !app.settings_open {
@@ -272,6 +210,58 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.set_dark(dark);
             }
+            if app.platform.touch {
+                ui.separator();
+                ui.label(RichText::new("Words").strong());
+                ui.horizontal(|ui| {
+                    let mut size = app.text_size;
+                    for s in crate::TextSize::ALL {
+                        ui.selectable_value(&mut size, s, s.label());
+                    }
+                    if size != app.text_size {
+                        app.set_text_size(size);
+                    }
+                });
+                if app.cloud_there {
+                    ui.separator();
+                    ui.label(RichText::new("Files").strong());
+                    ui.horizontal(|ui| {
+                        let mut cloud = app.in_cloud;
+                        ui.selectable_value(&mut cloud, false, "On this device");
+                        ui.selectable_value(&mut cloud, true, "iCloud Drive");
+                        if cloud != app.in_cloud {
+                            files::keep_in_cloud(app, cloud);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Where new takeoffs and the drawings added to them are kept. In \
+                             iCloud Drive they are on your other devices too. What is \
+                             already in the other place stays there: the Files app moves it.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
+                ui.separator();
+                ui.label(RichText::new("Pencil and fingers").strong());
+                for mode in crate::touch::PencilMode::ALL {
+                    ui.radio_value(&mut app.touch.mode, mode, mode.label());
+                }
+                ui.label(
+                    RichText::new(
+                        "When the pencil draws, one finger moves the sheet. Two fingers always \
+                         move and zoom it. Rest a touch on the sheet to magnify under it, then \
+                         slide to aim and lift to place.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+            // No room for the keys on a narrow screen, and seldom a keyboard to press them.
+            if app.compact {
+                return;
+            }
             ui.separator();
             ui.label(RichText::new("Keys").strong());
             ui.label(
@@ -281,8 +271,14 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             if !app.keys_note.is_empty() {
                 ui.colored_label(Color32::from_rgb(200, 120, 0), &app.keys_note);
             }
+            // What is above the keys is taller where it is sized for fingers.
+            let room = if app.platform.touch {
+                (ui.ctx().content_rect().height() - 560.0).clamp(140.0, 430.0)
+            } else {
+                430.0
+            };
             egui::ScrollArea::vertical()
-                .max_height(430.0)
+                .max_height(room)
                 .show(ui, |ui| {
                     for group in keys::GROUPS {
                         ui.add_space(6.0);
@@ -401,51 +397,393 @@ pub fn top(app: &mut App, ui: &mut egui::Ui) {
     tracked(app, ui, top_panel);
 }
 
+/// Adding, opening, saving and exporting: buttons along the toolbar, or under one File menu
+/// where room is short.
+fn file_buttons(app: &mut App, ui: &mut egui::Ui) {
+    if ui.button("Add drawings…").clicked() {
+        files::ask(app, Ask::AddDrawings);
+    }
+    if ui.button("Open takeoff…").clicked() {
+        files::ask(app, Ask::OpenTakeoff);
+    }
+    if ui
+        .button("Save")
+        .on_hover_text(format!("Save the takeoff{}", app.keys.hint(Action::Save)))
+        .clicked()
+    {
+        files::save(app, Then::Nothing);
+    }
+    if ui.button("Save as…").clicked() {
+        files::ask(app, Ask::SaveTakeoff(Then::Nothing));
+    }
+    ui.menu_button("Export CSV", |ui| {
+        if ui
+            .button("Quantities…")
+            .on_hover_text("Every item by sheet with totals, named measurements and quantities by zone, for a spreadsheet")
+            .clicked()
+        {
+            files::ask(app, Ask::ExportCsv);
+        }
+        if ui
+            .button("For Accubid…")
+            .on_hover_text("A flat list to import into Accubid: one row per item (and zone) with Item, Qty, Unit, Part, Location, Group and Note. Accubid's import asks which column is which. Part is the code you give an item in its details.")
+            .clicked()
+        {
+            files::ask(app, Ask::ExportAccubid);
+        }
+    });
+    if ui
+        .button("Export marked PDF…")
+        .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
+        .clicked()
+    {
+        files::ask(app, Ask::ExportMarked);
+    }
+}
+
+/// The toolbar on a screen that is touched: a button for each thing, none of them in a
+/// menu, and under the tools a row of what the tool in hand can be told. Where the screen is
+/// narrow (a phone, or a slice of a tablet's) each row is one line that slides sideways, and
+/// the tools are at the bottom, under the thumb.
+fn touch_panel(app: &mut App, ui: &mut egui::Ui) {
+    if app.compact {
+        let slide = |ui: &mut egui::Ui, id: &str, row: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::ScrollArea::horizontal()
+                .id_salt(id)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| ui.horizontal(|ui| row(ui)));
+        };
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(3.0);
+            slide(ui, "actions", &mut |ui| actions_row(app, ui));
+            ui.add_space(3.0);
+        });
+        egui::Panel::bottom("tools").show(ui, |ui| {
+            ui.add_space(3.0);
+            if has_context(app) {
+                slide(ui, "context", &mut |ui| context_row(app, ui));
+            }
+            slide(ui, "tools", &mut |ui| tools_row(app, ui));
+            ui.add_space(3.0);
+        });
+        return;
+    }
+    egui::Panel::top("toolbar").show(ui, |ui| {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| actions_row(app, ui));
+        ui.horizontal_wrapped(|ui| tools_row(app, ui));
+        if has_context(app) {
+            ui.horizontal_wrapped(|ui| context_row(app, ui));
+        }
+        ui.add_space(3.0);
+    });
+}
+
+/// Files, undoing, the view and the lists.
+fn actions_row(app: &mut App, ui: &mut egui::Ui) {
+    if ui
+        .button("Add drawings")
+        .on_hover_text("Choose PDF drawings to take off")
+        .clicked()
+    {
+        files::ask(app, Ask::AddDrawings);
+    }
+    if ui
+        .button("Takeoffs")
+        .on_hover_text("Open another takeoff, or start a new one")
+        .clicked()
+    {
+        files::ask(app, Ask::OpenTakeoff);
+    }
+    let share = ui
+        .add_enabled(
+            !app.job.sheets.is_empty(),
+            egui::Button::selectable(app.share_open, "Share"),
+        )
+        .on_hover_text("Send the quantities or the marked-up drawings somewhere");
+    if share.clicked() {
+        app.share_open = !app.share_open;
+        app.share_from = share.rect;
+    }
+    ui.separator();
+    if ui
+        .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+        .clicked()
+    {
+        app.undo();
+    }
+    if ui
+        .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+        .clicked()
+    {
+        app.redo();
+    }
+    ui.separator();
+    if ui
+        .button("Fit")
+        .on_hover_text("Show the whole sheet")
+        .clicked()
+    {
+        app.view.fit();
+    }
+    scale_button(app, ui);
+    ui.separator();
+    let (sheets, list) = (app.show_sheets, app.show_list);
+    ui.toggle_value(&mut app.show_sheets, "Sheets")
+        .on_hover_text("Show or put away the list of sheets");
+    ui.toggle_value(&mut app.show_list, "List")
+        .on_hover_text("Show or put away the takeoff list");
+    // Where the screen is narrow there is room for one of them, over the sheet.
+    if app.compact {
+        if app.show_sheets && !sheets {
+            app.show_list = false;
+        } else if app.show_list && !list {
+            app.show_sheets = false;
+        }
+    }
+    if ui.selectable_label(app.settings_open, "Settings").clicked() {
+        app.settings_open = !app.settings_open;
+    }
+    if app.revised() {
+        ui.separator();
+        ui.checkbox(&mut app.show_changes, "Show changes");
+        if app.show_changes
+            && let Some(n) = app.changes().map(|d| d.boxes.len())
+        {
+            ui.label(RichText::new(format!("{n} changed")).weak());
+        }
+    }
+}
+
+/// The tools. Each thing the Measure tool draws is a tool of its own here.
+fn tools_row(app: &mut App, ui: &mut egui::Ui) {
+    let shape = app.mode.shape().unwrap_or(ShapeKind::Polygon);
+    let measures = [
+        ("Line", Mode::Line),
+        ("Area", Mode::Area(shape)),
+        ("Volume", Mode::Volume(shape)),
+        ("Cut-out", Mode::Cutout(shape)),
+    ];
+    for tool in Tool::ALL {
+        if tool == Tool::Measure {
+            for (label, mode) in measures {
+                let on = app.tool == Tool::Measure
+                    && std::mem::discriminant(&app.mode) == std::mem::discriminant(&mode);
+                if ui.selectable_label(on, label).clicked() && !on && app.may_switch() {
+                    app.set_mode(mode);
+                }
+            }
+            continue;
+        }
+        let on = app.tool == tool;
+        if ui.selectable_label(on, tool.label()).clicked() && app.may_switch() {
+            if tool == Tool::Region {
+                app.set_region(app.region);
+            } else {
+                app.set_tool(tool);
+            }
+        }
+    }
+}
+
+/// Whether the tool in hand can be told anything: its row is there only then.
+fn has_context(app: &App) -> bool {
+    app.selected.is_some()
+        || app.selected_region.is_some()
+        || matches!(
+            app.tool,
+            Tool::Measure | Tool::Calibrate | Tool::Region | Tool::Trace
+        )
+}
+
+/// What the tool in hand can be told: the shape it draws, the kind of region, finishing a
+/// run, and what a keyboard's held keys do.
+fn context_row(app: &mut App, ui: &mut egui::Ui) {
+    let shaped = app.tool == Tool::Measure && app.mode.shape().is_some();
+    let drawing = app.tool == Tool::Measure
+        && (app.mode == Mode::Line || app.mode.polygon())
+        && !app.measure.is_empty();
+    if shaped {
+        let now = app.mode.shape();
+        for shape in ShapeKind::ALL {
+            if ui
+                .selectable_label(now == Some(shape), shape.label())
+                .clicked()
+                && now != Some(shape)
+                && app.may_switch()
+            {
+                app.set_mode(match app.mode {
+                    Mode::Volume(_) => Mode::Volume(shape),
+                    Mode::Cutout(_) => Mode::Cutout(shape),
+                    _ => Mode::Area(shape),
+                });
+            }
+        }
+        ui.separator();
+    }
+    if app.tool == Tool::Region {
+        for region in RegionDraw::ALL {
+            let label = region.label().trim_end_matches('…');
+            if ui.selectable_label(app.region == region, label).clicked() && app.may_switch() {
+                app.set_region(region);
+            }
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                !app.overlapping(),
+                egui::Button::new("Find what is drawn twice"),
+            )
+            .clicked()
+        {
+            app.find_overlaps();
+        }
+    }
+    if drawing {
+        let needed = if app.mode.polygon() { 3 } else { 2 };
+        if ui
+            .add_enabled(app.measure.len() >= needed, egui::Button::new("Finish"))
+            .clicked()
+        {
+            app.finish_measure();
+        }
+        if ui.button("Cancel").clicked() {
+            app.measure.clear();
+        }
+        if ui.button("Undo point").clicked() {
+            app.measure.pop();
+        }
+    }
+    touch_bar(app, ui);
+    if app.tool == Tool::Trace {
+        ui.checkbox(&mut app.trace_whole_style, "Whole line style on the sheet");
+    }
+}
+
+/// The sheet's scale, as a button that opens the window it is set in: the toolbar of a
+/// screen that is touched has no room for the field and its buttons.
+fn scale_button(app: &mut App, ui: &mut egui::Ui) {
+    let Some(sheet) = app.current else {
+        return;
+    };
+    let label = app
+        .job
+        .sheet(sheet)
+        .and_then(|s| s.scale.as_ref())
+        .map(|s| s.label());
+    let text = match &label {
+        Some(l) => RichText::new(format!("Scale {l}")),
+        None => RichText::new("No scale").color(Color32::from_rgb(200, 120, 0)),
+    };
+    if ui
+        .add(egui::Button::selectable(app.scale_open, text))
+        .on_hover_text("Set this sheet's scale, and the unit quantities are reported in")
+        .clicked()
+    {
+        app.scale_open = !app.scale_open;
+    }
+}
+
+/// The window the scale is set in, on a screen that is touched.
+pub fn scale_window(app: &mut App, ui: &mut egui::Ui) {
+    if !app.scale_open || app.current.is_none() {
+        app.scale_open &= app.current.is_some();
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let mut open = true;
+    let width = (ctx.content_rect().width() - 40.0).clamp(260.0, 460.0);
+    egui::Window::new("Scale")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_TOP, [0.0, 150.0])
+        .show(&ctx, |ui| {
+            ui.set_width(width);
+            tracked(app, ui, |app, ui| {
+                ui.horizontal_wrapped(|ui| scale_controls(app, ui));
+                ui.label(
+                    RichText::new(
+                        "Type what the sheet says, such as 1/8in=1ft or 1:100. Where it says                          nothing, choose Calibrate and touch the two ends of a known length.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        });
+    if !open {
+        app.scale_open = false;
+    }
+}
+
+/// What can be shared, on a screen that is touched: each with what it is, since there is no
+/// pointer to rest on a button and be told.
+pub fn share_window(app: &mut App, ui: &mut egui::Ui) {
+    if !app.share_open {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let mut open = true;
+    let mut chosen = None;
+    let width = (ctx.content_rect().width() - 40.0).clamp(260.0, 440.0);
+    egui::Window::new("Share")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(&ctx, |ui| {
+            ui.set_width(width);
+            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+            for (label, what, ask) in [
+                (
+                    "Quantities",
+                    "A CSV for a spreadsheet: every item by sheet with totals, named                      measurements, and quantities by zone.",
+                    Ask::ExportCsv,
+                ),
+                (
+                    "For Accubid",
+                    "A CSV to import into Accubid: one row per item with Item, Qty, Unit,                      Part, Location, Group and Note.",
+                    Ask::ExportAccubid,
+                ),
+                (
+                    "Marked-up drawings",
+                    "A copy of each drawing with the takeoff drawn on it and a legend of the                      quantities. The originals are not changed.",
+                    Ask::ExportMarked,
+                ),
+            ] {
+                if ui
+                    .add_sized([width, 44.0], egui::Button::new(label))
+                    .clicked()
+                {
+                    chosen = Some(ask);
+                }
+                ui.label(RichText::new(what).small().weak());
+                ui.add_space(6.0);
+            }
+            });
+        });
+    if let Some(ask) = chosen {
+        app.share_open = false;
+        if app.system.is_some() {
+            files::share(app, &ask);
+        } else {
+            // No sheet of the system's to hand it to: it is written into the app's folder.
+            files::ask(app, ask);
+        }
+    } else if !open {
+        app.share_open = false;
+    }
+}
+
 fn top_panel(app: &mut App, ui: &mut egui::Ui) {
+    if app.platform.touch {
+        touch_panel(app, ui);
+        return;
+    }
     egui::Panel::top("toolbar").show(ui, |ui| {
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Add drawings…").clicked()
-                && let Some(files) = pick_pdfs()
-            {
-                app.add_files(&files);
-            }
-            if ui.button("Open takeoff…").clicked() {
-                open_job(app);
-            }
-            if ui
-                .button("Save")
-                .on_hover_text(format!("Save the takeoff{}", app.keys.hint(Action::Save)))
-                .clicked()
-            {
-                save(app);
-            }
-            if ui.button("Save as…").clicked() {
-                save_as(app);
-            }
-            ui.menu_button("Export CSV", |ui| {
-                if ui
-                    .button("Quantities…")
-                    .on_hover_text("Every item by sheet with totals, named measurements and quantities by zone, for a spreadsheet")
-                    .clicked()
-                {
-                    export(app);
-                }
-                if ui
-                    .button("For Accubid…")
-                    .on_hover_text("A flat list to import into Accubid: one row per item (and zone) with Item, Qty, Unit, Part, Location, Group and Note. Accubid's import asks which column is which. Part is the code you give an item in its details.")
-                    .clicked()
-                {
-                    export_accubid(app);
-                }
-            });
-            if ui
-                .button("Export marked PDF…")
-                .on_hover_text("Write a copy of each drawing with the takeoff drawn on it and a legend of the quantities. The originals are not changed.")
-                .clicked()
-            {
-                export_marked(app);
-            }
+            file_buttons(app, ui);
             ui.separator();
             if ui
                 .add_enabled(app.can_undo(), egui::Button::new("Undo"))
@@ -485,8 +823,9 @@ fn top_panel(app: &mut App, ui: &mut egui::Ui) {
                 app.settings_open = !app.settings_open;
             }
             ui.separator();
-            if ui
-                .selectable_label(app.ai.open, "Claude")
+            if app.platform.claude
+                && ui
+                    .selectable_label(app.ai.open, "Claude")
                 .on_hover_text("Have Claude Code work on this takeoff from a window of its own: find symbols, measure conduit, set scales, mark what is outside the cut lines.")
                 .clicked()
             {
@@ -726,17 +1065,46 @@ fn scale_controls(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     ui.label("Report in");
     let before = app.job.unit;
-    egui::ComboBox::from_id_salt("unit")
-        .width(50.0)
-        .selected_text(app.job.unit.name())
-        .show_ui(ui, |ui| {
-            for unit in [Unit::Ft, Unit::In, Unit::M, Unit::Mm] {
-                ui.selectable_value(&mut app.job.unit, unit, unit.name());
-            }
-        });
+    let units = [Unit::Ft, Unit::In, Unit::M, Unit::Mm];
+    if app.platform.touch {
+        for unit in units {
+            ui.selectable_value(&mut app.job.unit, unit, unit.name());
+        }
+    } else {
+        egui::ComboBox::from_id_salt("unit")
+            .width(50.0)
+            .selected_text(app.job.unit.name())
+            .show_ui(ui, |ui| {
+                for unit in units {
+                    ui.selectable_value(&mut app.job.unit, unit, unit.name());
+                }
+            });
+    }
     if app.job.unit != before {
         app.dirty = true;
     }
+}
+
+/// Keep everything clear of the edges of the screen that the system draws over: an iPad's
+/// status bar at the top and its home indicator at the bottom. The window is given the
+/// whole screen to lay out, so each such edge is filled with an empty strip first.
+pub fn edges(ui: &mut egui::Ui) {
+    let edges = ui.ctx().input(|i| i.safe_area_insets()).0;
+    let fill = egui::Frame::NONE.fill(ui.visuals().panel_fill);
+    let strip = |panel: egui::Panel, size: f32, ui: &mut egui::Ui| {
+        if size > 0.0 {
+            panel
+                .exact_size(size)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(fill)
+                .show(ui, |_| {});
+        }
+    };
+    strip(egui::Panel::top("edge-top"), edges.top, ui);
+    strip(egui::Panel::bottom("edge-bottom"), edges.bottom, ui);
+    strip(egui::Panel::left("edge-left"), edges.left, ui);
+    strip(egui::Panel::right("edge-right"), edges.right, ui);
 }
 
 pub fn status(app: &mut App, ui: &mut egui::Ui) {
@@ -763,9 +1131,30 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+/// What a sheet's row offers.
+#[derive(Clone, Copy)]
+enum SheetAct {
+    Rename,
+    Zone,
+    Revise,
+    Remove,
+}
+
 pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
-    egui::Panel::left("sheets")
-        .default_size(190.0)
+    if !app.show_sheets {
+        return;
+    }
+    let touch = app.platform.touch;
+    let panel = if app.compact {
+        // Over the lower half of a narrow screen, with the sheet still in sight above.
+        let half = (ui.ctx().content_rect().height() * 0.45).max(200.0);
+        egui::Panel::bottom("sheets-under")
+            .exact_size(half)
+            .resizable(false)
+    } else {
+        egui::Panel::left("sheets").default_size(if touch { 230.0 } else { 190.0 })
+    };
+    panel
         .show(ui, |ui| {
             ui.add_space(4.0);
             ui.strong(format!("Sheets ({})", app.job.sheets.len()));
@@ -818,30 +1207,57 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                         {
                             rename_field(app, ui);
                         } else {
-                            let row = ui
-                                .selectable_label(app.current == Some(id), &name)
-                                .on_hover_text(
+                            let mut picked = None;
+                            let mut menu = |ui: &mut egui::Ui| {
+                                for (label, act) in [
+                                    ("Rename", SheetAct::Rename),
+                                    ("Set zone…", SheetAct::Zone),
+                                    ("Replace with revision…", SheetAct::Revise),
+                                    ("Remove sheet", SheetAct::Remove),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        picked = Some(act);
+                                    }
+                                }
+                            };
+                            let on = app.current == Some(id);
+                            if touch {
+                                // No right button and no pointer to rest: what can be done
+                                // with a sheet is behind a button on its row.
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.menu_button("•••", &mut menu);
+                                        ui.with_layout(
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(egui::Button::selectable(on, &name).truncate())
+                                                    .clicked()
+                                                {
+                                                    show = Some(id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            } else {
+                                let row = ui.selectable_label(on, &name).on_hover_text(
                                     "Double-click to rename. Right-click for zone, revision and remove.",
                                 );
-                            if row.double_clicked() {
-                                rename = Some(id);
-                            } else if row.clicked() {
-                                show = Some(id);
-                            }
-                            row.context_menu(|ui| {
-                                if ui.button("Rename").clicked() {
+                                if row.double_clicked() {
                                     rename = Some(id);
+                                } else if row.clicked() {
+                                    show = Some(id);
                                 }
-                                if ui.button("Set zone…").clicked() {
-                                    zone = Some(id);
-                                }
-                                if ui.button("Replace with revision…").clicked() {
-                                    revise = Some(id);
-                                }
-                                if ui.button("Remove sheet").clicked() {
-                                    remove = Some(id);
-                                }
-                            });
+                                row.context_menu(menu);
+                            }
+                            match picked {
+                                Some(SheetAct::Rename) => rename = Some(id),
+                                Some(SheetAct::Zone) => zone = Some(id),
+                                Some(SheetAct::Revise) => revise = Some(id),
+                                Some(SheetAct::Remove) => remove = Some(id),
+                                None => {}
+                            }
                         }
                         ui.label(RichText::new(format!("   {scale}")).small().weak());
                     }
@@ -864,7 +1280,7 @@ pub fn sheets(app: &mut App, ui: &mut egui::Ui) {
                 });
             }
             if let Some(id) = revise {
-                pick_revision(app, id);
+                files::ask(app, Ask::Revision(id));
             }
             if let Some(id) = remove {
                 let name = app.job.sheet(id).map(|s| s.name.clone());
@@ -904,7 +1320,18 @@ enum Act {
 }
 
 pub fn items(app: &mut App, ui: &mut egui::Ui) {
-    if !app.list.popped {
+    if !app.show_list {
+        return;
+    }
+    if app.compact {
+        let half = (ui.ctx().content_rect().height() * 0.5).max(200.0);
+        egui::Panel::bottom("items-under")
+            .exact_size(half)
+            .resizable(false)
+            .show(ui, |ui| tracked(app, ui, items_body));
+        return;
+    }
+    if !app.list.popped || !app.platform.popout {
         egui::Panel::right("items")
             .default_size(300.0)
             .show(ui, |ui| tracked(app, ui, items_body));
@@ -1090,6 +1517,7 @@ fn item_row(
     acts: &mut Vec<Act>,
 ) {
     let (id, name) = (app.job.items[i].id, app.job.items[i].name.clone());
+    let touch = app.platform.touch;
     ui.horizontal(|ui| {
         let mut shown = !app.job.items[i].hidden;
         if ui
@@ -1120,39 +1548,46 @@ fn item_row(
             } else if row.clicked() {
                 acts.push(Act::Activate(id));
             }
-            row.context_menu(|ui| {
-                if ui.button("Rename").clicked() {
-                    acts.push(Act::Rename(id));
-                }
-                ui.menu_button("Put in group", |ui| {
-                    for group in groups {
-                        if ui.button(group).clicked() {
-                            acts.push(Act::Group(id, group.clone()));
-                        }
-                    }
-                    if ui.button("No group").clicked() {
-                        acts.push(Act::Group(id, String::new()));
-                    }
-                    ui.label(
-                        RichText::new(
-                            "For a new group, type its name under Group in the item's details.",
-                        )
-                        .weak()
-                        .small(),
-                    );
-                });
-                if ui.button("Delete item").clicked() {
-                    acts.push(Act::Delete(id));
-                }
-            });
+            if !touch {
+                row.context_menu(|ui| item_menu(ui, id, groups, acts));
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // No right button on a screen that is touched: the row's menu is a button.
+            if touch {
+                ui.menu_button("•••", |ui| item_menu(ui, id, groups, acts));
+            }
             if app.counting(id) {
                 ui.spinner();
             }
             ui.strong(total);
         });
     });
+}
+
+/// What can be done with an item in the takeoff list.
+fn item_menu(ui: &mut egui::Ui, id: u64, groups: &[String], acts: &mut Vec<Act>) {
+    if ui.button("Rename").clicked() {
+        acts.push(Act::Rename(id));
+    }
+    ui.menu_button("Put in group", |ui| {
+        for group in groups {
+            if ui.button(group).clicked() {
+                acts.push(Act::Group(id, group.clone()));
+            }
+        }
+        if ui.button("No group").clicked() {
+            acts.push(Act::Group(id, String::new()));
+        }
+        ui.label(
+            RichText::new("For a new group, type its name under Group in the item's details.")
+                .weak()
+                .small(),
+        );
+    });
+    if ui.button("Delete item").clicked() {
+        acts.push(Act::Delete(id));
+    }
 }
 
 /// The controls that say which items are listed and under what headings.
@@ -1176,6 +1611,24 @@ fn list_controls(app: &mut App, ui: &mut egui::Ui) {
             (Some(Kind::Area), "Areas"),
             (Some(Kind::Volume), "Volumes"),
         ];
+        if app.platform.touch {
+            // A button for each, not a list to open.
+            for (kind, label) in kinds {
+                let label = if kind.is_none() { "All" } else { label };
+                ui.selectable_value(&mut app.list.kind, kind, label);
+            }
+            ui.end_row();
+            ui.label("By");
+            for by in crate::GroupBy::ALL {
+                ui.selectable_value(&mut app.list.group_by, by, by.label());
+            }
+            if app.list.filtering() && ui.button("Clear").clicked() {
+                app.list.filter.clear();
+                app.list.kind = None;
+                app.list.on_sheet = false;
+            }
+            return;
+        }
         let chosen = kinds
             .iter()
             .find(|k| k.0 == app.list.kind)
@@ -1227,7 +1680,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
                     "Show the list in a window of its own, to put on another screen",
                 )
             };
-            if ui.small_button(label).on_hover_text(hint).clicked() {
+            if app.platform.popout && ui.small_button(label).on_hover_text(hint).clicked() {
                 app.list.popped = !app.list.popped;
                 app.view.fit();
             }
@@ -2574,9 +3027,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         if ui.button("Save, then open").clicked() {
                             keep = false;
-                            if save(app) {
-                                app.open_job(&path);
-                            }
+                            files::save(app, Then::Open(path.clone()));
                         }
                         if ui.button("Open without saving").clicked() {
                             keep = false;
@@ -2600,10 +3051,7 @@ pub fn dialogs(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
                             keep = false;
-                            if save(app) {
-                                app.allow_close = true;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
+                            files::save(app, Then::Close);
                         }
                         if ui.button("Don't save").clicked() {
                             keep = false;

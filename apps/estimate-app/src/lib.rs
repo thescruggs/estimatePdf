@@ -8,8 +8,10 @@ mod ai_job;
 mod ai_read;
 mod ai_tools;
 mod canvas;
+pub mod files;
 pub mod keys;
 mod panels;
+pub mod touch;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -702,6 +704,62 @@ const UNDO_LIMIT: usize = 100;
 pub const DARK_KEY: &str = "dark-sheet";
 /// The name the chosen keys are remembered under between runs.
 pub const KEYS_KEY: &str = "keys";
+/// The name the choice of who draws (pencil or fingers) is remembered under.
+pub const PENCIL_KEY: &str = "pencil";
+/// A screen that is touched and narrower than this, in points, is laid out as a phone's.
+pub const COMPACT: f32 = 700.0;
+/// The name the size of the words is remembered under.
+pub const TEXT_KEY: &str = "text-size";
+/// The name keeping the files in iCloud Drive is remembered under.
+pub const CLOUD_KEY: &str = "icloud";
+/// What a takeoff's file is called after its name where the app keeps its own folder: a kind
+/// of file of this app's own, which the system can then send to it. Elsewhere it is `json`,
+/// and either is opened anywhere.
+pub const TAKEOFF_EXTENSION: &str = "stubup";
+
+/// Whether a file is a takeoff, by its name.
+pub fn is_takeoff(path: &Path) -> bool {
+    path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case(TAKEOFF_EXTENSION)
+    })
+}
+
+/// How large the words are on a screen that is touched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TextSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl TextSize {
+    pub const ALL: [TextSize; 3] = [TextSize::Small, TextSize::Standard, TextSize::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextSize::Small => "Small",
+            TextSize::Standard => "Standard",
+            TextSize::Large => "Large",
+        }
+    }
+
+    /// The size of ordinary words, in points.
+    fn points(self) -> f32 {
+        match self {
+            TextSize::Small => 15.0,
+            TextSize::Standard => 17.0,
+            TextSize::Large => 20.0,
+        }
+    }
+
+    pub fn from_text(text: &str) -> TextSize {
+        TextSize::ALL
+            .into_iter()
+            .find(|s| s.label() == text)
+            .unwrap_or_default()
+    }
+}
 
 pub struct App {
     pub job: Job,
@@ -808,6 +866,210 @@ pub struct App {
     /// The assistant panel and its session.
     pub ai: ai::Assistant,
     ctx: Option<egui::Context>,
+    /// What this computer is like: where files are, touch, what is left out.
+    pub platform: Platform,
+    /// The app's own file browser, when it is open on a question.
+    pub browser: Option<files::Browser>,
+    /// What is touching the screen.
+    pub touch: touch::Touch,
+    /// Lines are kept square, and snapping is off, without a key held: buttons where there
+    /// is no keyboard.
+    pub sticky_square: bool,
+    pub sticky_no_snap: bool,
+    /// The lists at the sides are shown (they can be put away where room is short).
+    pub show_sheets: bool,
+    pub show_list: bool,
+    /// Since when the takeoff has had changes that are not saved (the window's clock), and
+    /// whether the window was in front last frame.
+    unsaved_since: Option<f64>,
+    in_front: bool,
+    /// The app's own file of what is remembered between runs, where it keeps one.
+    settings: Option<SettingsFile>,
+    /// The window was narrow last frame (a tablet held upright).
+    narrow: bool,
+    /// The system's own picker and its sheet for handing files on, where it has them.
+    pub system: Option<Box<dyn files::System>>,
+    /// What the system's picker is open for.
+    pub(crate) picking: Option<files::Ask>,
+    /// The choice of what to share is open, and where on the screen it was asked for.
+    pub share_open: bool,
+    pub(crate) share_from: egui::Rect,
+    /// The sheet's scale is being set in a window of its own (a screen that is touched).
+    pub scale_open: bool,
+    /// How large the words are, where things are sized for fingers.
+    pub text_size: TextSize,
+    /// The tool that was in hand before the pencil's tap chose Select.
+    tool_before: Option<Tool>,
+    /// The app's files are kept in iCloud Drive, where the system offers it; whether it
+    /// does; and the folder on the device that they are kept in otherwise.
+    pub in_cloud: bool,
+    pub cloud_there: bool,
+    pub(crate) home: Option<PathBuf>,
+    /// The screen is narrow (a phone, or a slice of a tablet's): one row of buttons at the
+    /// top, the tools at the bottom, and the lists over the lower half of the sheet.
+    pub compact: bool,
+}
+
+/// What the computer the window is on is like. A desktop to begin with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Platform {
+    /// Files are kept in this one folder and chosen in the app's own browser (a tablet: the
+    /// app's folder, which the Files app shows). `None`: anywhere, through the system's dialogs.
+    pub folder: Option<PathBuf>,
+    /// Fingers or a pencil on the screen, not a mouse: larger things to press, gestures, and
+    /// buttons for what the keyboard does.
+    pub touch: bool,
+    /// Claude Code can be run here, so the Claude panel is offered.
+    pub claude: bool,
+    /// The takeoff list can be put in a window of its own.
+    pub popout: bool,
+    /// Sharp tiles kept per sheet, at most (four bytes a pixel, 1536 pixels square: 9 MB each).
+    pub tile_limit: usize,
+    /// Tile renderers running at once, at most.
+    pub lanes: usize,
+    /// The takeoff is saved by itself this many seconds after a change, and when the app is
+    /// left: where an app in the background can be closed without being asked.
+    pub autosave: Option<f64>,
+}
+
+impl Platform {
+    pub fn desktop() -> Platform {
+        Platform {
+            folder: None,
+            touch: false,
+            claude: true,
+            popout: true,
+            tile_limit: 27,
+            lanes: 8,
+            autosave: None,
+        }
+    }
+
+    /// What a new takeoff's file is called after its name.
+    pub fn takeoff_extension(&self) -> &'static str {
+        if self.folder.is_some() {
+            TAKEOFF_EXTENSION
+        } else {
+            "json"
+        }
+    }
+
+    /// A tablet, with its files in `folder`: less memory, no other windows or programs.
+    pub fn tablet(folder: PathBuf) -> Platform {
+        Platform {
+            folder: Some(folder),
+            touch: true,
+            claude: false,
+            popout: false,
+            tile_limit: 9,
+            lanes: 3,
+            autosave: Some(20.0),
+        }
+    }
+}
+
+/// What is remembered between runs, kept in a file of the app's own: where the window's
+/// usual store has nowhere to put it (an iPad).
+pub struct SettingsFile {
+    path: PathBuf,
+    values: std::collections::BTreeMap<String, String>,
+    changed: bool,
+}
+
+impl SettingsFile {
+    /// What the file holds; nothing when it is not there or can't be read.
+    pub fn open(path: PathBuf) -> SettingsFile {
+        let values = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        SettingsFile {
+            path,
+            values,
+            changed: false,
+        }
+    }
+}
+
+impl eframe::Storage for SettingsFile {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.values.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        if self.values.get(key) != Some(&value) {
+            self.values.insert(key.to_string(), value);
+            self.changed = true;
+        }
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.changed |= self.values.remove(key).is_some();
+    }
+
+    fn flush(&mut self) {
+        if !self.changed {
+            return;
+        }
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&self.values)
+            && std::fs::write(&self.path, text).is_ok()
+        {
+            self.changed = false;
+        }
+    }
+}
+
+/// A file that is not where a takeoff says, looked for where it may have gone: beside the
+/// takeoff, or in the app's folder under the end of its path (its own folder and name at the
+/// least, so that another job's drawing of the same name is not taken for it).
+fn refind(folder: &Path, beside: Option<&Path>, file: &Path) -> Option<PathBuf> {
+    if file.exists() {
+        return None;
+    }
+    let parts: Vec<_> = file.components().collect();
+    let under = (1..parts.len().saturating_sub(1))
+        .map(|skip| folder.join(parts[skip..].iter().collect::<PathBuf>()))
+        .find(|p| p.is_file());
+    under.or_else(|| {
+        let here = beside?.join(file.file_name()?);
+        here.is_file().then_some(here)
+    })
+}
+
+/// A name in `dir` that nothing has yet: `stem.ext`, or `stem (2).ext` and so on.
+pub(crate) fn fresh_name(dir: &Path, stem: &str, extension: &str) -> PathBuf {
+    (1..)
+        .map(|n| match n {
+            1 => dir.join(format!("{stem}.{extension}")),
+            n => dir.join(format!("{stem} ({n}).{extension}")),
+        })
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(format!("{stem}.{extension}")))
+}
+
+/// Today's date (UTC), as `2026-12-11`.
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    civil((secs / 86_400) as i64)
+}
+
+/// The date of a day counted from 1970-01-01.
+fn civil(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 impl Default for App {
@@ -917,17 +1179,101 @@ impl App {
             list: ListView::default(),
             ai: ai::Assistant::new(),
             ctx: None,
+            platform: Platform::desktop(),
+            browser: None,
+            touch: touch::Touch::default(),
+            sticky_square: false,
+            sticky_no_snap: false,
+            show_sheets: true,
+            show_list: true,
+            unsaved_since: None,
+            in_front: true,
+            settings: None,
+            narrow: false,
+            system: None,
+            picking: None,
+            share_open: false,
+            share_from: egui::Rect::NOTHING,
+            scale_open: false,
+            text_size: TextSize::default(),
+            tool_before: None,
+            in_cloud: false,
+            cloud_there: false,
+            home: None,
+            compact: false,
         }
     }
 
     /// Give background work a way to wake the window.
+    /// Remember the settings in a file of the app's own, and take up what it holds: for
+    /// where the window's usual store has nowhere to keep them.
+    pub fn keep_settings_in(&mut self, path: PathBuf) {
+        let file = SettingsFile::open(path);
+        self.restore(Some(&file));
+        self.settings = Some(file);
+    }
+
+    /// Take up what was remembered from the last run: the dark sheet and the keys.
+    pub fn restore(&mut self, storage: Option<&dyn eframe::Storage>) {
+        let Some(storage) = storage else {
+            return;
+        };
+        self.set_dark(storage.get_string(DARK_KEY).as_deref() == Some("true"));
+        if let Some(keys) = storage.get_string(KEYS_KEY) {
+            self.keys = keys::Keys::from_text(&keys);
+        }
+        if let Some(mode) = storage.get_string(PENCIL_KEY) {
+            self.touch.mode = touch::PencilMode::from_text(&mode);
+        }
+        if let Some(size) = storage.get_string(TEXT_KEY) {
+            self.set_text_size(TextSize::from_text(&size));
+        }
+        self.in_cloud = storage.get_string(CLOUD_KEY).as_deref() == Some("true");
+    }
+
+    /// Make the words larger or smaller (a screen that is touched).
+    pub fn set_text_size(&mut self, size: TextSize) {
+        self.text_size = size;
+        if let Some(ctx) = self.ctx.clone() {
+            self.style(&ctx);
+        }
+    }
+
     pub fn set_context(&mut self, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
+        self.style(ctx);
+    }
+
+    /// How things are sized: for a pointer, or for a fingertip.
+    fn style(&self, ctx: &egui::Context) {
         // Small text carries the caveats (what a dialog does, the privacy note, a sheet's
         // scale), so it is kept readable rather than egui's 9 point default.
+        let touch = self.platform.touch;
+        let body = self.text_size.points();
         ctx.all_styles_mut(|s| {
             s.text_styles
                 .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+            if touch {
+                // Sized for a fingertip: larger text, and buttons with room around them and
+                // 44 points high, the least a finger presses surely.
+                for (style, size) in [
+                    (egui::TextStyle::Small, (body - 3.5).max(12.5)),
+                    (egui::TextStyle::Body, body),
+                    (egui::TextStyle::Button, body),
+                    (egui::TextStyle::Monospace, body - 1.0),
+                    (egui::TextStyle::Heading, body + 5.0),
+                ] {
+                    s.text_styles
+                        .insert(style, egui::FontId::proportional(size));
+                }
+                s.spacing.button_padding = egui::vec2(11.0, 7.0);
+                s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+                s.spacing.interact_size = egui::vec2(44.0, 44.0);
+                s.spacing.icon_width = 22.0;
+                s.spacing.icon_width_inner = 12.0;
+                s.spacing.scroll.bar_width = 12.0;
+                s.spacing.menu_margin = egui::Margin::same(8);
+            }
         });
     }
 
@@ -1788,7 +2134,21 @@ impl App {
             Tool::Region => self.region.hint(),
             _ => tool.hint(),
         });
-        if tool == Tool::Measure {
+        if self.platform.touch {
+            // What is said of a mouse and keys is said of fingers instead.
+            match (tool, self.mode) {
+                (Tool::Select, _) => {
+                    hint = "Drag to move the sheet, pinch to zoom. Tap a measurement to select it."
+                        .into();
+                }
+                (Tool::Measure, Mode::Line) => {
+                    hint = "Tap along the run; tap the last point again or choose Finish to end \
+                            it. Rest a touch on the sheet to magnify, slide to aim, lift to place."
+                        .into();
+                }
+                _ => {}
+            }
+        } else if tool == Tool::Measure {
             hint += &self.keys.measuring_hint();
         }
         self.say(hint);
@@ -2975,8 +3335,59 @@ impl App {
     // ---- files ----
 
     /// Open a takeoff, asking first if the one on screen has unsaved changes.
+    /// Where a file is, as it is told: where the app keeps its own folder, the way to it
+    /// from there, which is how the Files app shows it; elsewhere, the whole path.
+    fn place(&self, path: &Path) -> String {
+        match &self.platform.folder {
+            Some(folder) => path
+                .strip_prefix(folder)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(|| path.file_name().map(Path::new))
+                .unwrap_or(path)
+                .display()
+                .to_string(),
+            None => path.display().to_string(),
+        }
+    }
+
+    /// Take in files given to the window: dropped on it, or sent by another app. A takeoff
+    /// is opened; drawings are added to the one that is open.
+    pub fn take_in(&mut self, files: Vec<PathBuf>) {
+        let (jobs, pdfs): (Vec<PathBuf>, Vec<PathBuf>) =
+            files.into_iter().partition(|p| is_takeoff(p));
+        if let Some(job) = jobs.first() {
+            self.request_open(job);
+        }
+        if !pdfs.is_empty() {
+            self.add_files(&pdfs);
+        }
+    }
+
+    /// The pencil was tapped twice on its side: between the tool in hand and Select, as
+    /// between a pen and its eraser.
+    pub fn pencil_tapped(&mut self) {
+        if !self.may_switch() {
+            return;
+        }
+        if self.tool == Tool::Select {
+            if let Some(tool) = self.tool_before.take() {
+                self.set_tool(tool);
+            }
+        } else {
+            let was = self.tool;
+            self.set_tool(Tool::Select);
+            self.tool_before = Some(was);
+        }
+    }
+
     pub fn request_open(&mut self, path: &Path) {
-        if self.dirty {
+        if self.dirty && self.saves_itself() {
+            // Nothing to ask: what is open is saved first, as it would have been anyway.
+            if self.job.sheets.is_empty() || self.save_itself() {
+                self.open_job(path);
+            }
+        } else if self.dirty {
             self.dialog = Some(Dialog::ConfirmOpen {
                 path: path.to_path_buf(),
             });
@@ -2988,61 +3399,72 @@ impl App {
     pub fn open_job(&mut self, path: &Path) {
         match Job::load(path) {
             Ok(job) => {
-                // The list is filtered and grouped as it was when the takeoff was saved.
-                self.list.restore(&job.list);
-                self.job = job;
-                self.epoch += 1;
-                self.revision += 1;
-                self.stale.clear();
-                self.waiting.clear();
-                self.job_path = Some(path.to_path_buf());
-                self.dirty = false;
-                self.undo.clear();
-                self.redo.clear();
-                self.docs.clear();
-                self.pages.clear();
-                self.page_order.clear();
-                self.page_errors.clear();
-                // Pages of the last takeoff still being read are dropped when they arrive.
-                self.loading.clear();
-                self.counting.clear();
-                self.finding = None;
-                // A dialog or found list of the last takeoff must not be applied to this one.
-                self.dialog = None;
-                self.ai.found.clear();
-                self.ai.found_left_out.clear();
-                self.saved_here = false;
-                self.naming = None;
-                self.overlapping = None;
-                self.tagging = None;
-                self.diffs.clear();
-                self.diff_failed.clear();
-                self.tweaking = false;
-                self.selected_region = None;
-                self.current = None;
-                self.rename = None;
-                self.active = self.job.items.first().map(|i| i.id);
-                self.selected = None;
-                if let Some(first) = self.job.sheets.first().map(|s| s.id) {
-                    self.show_sheet(first);
-                }
-                self.say(format!("Opened {}", path.display()));
+                self.take_job(job, Some(path));
+                self.say(format!("Opened {}", self.place(path)));
             }
             Err(e) => self.say(e.to_string()),
         }
     }
 
+    /// Make `job` the takeoff being worked on, from `path` or new.
+    fn take_job(&mut self, job: Job, path: Option<&Path>) {
+        // The list is filtered and grouped as it was when the takeoff was saved.
+        self.list.restore(&job.list);
+        self.job = job;
+        // Where the app's folder is can change (an update moves it), and a takeoff
+        // names the drawings that are not beside it by their whole path.
+        if let (Some(folder), Some(path)) = (&self.platform.folder, path) {
+            for sheet in &mut self.job.sheets {
+                for file in std::iter::once(&mut sheet.file)
+                    .chain(sheet.previous.as_mut().map(|p| &mut p.file))
+                {
+                    if let Some(found) = refind(folder, path.parent(), file) {
+                        *file = found;
+                    }
+                }
+            }
+        }
+        self.epoch += 1;
+        self.revision += 1;
+        self.stale.clear();
+        self.waiting.clear();
+        self.job_path = path.map(Path::to_path_buf);
+        self.dirty = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.docs.clear();
+        self.pages.clear();
+        self.page_order.clear();
+        self.page_errors.clear();
+        // Pages of the last takeoff still being read are dropped when they arrive.
+        self.loading.clear();
+        self.counting.clear();
+        self.finding = None;
+        // A dialog or found list of the last takeoff must not be applied to this one.
+        self.dialog = None;
+        self.ai.found.clear();
+        self.ai.found_left_out.clear();
+        self.saved_here = false;
+        self.naming = None;
+        self.overlapping = None;
+        self.tagging = None;
+        self.diffs.clear();
+        self.diff_failed.clear();
+        self.tweaking = false;
+        self.selected_region = None;
+        self.current = None;
+        self.rename = None;
+        self.active = self.job.items.first().map(|i| i.id);
+        self.selected = None;
+        if let Some(first) = self.job.sheets.first().map(|s| s.id) {
+            self.show_sheet(first);
+        }
+    }
+
     pub fn save_job(&mut self, path: &Path) -> bool {
-        // How the list is filtered and grouped goes into the file, not into the job being
-        // worked on: there it would make an undo step of every letter typed in the filter.
-        let mut saved = self.job.clone();
-        saved.list = self.list.layout();
-        match saved.save(path) {
+        match self.write_job(path) {
             Ok(()) => {
-                self.job_path = Some(path.to_path_buf());
-                self.saved_here = true;
-                self.dirty = false;
-                self.say(format!("Saved {}", path.display()));
+                self.say(format!("Saved {}", self.place(path)));
                 true
             }
             Err(e) => {
@@ -3052,13 +3474,111 @@ impl App {
         }
     }
 
+    fn write_job(&mut self, path: &Path) -> Result<(), String> {
+        // How the list is filtered and grouped goes into the file, not into the job being
+        // worked on: there it would make an undo step of every letter typed in the filter.
+        let mut saved = self.job.clone();
+        saved.list = self.list.layout();
+        saved.save(path).map_err(|e| e.to_string())?;
+        self.job_path = Some(path.to_path_buf());
+        self.saved_here = true;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Save the takeoff by itself where the platform asks for it: some seconds after a
+    /// change, and at once when the window is left. A takeoff not yet saved anywhere is
+    /// given a name of its own beside its first drawing.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let (Some(every), true) = (self.platform.autosave, self.platform.folder.is_some()) else {
+            return;
+        };
+        let (now, in_front) = ctx.input(|i| (i.time, i.viewport().focused.unwrap_or(true)));
+        let left = self.in_front && !in_front;
+        self.in_front = in_front;
+        if !self.dirty || self.job.sheets.is_empty() {
+            self.unsaved_since = None;
+            return;
+        }
+        let since = *self.unsaved_since.get_or_insert(now);
+        // Not in the middle of something: a drag, a value being typed, a question open, a
+        // name being given to it.
+        let busy =
+            self.view.pressed || self.tweaking || self.dialog.is_some() || self.browser.is_some();
+        if busy && !left {
+            return;
+        }
+        let due = since + every;
+        if !left && now < due {
+            ctx.request_repaint_after_secs((due - now) as f32);
+            return;
+        }
+        self.unsaved_since = None;
+        self.save_itself();
+    }
+
+    /// Where the app keeps its own folder, the folder the takeoff's files are in: beside the
+    /// takeoff, or beside its first drawing, or the app's folder itself.
+    pub(crate) fn job_folder(&self) -> Option<PathBuf> {
+        let folder = self.platform.folder.clone()?;
+        let drawing = self.job.sheets.first().map(|s| s.file.as_path());
+        Some(
+            self.job_path
+                .as_deref()
+                .or(drawing)
+                .and_then(Path::parent)
+                .filter(|d| d.starts_with(&folder) && d.is_dir())
+                .map_or(folder, Path::to_path_buf),
+        )
+    }
+
+    /// Save the takeoff without asking where: under its own name, or under one of its own
+    /// making beside its first drawing. Where the app keeps its own folder.
+    pub fn save_itself(&mut self) -> bool {
+        let Some(dir) = self.job_folder() else {
+            return false;
+        };
+        let path = self.job_path.clone().unwrap_or_else(|| {
+            fresh_name(
+                &dir,
+                &format!("Takeoff {}", today()),
+                self.platform.takeoff_extension(),
+            )
+        });
+        match self.write_job(&path) {
+            Ok(()) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                self.say(format!("Saved as {}", name.unwrap_or_default()));
+                true
+            }
+            Err(e) => {
+                self.say(format!("NOT saved: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Whether the takeoff is saved without being asked, so nothing is lost by leaving it.
+    pub(crate) fn saves_itself(&self) -> bool {
+        self.platform.autosave.is_some() && self.platform.folder.is_some()
+    }
+
+    /// Put the takeoff away and start an empty one. Where the takeoff saves itself.
+    pub fn new_job(&mut self) {
+        if self.dirty && !self.job.sheets.is_empty() && !self.save_itself() {
+            return;
+        }
+        self.take_job(Job::new(), None);
+        self.say("A new takeoff. Add its drawings.");
+    }
+
     /// Write a marked-up copy of every drawing into `dir`.
     pub fn export_marked(&mut self, dir: &Path) {
         match takeoff::markup::export(&self.job, dir) {
             Ok(files) => self.say(format!(
                 "Wrote {} to {}",
                 count(files.len(), "marked-up PDF"),
-                dir.display()
+                self.place(dir)
             )),
             Err(e) => self.say(format!("Couldn't write the marked-up PDFs: {e}")),
         }
@@ -3066,7 +3586,7 @@ impl App {
 
     pub fn export_csv(&mut self, path: &Path) {
         match std::fs::write(path, self.job.csv()) {
-            Ok(()) => self.say(format!("Exported {}", path.display())),
+            Ok(()) => self.say(format!("Exported {}", self.place(path))),
             Err(e) => self.say(format!("{}: {e}", path.display())),
         }
     }
@@ -3076,7 +3596,7 @@ impl App {
         match std::fs::write(path, self.job.accubid_csv()) {
             Ok(()) => self.say(format!(
                 "Exported {}. In Accubid's import, say which column is which.",
-                path.display()
+                self.place(path)
             )),
             Err(e) => self.say(format!("{}: {e}", path.display())),
         }
@@ -3213,6 +3733,14 @@ impl eframe::App for App {
             self.ctx = Some(ctx.clone());
         }
         self.poll();
+        files::events(self);
+        self.autosave(ctx);
+        // Settings kept in the app's own file are written when they change.
+        if let Some(mut file) = self.settings.take() {
+            eframe::App::save(self, &mut file);
+            eframe::Storage::flush(&mut file);
+            self.settings = Some(file);
+        }
         // Closing with unsaved work asks first.
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3228,10 +3756,43 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(DARK_KEY, self.dark.to_string());
         storage.set_string(KEYS_KEY, self.keys.to_text());
+        storage.set_string(PENCIL_KEY, self.touch.mode.to_text().to_string());
+        storage.set_string(TEXT_KEY, self.text_size.label().to_string());
+        storage.set_string(CLOUD_KEY, self.in_cloud.to_string());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.platform.touch {
+            self.touch.track(ui);
+            // Three fingers swept left undo and right redo, as everywhere on the system.
+            let swipe = self.touch.take_swipe();
+            if self.dialog.is_none() && self.browser.is_none() {
+                match swipe {
+                    Some(touch::Swipe::Left) => self.undo(),
+                    Some(touch::Swipe::Right) => self.redo(),
+                    None => {}
+                }
+            }
+            // Held upright there is not room for the sheet and both lists: the takeoff list
+            // is put away when the window becomes narrow, and can be brought back.
+            let width = ui.ctx().content_rect().width();
+            let narrow = width < 900.0;
+            if narrow && !self.narrow {
+                self.show_list = false;
+            }
+            self.narrow = narrow;
+            let compact = width < COMPACT;
+            if compact && !self.compact {
+                // The sheet first: the lists come up over it when asked for.
+                self.show_sheets = false;
+                self.show_list = false;
+            } else if !compact && self.compact {
+                self.show_sheets = true;
+            }
+            self.compact = compact;
+        }
         panels::shortcuts(self, ui);
+        panels::edges(ui);
         panels::top(self, ui);
         panels::status(self, ui);
         panels::sheets(self, ui);
@@ -3244,5 +3805,57 @@ impl eframe::App for App {
             .show(ui, |ui| canvas::show(self, ui));
         panels::dialogs(self, ui);
         panels::settings(self, ui);
+        if self.platform.touch {
+            panels::scale_window(self, ui);
+            panels::share_window(self, ui);
+        }
+        files::browser(self, ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_are_dated() {
+        assert_eq!(civil(0), "1970-01-01");
+        assert_eq!(civil(59), "1970-03-01");
+        assert_eq!(civil(11_016), "2000-02-29");
+        assert_eq!(civil(20_798), "2026-12-11");
+    }
+
+    #[test]
+    fn moved_drawings_are_found_by_the_end_of_their_path() {
+        let dir = std::env::temp_dir().join(format!("stubup-refind-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Job 12")).unwrap();
+        let there = dir.join("Job 12").join("E-101.pdf");
+        std::fs::write(&there, b"x").unwrap();
+        // Where the app's folder used to be.
+        let old =
+            Path::new("/var/mobile/Containers/Data/Application/OLD/Documents/Job 12/E-101.pdf");
+        assert_eq!(refind(&dir, None, old), Some(there.clone()));
+        assert_eq!(refind(&dir, None, &there), None, "it is where it says");
+        assert_eq!(refind(&dir, None, Path::new("/elsewhere/E-999.pdf")), None);
+        // Another job's drawing of the same name is not taken for it: the folder it was in
+        // must match too, unless it is beside the takeoff itself.
+        std::fs::write(dir.join("E-101.pdf"), b"other").unwrap();
+        let other = Path::new("/old/Job 99/E-101.pdf");
+        assert_eq!(refind(&dir, None, other), None);
+        assert_eq!(
+            refind(&dir, Some(&dir.join("Job 12")), other),
+            Some(there.clone())
+        );
+        // Names not taken yet.
+        assert_eq!(
+            fresh_name(&dir, "Takeoff", "json"),
+            dir.join("Takeoff.json")
+        );
+        std::fs::write(dir.join("Takeoff.json"), b"{}").unwrap();
+        assert_eq!(
+            fresh_name(&dir, "Takeoff", "json"),
+            dir.join("Takeoff (2).json")
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

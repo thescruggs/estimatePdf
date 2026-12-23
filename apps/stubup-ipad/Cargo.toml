@@ -1,0 +1,20 @@
+[package]
+name = "stubup-ipad"
+description = "StubUp for iPad: the takeoff viewer with touch and Apple Pencil, its files in its own folder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+estimate-app = { path = "../estimate-app" }
+egui = { workspace = true }
+eframe = { workspace = true }
+# The window library reports why it could not start through `log`, and nowhere else.
+log = "0.4"
+
+# The system's own file picker and sharing sheet, the pencil's tap, files from other apps.
+[target.'cfg(target_os = "ios")'.dependencies]
+stubup-uikit = { path = "../../crates/stubup-uikit" }

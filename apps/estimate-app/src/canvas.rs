@@ -28,8 +28,6 @@ const SETTLE: f64 = 0.12;
 /// The side of a sharp tile, in pixels. A render costs much the same whatever its size (reading
 /// the page is most of it), so tiles are large: few renders cover the view.
 const TILE: u32 = 1536;
-/// Sharp tiles kept per sheet, at most (four bytes a pixel: about 250 MB of textures).
-const TILE_LIMIT: usize = 27;
 /// Tiles taken in per frame, so a burst of finished ones doesn't make a frame late.
 const TILES_PER_FRAME: usize = 3;
 
@@ -104,6 +102,8 @@ pub struct View {
     lens_since: Option<f64>,
     /// The key is held for a shortcut (another key came with it), not for the magnifier.
     lens_quiet: bool,
+    /// The magnifier is shown clear of the finger or pencil that holds it up, not under it.
+    lens_lifted: bool,
 }
 
 impl Default for View {
@@ -122,6 +122,7 @@ impl Default for View {
             lens_power: LENS_POWER,
             lens_since: None,
             lens_quiet: false,
+            lens_lifted: false,
         }
     }
 }
@@ -417,11 +418,40 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     app.view.rect = rect;
     app.view.pressed = resp.is_pointer_button_down_on();
     let Some(sheet) = app.current else {
-        message(
-            &painter,
-            rect,
-            "Add drawings to start (Add drawings…, or drop PDFs here).",
-        );
+        if app.platform.touch {
+            // Nothing to look at yet: the one thing to do is offered where the sheet will be.
+            let button = egui::Rect::from_center_size(rect.center(), vec2(240.0, 56.0));
+            let label = egui::RichText::new("Add PDF drawings").size(20.0);
+            if ui.put(button, egui::Button::new(label)).clicked() {
+                crate::files::ask(app, crate::files::Ask::AddDrawings);
+            }
+            // Under it, where drawings come from: on as many lines as the screen needs.
+            let from = if app.system.is_some() {
+                "From iCloud Drive, this device or another app. Takeoffs has the ones you \
+                 have started."
+            } else {
+                "From the app's folder. Takeoffs has the ones you have started."
+            };
+            let mut job = egui::text::LayoutJob::simple(
+                from.to_string(),
+                FontId::proportional(14.0),
+                Color32::from_gray(200),
+                (rect.width() - 32.0).max(120.0),
+            );
+            job.halign = egui::Align::Center;
+            let galley = painter.layout_job(job);
+            painter.galley(
+                button.center_bottom() + vec2(0.0, 14.0),
+                galley,
+                Color32::from_gray(200),
+            );
+        } else {
+            message(
+                &painter,
+                rect,
+                "Add drawings to start (Add drawings…, or drop PDFs here).",
+            );
+        }
         return;
     };
     if let Some(e) = app.page_errors.get(&sheet) {
@@ -475,8 +505,47 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     } else {
         ui.ctx().request_repaint_after_secs(LENS_WAIT as f32);
     }
+    // Fingers and a pencil: who draws, what two fingers do, and the magnifier under a touch
+    // that rests.
+    // On a touch screen the sheet takes its taps and drags from there too, not from the
+    // window (see [`crate::touch::Frame`]).
+    let driven = app.platform.touch;
+    let touch = if driven && app.dialog.is_none() {
+        let at = ui.input(|i| i.pointer.latest_pos());
+        // A box is dragged out with these, so a touch that rests is the start of one.
+        let rests = !matches!(app.tool, Tool::Symbol | Tool::Region);
+        app.touch.frame(ui, app.view.pressed, at, rests, rect)
+    } else {
+        crate::touch::Frame::default()
+    };
+    app.view.pressed |= touch.held;
+    // The magnifier stays for the frame its touch is lifted, so the point is placed as it
+    // was aimed: as near to things as it looked.
+    let aimed = touch.loupe.or(touch.lifted);
+    app.view.lens_lifted = aimed.is_some();
+    if aimed.is_some() {
+        app.view.lens = aimed;
+    }
+    if let Some((centre, moved, spread)) = touch.two {
+        app.view.offset += moved;
+        app.view.zoom_about(centre, spread);
+    }
+    // A finger that is not the tool, tapped twice: the whole sheet, or from the whole sheet
+    // a closer look at where it tapped. As in the system's own viewers.
+    if let Some(at) = touch.double_tap
+        && (touch.finger_pan || app.tool == Tool::Select)
+    {
+        let whole = (rect.width() / size.x).min(rect.height() / size.y) * 0.96;
+        if (app.view.zoom / whole - 1.0).abs() < 0.02 {
+            app.view.zoom_about(at, 2.5);
+        } else {
+            app.view.fit();
+        }
+    }
     let lens = app.view.lens;
-    if hovered {
+    // Fingers together are a gesture of their own, not a wheel turned: two have moved the
+    // sheet already, and three are a swipe.
+    if hovered && touch.two.is_none() && !touch.gesture {
         // Shift turns the wheel sideways, so with the magnifier up either way counts.
         let (scroll, pinch, pos) = ui.input(|i| {
             let d = i.smooth_scroll_delta;
@@ -496,11 +565,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     let space = app.keys.held(Action::Pan, ui);
-    let panning = resp.dragged_by(PointerButton::Middle)
-        || resp.dragged_by(PointerButton::Secondary)
-        || (resp.dragged_by(PointerButton::Primary) && (app.tool == Tool::Select || space));
+    let other_button =
+        resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary);
+    let (held, went) = if driven {
+        (touch.held, touch.moved)
+    } else {
+        (resp.dragged_by(PointerButton::Primary), resp.drag_delta())
+    };
+    let primary = held && (app.tool == Tool::Select || space || touch.finger_pan);
+    // Two fingers have moved the sheet already, and a touch holding the magnifier up aims.
+    let panning = (other_button || primary) && touch.two.is_none() && aimed.is_none();
     if panning {
-        app.view.offset += resp.drag_delta();
+        app.view.offset += if other_button {
+            resp.drag_delta()
+        } else {
+            went
+        };
     }
 
     // ---- the page ----
@@ -514,14 +594,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ---- pointer ----
-    let pointer = if hovered {
+    // A finger is nowhere once it is lifted: where it was let go stands in for that frame,
+    // so that what it was dragging ends there.
+    let pointer = if touch.tools_off {
+        None
+    } else if hovered {
         ui.input(|i| i.pointer.latest_pos())
     } else {
-        None
+        touch.released()
     };
-    let snapping =
-        matches!(app.tool, Tool::Measure | Tool::Calibrate) && !app.keys.held(Action::NoSnap, ui);
-    let square_held = app.keys.held(Action::Square, ui);
+    let snapping = matches!(app.tool, Tool::Measure | Tool::Calibrate)
+        && !app.keys.held(Action::NoSnap, ui)
+        && !app.sticky_no_snap;
+    let square_held = app.keys.held(Action::Square, ui) || app.sticky_square;
     // With the magnifier up the pointer is aimed in what it shows, so how near counts as
     // "on" a point or a line is measured there: points can be set as close as they look.
     let fine = app.view.aim();
@@ -552,10 +637,39 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ---- tools ----
-    let click = resp
-        .clicked()
-        .then(|| resp.interact_pointer_pos())
-        .flatten();
+    if touch.tools_off {
+        // Fingers are moving the sheet: what a first finger began is not carried through.
+        if app.view.drag_from.take().is_some() && app.tool == Tool::Measure {
+            app.measure.clear();
+        }
+        app.moving = None;
+        return;
+    }
+    // A click: or a touch lifted with the magnifier up, which was aiming however far it went.
+    // And a drag of the tool: where it began, and whether it has just ended.
+    let (click, drag_start, drag_stop) = if driven {
+        (
+            // A press let go within one frame is over before the touches are looked at:
+            // the window's own click stands for it.
+            touch.lifted.or(touch.tap).or_else(|| {
+                resp.clicked()
+                    .then(|| resp.interact_pointer_pos())
+                    .flatten()
+            }),
+            touch.drag_started,
+            touch.drag_stopped.is_some(),
+        )
+    } else {
+        (
+            resp.clicked()
+                .then(|| resp.interact_pointer_pos())
+                .flatten(),
+            resp.drag_started_by(PointerButton::Primary)
+                .then(|| ui.input(|i| i.pointer.press_origin()))
+                .flatten(),
+            resp.drag_stopped_by(PointerButton::Primary),
+        )
+    };
     match app.tool {
         Tool::Select => {
             if let Some(pos) = click {
@@ -589,13 +703,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         Tool::Region if !space => {
-            if resp.drag_started_by(PointerButton::Primary) {
-                let origin = ui.input(|i| i.pointer.press_origin());
-                app.view.drag_from = origin.map(|p| app.view.to_page(p));
+            if let Some(origin) = drag_start {
+                app.view.drag_from = Some(app.view.to_page(origin));
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
-                && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover)
-            {
+            if drag_stop && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover) {
                 let b = b.point;
                 let r = [
                     a[0].min(b[0]),
@@ -621,13 +732,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         Tool::Symbol if !space => {
-            if resp.drag_started_by(PointerButton::Primary) {
-                let origin = ui.input(|i| i.pointer.press_origin());
-                app.view.drag_from = origin.map(|p| app.view.to_page(p));
+            if let Some(origin) = drag_start {
+                app.view.drag_from = Some(app.view.to_page(origin));
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
-                && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover)
-            {
+            if drag_stop && let (Some(a), Some(b)) = (app.view.drag_from.take(), app.view.hover) {
                 let b = b.point;
                 let r = [
                     a[0].min(b[0]),
@@ -647,10 +755,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.click_count(app.view.to_page(pos));
             }
             // Dragging a highlight moves it.
-            if resp.drag_started_by(PointerButton::Primary)
-                && !space
+            if !space
                 && let Some(item) = app.active
-                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && let Some(from) = drag_start
             {
                 let at = app.view.to_page(from);
                 let reach = app.job.mark_radius(item);
@@ -660,7 +767,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .filter(|m| !m.excluded)
                     .map(|m| (m.id, [m.at[0] - at[0], m.at[1] - at[1]]));
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
+            if drag_stop
                 && let Some((mark, grab)) = app.moving.take()
                 && let Some(h) = app.view.hover
             {
@@ -700,16 +807,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     None => app.measure.push(p),
                 }
             }
-            if resp.drag_started_by(PointerButton::Primary)
-                && !space
+            if !space
                 && app.measure.is_empty()
-                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && let Some(from) = drag_start
             {
                 let p = place(app, from).point;
                 app.measure.push(p);
                 app.view.drag_from = Some(p);
             }
-            if resp.drag_stopped_by(PointerButton::Primary)
+            if drag_stop
                 && let Some(a) = app.view.drag_from.take()
                 && let Some(h) = app.view.hover
             {
@@ -806,6 +912,32 @@ fn paint_page(
     }
 }
 
+/// Where the magnifier goes when a finger or pencil holds it up: clear of the hand, above the
+/// touch where there is room, else beside it or below, and within the sheet's part of the
+/// window.
+fn lifted(at: Pos2, canvas: egui::Rect) -> Pos2 {
+    let half = LENS_SIDE / 2.0 + 4.0;
+    let away = LENS_SIDE / 2.0 + 44.0;
+    let room = canvas.shrink(half);
+    let within = |p: Pos2| {
+        pos2(
+            p.x.clamp(room.left(), room.right().max(room.left())),
+            p.y.clamp(room.top(), room.bottom().max(room.top())),
+        )
+    };
+    [
+        vec2(0.0, -away),
+        vec2(-away, 0.0),
+        vec2(away, 0.0),
+        vec2(0.0, away),
+    ]
+    .into_iter()
+    .map(|by| at + by)
+    .find(|p| room.contains(*p))
+    // Nowhere clear of it (a small window): as far above as it will go.
+    .unwrap_or_else(|| within(at + vec2(0.0, -away)))
+}
+
 /// The magnifier: what is around the pointer, sheet and takeoff alike, drawn larger in a
 /// frame centred on it. The point under the pointer stays under it.
 fn magnify(
@@ -817,7 +949,14 @@ fn magnify(
     at: Pos2,
 ) {
     let ppp = ui.ctx().pixels_per_point();
-    let frame = egui::Rect::from_center_size(at, Vec2::splat(LENS_SIDE));
+    // Under the pointer, or clear of the finger that holds it up: above it where there is
+    // room, below it where there is not, and within the sheet's part of the window.
+    let centre = if app.view.lens_lifted {
+        lifted(at, app.view.rect)
+    } else {
+        at
+    };
+    let frame = egui::Rect::from_center_size(centre, Vec2::splat(LENS_SIDE));
     let frame = egui::Rect::from_min_max(
         ((frame.min.to_vec2() * ppp).round() / ppp).to_pos2(),
         ((frame.max.to_vec2() * ppp).round() / ppp).to_pos2(),
@@ -827,12 +966,25 @@ fn magnify(
     // Everything is placed by the view, so the view is the magnifier's while it is drawn.
     let (zoom, offset) = (app.view.zoom, app.view.offset);
     app.view.zoom_about(at, app.view.lens_power);
+    app.view.offset += centre - at;
     paint_page(app, &inside, frame, size, ppp, true);
     overlays(app, &inside, sheet);
     let power = app.view.zoom / zoom;
     app.view.zoom = zoom;
     app.view.offset = offset;
     let dark = ui.visuals().dark_mode;
+    if app.view.lens_lifted {
+        // The point that is aimed at, since the fingertip is not there to show it.
+        let stroke = Stroke::new(1.0, accent(dark));
+        for (a, b) in [
+            (vec2(-14.0, 0.0), vec2(-4.0, 0.0)),
+            (vec2(4.0, 0.0), vec2(14.0, 0.0)),
+            (vec2(0.0, -14.0), vec2(0.0, -4.0)),
+            (vec2(0.0, 4.0), vec2(0.0, 14.0)),
+        ] {
+            inside.line_segment([frame.center() + a, frame.center() + b], stroke);
+        }
+    }
     painter.rect_stroke(
         frame.expand(1.5),
         2.0,
@@ -876,6 +1028,7 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2, lens: Option<Pos
         return;
     };
     let dark = app.dark;
+    let (tile_limit, lanes) = (app.platform.tile_limit, app.platform.lanes);
     let view = &mut app.view;
     let ctx = ui.ctx();
     let limit = ctx.input(|i| i.max_texture_side);
@@ -1033,7 +1186,7 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2, lens: Option<Pos
             }
             if !missing.is_empty() && doc.lanes.is_empty() {
                 let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-                for _ in 0..threads.saturating_sub(2).clamp(2, 8) {
+                for _ in 0..threads.saturating_sub(2).clamp(2, lanes.max(2)) {
                     doc.lanes.push(Lane {
                         pool: RenderPool::new(doc.bytes.clone(), 1, RenderConfig::default()),
                         job: None,
@@ -1070,10 +1223,10 @@ fn raster(app: &mut App, ui: &egui::Ui, sheet: u64, size: Vec2, lens: Option<Pos
                 .iter()
                 .any(|l| l.job.is_some_and(|j| j.0 == level.tag));
             // Keep the nearest tiles when there are too many.
-            if level.tiles.len() > TILE_LIMIT {
+            if level.tiles.len() > tile_limit {
                 let mut keys: Vec<(u32, u32)> = level.tiles.keys().copied().collect();
                 keys.sort_by(|a, b| far(b.0, b.1).total_cmp(&far(a.0, a.1)));
-                for key in keys.into_iter().take(level.tiles.len() - TILE_LIMIT) {
+                for key in keys.into_iter().take(level.tiles.len() - tile_limit) {
                     if !seen(key.0, key.1) {
                         level.tiles.remove(&key);
                     }
