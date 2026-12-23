@@ -19,6 +19,9 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // Files opened from Finder are told of while the window library starts: listen first.
+    #[cfg(target_os = "macos")]
+    stubup_appkit::register();
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let viewport = egui::ViewportBuilder::default()
         .with_title("StubUp")
@@ -45,6 +48,8 @@ fn main() -> eframe::Result {
             if !drawings.is_empty() {
                 app.add_files(&drawings);
             }
+            #[cfg(target_os = "macos")]
+            let app = estimate_app::mac::Window::new(app, &cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

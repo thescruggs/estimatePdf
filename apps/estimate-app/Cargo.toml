@@ -20,5 +20,9 @@ png = { workspace = true }
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 rfd = { workspace = true }
 
+# Files opened from Finder, and being asked to quit.
+[target.'cfg(target_os = "macos")'.dependencies]
+stubup-appkit = { workspace = true }
+
 [dev-dependencies]
 egui_kittest = { workspace = true }

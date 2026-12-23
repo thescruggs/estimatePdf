@@ -3,6 +3,8 @@
 //! crate shows pages (rendered by PdfCraft's renderer) and turns clicks into edits of the job.
 
 pub mod ai;
+#[cfg(unix)]
+mod ai_find;
 mod ai_image;
 mod ai_job;
 mod ai_read;
@@ -10,6 +12,8 @@ mod ai_tools;
 mod canvas;
 pub mod files;
 pub mod keys;
+#[cfg(target_os = "macos")]
+pub mod mac;
 mod panels;
 pub mod touch;
 
@@ -3602,6 +3606,11 @@ impl App {
         }
     }
 
+    /// Whether closing now asks about unsaved work first.
+    pub fn asks_to_close(&self) -> bool {
+        self.dirty && !self.allow_close
+    }
+
     fn title(&self) -> String {
         let name = self
             .job_path
@@ -3742,7 +3751,7 @@ impl eframe::App for App {
             self.settings = Some(file);
         }
         // Closing with unsaved work asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
+        if ctx.input(|i| i.viewport().close_requested()) && self.asks_to_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::ConfirmClose);
         }

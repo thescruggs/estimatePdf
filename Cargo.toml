@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 takeoff = { path = "crates/takeoff" }
+stubup-appkit = { path = "crates/stubup-appkit" }
 # PdfCraft's PDF layers, from the local fork (gitProjects/storytold/pdfcraft).
 pdfcraft-cos = { path = "../storytold/pdfcraft/crates/cos" }
 pdfcraft-content = { path = "../storytold/pdfcraft/crates/content" }

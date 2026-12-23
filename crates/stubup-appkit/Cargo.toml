@@ -1,0 +1,16 @@
+[package]
+name = "stubup-appkit"
+description = "What a Mac's own system tells StubUp that the window library does not pass on: files opened from Finder, and being asked to quit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Not the workspace's lints: they forbid `unsafe`, and every word said to the system is
+# `unsafe`. It is kept to this crate and stubup-uikit.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"
