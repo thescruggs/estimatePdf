@@ -1553,3 +1553,101 @@ fn the_takeoff_list_is_filtered_grouped_and_popped_out() {
         "{text}"
     );
 }
+
+/// Toolbars are dragged by their dots to another edge or beside another, put away and
+/// brought back, and locked.
+#[test]
+fn toolbars_are_moved_and_put_away() {
+    use estimate_app::bars::{Bar, Bars, Edge};
+    let dir = std::env::temp_dir().join(format!("takeoff-ui-bars-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("E-101.pdf");
+    std::fs::write(&pdf, drawing()).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(move |cc| {
+            let mut app = App::new();
+            app.set_context(&cc.egui_ctx);
+            app.add_files(&[pdf]);
+            app
+        });
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    let pull = |h: &mut Harness<'static, App>, grip: &str, to: egui::Pos2, name: Option<&str>| {
+        let from = h.get_by_label(grip).rect().center();
+        h.hover_at(from);
+        h.run_steps(1);
+        h.drag_at(from);
+        h.run_steps(1);
+        h.hover_at(from + (to - from) * 0.5);
+        h.run_steps(2);
+        h.hover_at(to);
+        h.run_steps(2);
+        if let Some(name) = name {
+            shot(h, name);
+        }
+        h.drop_at(to);
+        h.run_steps(3);
+    };
+    let sheet = h.state().bar_move.sheet.expect("the sheet is shown");
+
+    // The tools down the left of the sheet.
+    pull(
+        &mut h,
+        "Move the Tools toolbar",
+        sheet.left_center() + egui::vec2(30.0, 0.0),
+        Some("toolbars-moving"),
+    );
+    assert_eq!(h.state().bars.edge(Bar::Tools), Edge::Left);
+    assert_eq!(h.state().bars.rows(Edge::Top).len(), 2);
+    let select = h.get_by_label("Select").rect();
+    let count = h.get_by_label("Add / remove").rect();
+    assert!(count.top() >= select.bottom(), "they run down the side");
+    assert!(h.state().bar_move.sheet.unwrap().left() > sheet.left());
+    h.get_by_label("Add / remove").click();
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Count);
+    shot(&mut h, "toolbars-left");
+
+    // The scale before the File buttons, in their row.
+    let file = h.get_by_label("Move the File toolbar").rect().center();
+    pull(&mut h, "Move the Scale toolbar", file, None);
+    assert_eq!(
+        h.state().bars.rows(Edge::Top),
+        vec![vec![Bar::Scale, Bar::File, Bar::Edit, Bar::View]]
+    );
+    // Along the bottom, above the status line.
+    let bottom = h.state().bar_move.sheet.unwrap().center_bottom() - egui::vec2(0.0, 20.0);
+    pull(&mut h, "Move the Undo and redo toolbar", bottom, None);
+    assert_eq!(h.state().bars.edge(Bar::Edit), Edge::Bottom);
+    h.get_by_label("Undo");
+    shot(&mut h, "toolbars-moved");
+
+    // Put away from the menu on its dots, and brought back in Settings.
+    h.get_by_label("Move the Undo and redo toolbar")
+        .click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Put away").click();
+    h.run_steps(3);
+    assert!(!h.state().bars.shown(Bar::Edit));
+    assert!(h.query_by_label("Undo").is_none());
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    h.get_by_label("Toolbars").click();
+    h.run_steps(5);
+    shot(&mut h, "toolbars-settings");
+    h.get_by_label("Undo and redo").click();
+    h.run_steps(3);
+    assert!(h.state().bars.shown(Bar::Edit));
+    assert!(h.query_all_by_label("Undo").next().is_some());
+
+    // Locked, there is nothing to drag them by.
+    h.get_by_label("Lock toolbars").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Move the Tools toolbar").is_none());
+    h.get_by_label("Usual toolbars").click();
+    h.run_steps(3);
+    assert_eq!(h.state().bars, Bars::default());
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -284,3 +284,6 @@ zerofrom-derive 0.1.8                        Unicode-3.0                        
 zmij 1.0.23                                  MIT                                                  https://github.com/dtolnay/zmij
 zune-core 0.5.4                              MIT OR Apache-2.0 OR Zlib                            https://github.com/etemesi254/zune-image
 zune-jpeg 0.5.15                             MIT OR Apache-2.0 OR Zlib                            https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
+
+Build-time Windows resource tooling (not linked as a Rust runtime library):
+winresource 0.1.31                          MIT                                                  https://github.com/BenjaminRi/winresource

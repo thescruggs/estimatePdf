@@ -1,6 +1,7 @@
 //! Asking for a file: the system's dialogs on a desktop, and the app's own browser over its
 //! one folder where there are none (a tablet).
 
+use crate::theme::ActionUi;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -416,11 +417,17 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                         } else {
                             format!("Add {n}")
                         };
-                        if ui.add_enabled(n > 0, egui::Button::new(label)).clicked() {
+                        if ui
+                            .add_enabled(n > 0, crate::theme::ActionButton::new(label))
+                            .clicked()
+                        {
                             chosen = Some(b.ticked.iter().cloned().collect());
                         }
                         if ui
-                            .add_enabled(!all.is_empty(), egui::Button::new("Tick all"))
+                            .add_enabled(
+                                !all.is_empty(),
+                                crate::theme::ActionButton::new("Tick all"),
+                            )
                             .clicked()
                         {
                             b.ticked.extend(all.iter().cloned());
@@ -433,7 +440,7 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                         let own = matches!(b.ask, Ask::SaveTakeoff(_))
                             && target.as_ref().ok() == app.job_path.as_ref();
                         let label = if exists { "Replace" } else { "Save here" };
-                        if ui.button(label).clicked() {
+                        if ui.action_button(label).clicked() {
                             match target {
                                 // What is there is written over on the second asking,
                                 // unless it is the takeoff's own file being saved again.
@@ -453,7 +460,7 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                     Kind::Folder => {
-                        if ui.button("Export here").clicked() {
+                        if ui.action_button("Export here").clicked() {
                             match named(&b.dir, &b.name, None) {
                                 Ok(path) if path.is_file() => {
                                     b.problem = Some("There is a file of that name.".into());
@@ -477,7 +484,7 @@ pub fn browser(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.action_button("Cancel").clicked() {
                     keep = false;
                 }
             });

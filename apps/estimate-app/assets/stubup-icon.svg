@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <title>StubUp application icon</title>
+  <rect width="256" height="256" rx="52" fill="#090b0f"/>
+  <path d="M48 184H104C144 184 176 152 176 112V56" stroke="#009fff" stroke-width="32" stroke-linecap="butt"/>
+  <ellipse cx="176" cy="56" rx="16" ry="6" fill="#3db4ff"/>
+  <ellipse cx="176" cy="56" rx="10" ry="3" fill="#090b0f"/>
+  <path d="M44 218H212" stroke="#808a99" stroke-width="4" stroke-linecap="round"/>
+</svg>

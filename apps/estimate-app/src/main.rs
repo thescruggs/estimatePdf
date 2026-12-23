@@ -22,6 +22,7 @@ fn main() -> eframe::Result {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let viewport = egui::ViewportBuilder::default()
         .with_title("StubUp")
+        .with_icon(estimate_app::theme::app_icon())
         .with_inner_size([1500.0, 950.0])
         .with_min_inner_size([900.0, 600.0]);
     let options = eframe::NativeOptions {

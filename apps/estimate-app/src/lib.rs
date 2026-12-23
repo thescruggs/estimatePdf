@@ -7,10 +7,12 @@ mod ai_image;
 mod ai_job;
 mod ai_read;
 mod ai_tools;
+pub mod bars;
 mod canvas;
 pub mod files;
 pub mod keys;
 mod panels;
+pub mod theme;
 pub mod touch;
 
 use std::{
@@ -706,6 +708,8 @@ pub const DARK_KEY: &str = "dark-sheet";
 pub const KEYS_KEY: &str = "keys";
 /// The name the choice of who draws (pencil or fingers) is remembered under.
 pub const PENCIL_KEY: &str = "pencil";
+/// The name the toolbars' places are remembered under.
+pub const BARS_KEY: &str = "toolbars";
 
 pub struct App {
     pub job: Job,
@@ -770,6 +774,9 @@ pub struct App {
     pub dark: bool,
     /// The keys chosen for what can be done from the keyboard.
     pub keys: keys::Keys,
+    /// Where the toolbars are, and the one being dragged to a new place.
+    pub bars: bars::Bars,
+    pub bar_move: bars::Moving,
     /// The settings window is open.
     pub settings_open: bool,
     /// The key being chosen in it: the action, and which of its two keys.
@@ -1065,6 +1072,8 @@ impl App {
             rename: None,
             dark: false,
             keys: keys::Keys::default(),
+            bars: bars::Bars::default(),
+            bar_move: bars::Moving::default(),
             settings_open: false,
             choosing: None,
             keys_note: String::new(),
@@ -1130,10 +1139,16 @@ impl App {
         if let Some(mode) = storage.get_string(PENCIL_KEY) {
             self.touch.mode = touch::PencilMode::from_text(&mode);
         }
+        if let Some(bars) = storage.get_string(BARS_KEY) {
+            self.bars = bars::Bars::from_text(&bars);
+        }
     }
 
     pub fn set_context(&mut self, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
+        if !self.platform.touch {
+            theme::install(ctx);
+        }
         // Small text carries the caveats (what a dialog does, the privacy note, a sheet's
         // scale), so it is kept readable rather than egui's 9 point default.
         let touch = self.platform.touch;
@@ -3548,6 +3563,7 @@ impl eframe::App for App {
         storage.set_string(DARK_KEY, self.dark.to_string());
         storage.set_string(KEYS_KEY, self.keys.to_text());
         storage.set_string(PENCIL_KEY, self.touch.mode.to_text().to_string());
+        storage.set_string(BARS_KEY, self.bars.to_text());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3562,16 +3578,25 @@ impl eframe::App for App {
             self.narrow = narrow;
         }
         panels::shortcuts(self, ui);
-        panels::top(self, ui);
+        // The toolbars: along the top and bottom from side to side, and at the sides next
+        // to the sheet, inside the lists.
+        panels::dock(self, ui, bars::Edge::Top);
         panels::status(self, ui);
+        panels::dock(self, ui, bars::Edge::Bottom);
         panels::sheets(self, ui);
         ai::panel(self, ui);
         panels::items(self, ui);
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE.fill(egui::Color32::from_gray(if self.dark { 44 } else { 70 })),
-            )
+        panels::dock(self, ui, bars::Edge::Left);
+        panels::dock(self, ui, bars::Edge::Right);
+        let sheet = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(if theme::desktop(ui.ctx()) {
+                theme::BACKGROUND
+            } else {
+                egui::Color32::from_gray(if self.dark { 44 } else { 70 })
+            }))
             .show(ui, |ui| canvas::show(self, ui));
+        self.bar_move.sheet = Some(sheet.response.rect);
+        panels::moving_bar(self, ui);
         panels::dialogs(self, ui);
         panels::settings(self, ui);
         files::browser(self, ui);

@@ -22,3 +22,6 @@ rfd = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = { workspace = true }
+
+[build-dependencies]
+winresource = { version = "0.1.31", default-features = false }
