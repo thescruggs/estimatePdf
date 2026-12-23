@@ -1,0 +1,20 @@
+[package]
+name = "stubup-uikit"
+description = "What an iPad's or iPhone's own system offers StubUp: its file picker, its sharing sheet, the pencil's tap, files sent by other apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Not the workspace's lints: they forbid `unsafe`, and every word said to the system is
+# `unsafe`. It is kept to this crate.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+estimate-app = { path = "../../apps/estimate-app" }
+egui = { workspace = true }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+block2 = "0.6"
+raw-window-handle = "0.6"

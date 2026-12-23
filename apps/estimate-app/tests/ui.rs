@@ -769,7 +769,13 @@ fn keys_are_chosen_in_settings() {
         physical_key: Some(egui::Key::ControlLeft),
     });
     h.run_steps(2);
-    assert_eq!(h.state().keys.label(Action::Magnify), "Ctrl");
+    // Ctrl and Cmd are one key to the app, written as Cmd on a Mac.
+    let ctrl = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
+    assert_eq!(h.state().keys.label(Action::Magnify), ctrl);
     assert_eq!(h.state().keys.label(Action::Square), "Shift");
     h.state_mut().settings_open = false;
     let at = screen(&h, [256.0, 76.0]);

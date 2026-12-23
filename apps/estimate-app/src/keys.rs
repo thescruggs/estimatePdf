@@ -135,6 +135,18 @@ pub fn is_modifier(key: Key) -> bool {
     )
 }
 
+/// What the modifier keys are called on this system.
+const COMMAND_NAME: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+const ALT_NAME: &str = if cfg!(target_os = "macos") {
+    "Option"
+} else {
+    "Alt"
+};
+
 /// A key with the modifiers held with it. For something that lasts while held, either one
 /// modifier with no key, or a key with no modifiers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -184,12 +196,7 @@ impl Chord {
 
     /// As shown: `Ctrl+Shift+Z`, `Shift`, `Space`.
     pub fn text(&self) -> String {
-        let command = if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl"
-        };
-        self.written(command, |key| match key {
+        self.written(COMMAND_NAME, ALT_NAME, |key| match key {
             Key::Plus => "+",
             Key::Equals => "=",
             Key::Minus => "-",
@@ -199,7 +206,7 @@ impl Chord {
         })
     }
 
-    fn written(&self, command: &str, name: impl Fn(Key) -> &'static str) -> String {
+    fn written(&self, command: &str, alt: &str, name: impl Fn(Key) -> &'static str) -> String {
         let mut parts: Vec<&str> = Vec::new();
         if self.command {
             parts.push(command);
@@ -208,7 +215,7 @@ impl Chord {
             parts.push("Shift");
         }
         if self.alt {
-            parts.push("Alt");
+            parts.push(alt);
         }
         if let Some(key) = self.key {
             parts.push(name(key));
@@ -330,7 +337,9 @@ impl Keys {
         if let Some(chord) = chord {
             if !chord.fits(action) {
                 return Err(if action.held() {
-                    "Hold Shift, Ctrl or Alt for this, or a key on its own.".into()
+                    format!(
+                        "Hold Shift, {COMMAND_NAME} or {ALT_NAME} for this, or a key on its own."
+                    )
                 } else {
                     "Esc, Enter, Backspace, Delete and Tab keep their own jobs.".into()
                 });
@@ -469,7 +478,7 @@ impl Keys {
                 .map(|c| {
                     c.map_or("-".into(), |c| {
                         // The names of the keys, not their symbols: a symbol can be a `+` or a `,`.
-                        c.written("Ctrl", |key| key.name())
+                        c.written("Ctrl", "Alt", |key| key.name())
                     })
                 })
                 .collect();
@@ -537,6 +546,10 @@ pub fn choose(ui: &mut egui::Ui, action: Action) -> Option<Chosen> {
                     Some(Chosen::Chord(Chord::SHIFT))
                 }
                 Key::ControlLeft | Key::ControlRight if action.held() => {
+                    Some(Chosen::Chord(Chord::COMMAND))
+                }
+                // Cmd is the key it is written as on a Mac.
+                Key::SuperLeft | Key::SuperRight if cfg!(target_os = "macos") && action.held() => {
                     Some(Chosen::Chord(Chord::COMMAND))
                 }
                 Key::AltLeft | Key::AltRight if action.held() => Some(Chosen::Chord(Chord::ALT)),

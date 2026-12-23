@@ -81,6 +81,25 @@ To check a download, compare it with `SHA256SUMS` from the same release:
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
+### macOS (11 Big Sur or later, Apple silicon and Intel)
+
+1. Download `StubUp-0.1.0-alpha.14-macos-universal.dmg`.
+2. Open it and drag **StubUp** onto **Applications**.
+3. Open StubUp from Applications.
+
+If the build is not notarized by Apple, the first run is refused ("Apple could not verify…", or
+"from an unidentified developer"). On macOS 14 and earlier, right-click StubUp, choose **Open**,
+then **Open** again. On macOS 15 and later, try to open it once, then choose **Open Anyway** in
+**System Settings → Privacy & Security**. This is needed only once.
+
+The command-line tool is inside the app:
+
+```sh
+/Applications/StubUp.app/Contents/MacOS/estimate --help
+```
+
+To check the download on a Mac: `shasum -a 256 -c SHA256SUMS --ignore-missing`.
+
 ## Usage
 
 ### 1. Open the drawings
@@ -498,9 +517,10 @@ throw the points away: finish with Enter or cancel with Esc first.
 
 An iPad version is being built as a separate app, `stubup-ipad`: touch and Apple Pencil, a
 magnifier under a resting touch, files in the app's own folder, and the takeoff saved by
-itself. It is written and tested on Linux and type-checks for the iPad, but has not yet been
-built or run on one. What it does, how to try it in a desktop window, and how to build it on
-a Mac are in [apps/stubup-ipad/README.md](apps/stubup-ipad/README.md).
+itself. It is built and signed by the "iPad build" workflow, runs in the Simulator there, and
+goes to TestFlight. What only a real device shows is still to be checked. What it does, how to
+try it in a desktop window, and how to build it on a Mac are in
+[apps/stubup-ipad/README.md](apps/stubup-ipad/README.md).
 
 ## Command line
 
@@ -567,7 +587,17 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 # Linux, built in Debian 12 so the binary runs on older distributions (run from takeoff-src/)
 docker run --rm -v "$PWD":/w -w /w/estimatePdf rust:bookworm cargo build --release --locked
+
+# macOS, on a Mac (Command Line Tools are enough): target/mac/StubUp-<version>-macos-universal.dmg
+apps/estimate-app/macos/build.sh
 ```
+
+The Mac script signs for the Mac it runs on only, unless `STUBUP_IDENTITY` names a "Developer ID
+Application" certificate; it also has Apple notarize the build when `STUBUP_NOTARY_PROFILE`, or
+`STUBUP_ASC_KEY`, `STUBUP_ASC_KEY_ID` and `STUBUP_ASC_ISSUER`, are set (see the top of the
+script). The "Mac build" workflow (`.github/workflows/mac.yml`, started by hand) does the same.
+Its `.dmg` holds the app, both programs and the licence files, and `target/mac/SHA256SUMS` has its
+checksum line for the release's `SHA256SUMS`.
 
 An archive holds the two programs, a quick-start text, and a `licenses` folder: this
 repository's `licenses/` plus `LICENSE-MIT` and `LICENSE-APACHE`. When dependencies change,
@@ -580,7 +610,7 @@ bring `licenses/THIRD-PARTY-CRATES.txt` and the notice up to date before packagi
 | `crates/takeoff` | The engine. No UI. Page → styled segments and text, symbol matching, run lengths, scales, zones, revision compare, PDF markup, SVG overlay. |
 | `apps/estimate-app` | `estimate-app`, the takeoff viewer: count, correct by hand, set scales, measure. `src/ai.rs` serves the takeoff to Claude Code as MCP tools; `src/ai_tools.rs`, `src/ai_read.rs` and `src/ai_job.rs` are the tools. |
 | `apps/estimate-cli` | `estimate`, a command line over the engine, for testing on real drawings. |
-| `apps/stubup-ipad` | StubUp for iPad: the same window set up for touch and Apple Pencil, with its files in its own folder. Not yet built on a Mac; see its [README](apps/stubup-ipad/README.md). |
+| `apps/stubup-ipad` | StubUp for iPad: the same window set up for touch and Apple Pencil, with its files in its own folder. It runs in the Simulator and goes to TestFlight; see its [README](apps/stubup-ipad/README.md). |
 | `plugin/` | The Claude Code plugin: skills for takeoffs and estimates. `.claude-plugin/marketplace.json` lets Claude Code install it from this repository. |
 | `samples/` | Drawings to test with. Git-ignored: work sets are confidential and web samples aren't ours to redistribute. |
 

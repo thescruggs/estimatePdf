@@ -1,0 +1,93 @@
+# Builds StubUp for the Mac on a Mac runner. Started by hand only (Actions ▸ Mac build ▸ Run
+# workflow): nothing here runs on a push.
+#
+# NOT YET RUN: the script has been run on a Mac, this workflow and the signed build have not.
+name: Mac build
+
+on:
+  workflow_dispatch:
+    inputs:
+      pdfcraft_ref:
+        description: Branch or commit of thescruggs/pdfcraft to build against
+        default: fix/to-unicode-unspaced-hex
+      sign:
+        description: "Sign with a Developer ID and notarize (needs the MAC_ and ASC_ secrets). Off: signed ad-hoc"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      # The workspace depends on the PdfCraft fork by path: ../storytold/pdfcraft.
+      - uses: actions/checkout@v4
+        with:
+          path: estimatePdf
+      - uses: actions/checkout@v4
+        with:
+          repository: thescruggs/pdfcraft
+          ref: ${{ inputs.pdfcraft_ref }}
+          path: storytold/pdfcraft
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default stable
+      - name: Tests
+        working-directory: estimatePdf
+        run: cargo test --locked -p takeoff
+      - name: App and .dmg, ad-hoc signed
+        if: ${{ !inputs.sign }}
+        working-directory: estimatePdf
+        env:
+          STUBUP_BUILD: ${{ github.run_number }}
+        run: apps/estimate-app/macos/build.sh
+      - name: Signing files
+        if: inputs.sign
+        env:
+          CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.MAC_IDENTITY }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          # Without the identity the script would sign ad-hoc and say nothing went wrong.
+          test -n "$CERTIFICATE_P12" && test -n "$IDENTITY" && test -n "$ASC_KEY_P8" || {
+            echo "Set the MAC_CERTIFICATE_P12, MAC_CERTIFICATE_PASSWORD, MAC_IDENTITY, ASC_KEY_P8, ASC_KEY_ID and ASC_ISSUER_ID secrets" >&2
+            exit 1
+          }
+          # A keychain of this run's own, holding the Developer ID certificate.
+          security create-keychain -p ci "$RUNNER_TEMP/ci.keychain"
+          security set-keychain-settings -lut 3600 "$RUNNER_TEMP/ci.keychain"
+          security unlock-keychain -p ci "$RUNNER_TEMP/ci.keychain"
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERTIFICATE_PASSWORD" -A \
+            -t cert -f pkcs12 -k "$RUNNER_TEMP/ci.keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k ci "$RUNNER_TEMP/ci.keychain"
+          security list-keychain -d user -s "$RUNNER_TEMP/ci.keychain"
+          # The .p12 holds the certificate and its key only: Apple's certificate between it
+          # and the root is fetched, so the signature's chain can be built.
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$RUNNER_TEMP/ci.keychain"
+          echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/asc.p8"
+          rm -f "$RUNNER_TEMP/cert.p12"
+      - name: App and .dmg, signed and notarized
+        if: inputs.sign
+        working-directory: estimatePdf
+        env:
+          STUBUP_IDENTITY: ${{ secrets.MAC_IDENTITY }}
+          STUBUP_ASC_KEY: ${{ runner.temp }}/asc.p8
+          STUBUP_ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          STUBUP_ASC_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          STUBUP_BUILD: ${{ github.run_number }}
+        run: apps/estimate-app/macos/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stubup-mac
+          path: |
+            estimatePdf/target/mac/*.dmg
+            estimatePdf/target/mac/SHA256SUMS
+          if-no-files-found: error

@@ -14,3 +14,7 @@ egui = { workspace = true }
 eframe = { workspace = true }
 # The window library reports why it could not start through `log`, and nowhere else.
 log = "0.4"
+
+# The system's own file picker and sharing sheet, the pencil's tap, files from other apps.
+[target.'cfg(target_os = "ios")'.dependencies]
+stubup-uikit = { path = "../../crates/stubup-uikit" }

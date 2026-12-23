@@ -19,6 +19,9 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // Files opened from Finder are told of while the window library starts: listen first.
+    #[cfg(target_os = "macos")]
+    stubup_appkit::register();
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let viewport = egui::ViewportBuilder::default()
         .with_title("StubUp")
@@ -38,16 +41,16 @@ fn main() -> eframe::Result {
             // Claude Code sessions on this computer can find this window from now on.
             app.ai.announce(Some(cc.egui_ctx.clone()));
             app.restore(cc.storage);
-            let (jobs, drawings): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|p| {
-                p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            });
+            let (jobs, drawings): (Vec<PathBuf>, Vec<PathBuf>) =
+                args.into_iter().partition(|p| estimate_app::is_takeoff(p));
             if let Some(job) = jobs.first() {
                 app.open_job(job);
             }
             if !drawings.is_empty() {
                 app.add_files(&drawings);
             }
+            #[cfg(target_os = "macos")]
+            let app = estimate_app::mac::Window::new(app, &cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

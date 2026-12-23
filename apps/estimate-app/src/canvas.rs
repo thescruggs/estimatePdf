@@ -418,16 +418,40 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     app.view.rect = rect;
     app.view.pressed = resp.is_pointer_button_down_on();
     let Some(sheet) = app.current else {
-        message(
-            &painter,
-            rect,
-            if app.platform.folder.is_some() {
-                "Put PDF drawings in the StubUp folder in the Files app, then choose \
-                 File, Add drawings…"
+        if app.platform.touch {
+            // Nothing to look at yet: the one thing to do is offered where the sheet will be.
+            let button = egui::Rect::from_center_size(rect.center(), vec2(240.0, 56.0));
+            let label = egui::RichText::new("Add PDF drawings").size(20.0);
+            if ui.put(button, egui::Button::new(label)).clicked() {
+                crate::files::ask(app, crate::files::Ask::AddDrawings);
+            }
+            // Under it, where drawings come from: on as many lines as the screen needs.
+            let from = if app.system.is_some() {
+                "From iCloud Drive, this device or another app. Takeoffs has the ones you \
+                 have started."
             } else {
-                "Add drawings to start (Add drawings…, or drop PDFs here)."
-            },
-        );
+                "From the app's folder. Takeoffs has the ones you have started."
+            };
+            let mut job = egui::text::LayoutJob::simple(
+                from.to_string(),
+                FontId::proportional(14.0),
+                Color32::from_gray(200),
+                (rect.width() - 32.0).max(120.0),
+            );
+            job.halign = egui::Align::Center;
+            let galley = painter.layout_job(job);
+            painter.galley(
+                button.center_bottom() + vec2(0.0, 14.0),
+                galley,
+                Color32::from_gray(200),
+            );
+        } else {
+            message(
+                &painter,
+                rect,
+                "Add drawings to start (Add drawings…, or drop PDFs here).",
+            );
+        }
         return;
     };
     if let Some(e) = app.page_errors.get(&sheet) {
@@ -506,8 +530,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.view.offset += moved;
         app.view.zoom_about(centre, spread);
     }
+    // A finger that is not the tool, tapped twice: the whole sheet, or from the whole sheet
+    // a closer look at where it tapped. As in the system's own viewers.
+    if let Some(at) = touch.double_tap
+        && (touch.finger_pan || app.tool == Tool::Select)
+    {
+        let whole = (rect.width() / size.x).min(rect.height() / size.y) * 0.96;
+        if (app.view.zoom / whole - 1.0).abs() < 0.02 {
+            app.view.zoom_about(at, 2.5);
+        } else {
+            app.view.fit();
+        }
+    }
     let lens = app.view.lens;
-    if hovered && touch.two.is_none() {
+    // Fingers together are a gesture of their own, not a wheel turned: two have moved the
+    // sheet already, and three are a swipe.
+    if hovered && touch.two.is_none() && !touch.gesture {
         // Shift turns the wheel sideways, so with the magnifier up either way counts.
         let (scroll, pinch, pos) = ui.input(|i| {
             let d = i.smooth_scroll_delta;
