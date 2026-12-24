@@ -1,6 +1,6 @@
 //! The chrome around the sheet: toolbar, sheet list, the takeoff list and its details, dialogs.
 
-use crate::theme::ActionUi;
+use crate::theme::{ActionUi, Icon, TouchButton};
 use std::path::PathBuf;
 
 use egui::{Align, Align2, Color32, Key, Layout, Modifiers, RichText};
@@ -146,15 +146,26 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
 fn touch_bar(app: &mut App, ui: &mut egui::Ui) {
     if matches!(app.tool, Tool::Measure | Tool::Calibrate) {
         if app.tool == Tool::Measure {
-            ui.toggle_value(&mut app.sticky_square, "Square")
-                .on_hover_text("Keep measured lines straight across or straight up");
+            // Not "Square": that is a shape, and its button can be in the same row.
+            if ui
+                .add(TouchButton::new(Icon::Straight, "Straight").selected(app.sticky_square))
+                .on_hover_text("Keep measured lines straight across or straight up")
+                .clicked()
+            {
+                app.sticky_square = !app.sticky_square;
+            }
         }
-        ui.toggle_value(&mut app.sticky_no_snap, "No snap")
-            .on_hover_text("Place points exactly where touched, not on the nearest line end");
+        if ui
+            .add(TouchButton::new(Icon::NoSnap, "No snap").selected(app.sticky_no_snap))
+            .on_hover_text("Place points exactly where touched, not on the nearest line end")
+            .clicked()
+        {
+            app.sticky_no_snap = !app.sticky_no_snap;
+        }
     }
     if (app.selected.is_some() || app.selected_region.is_some())
         && ui
-            .action_button("Delete")
+            .add(TouchButton::new(Icon::Trash, "Delete"))
             .on_hover_text("Remove the selected measurement or region")
             .clicked()
     {
@@ -529,14 +540,14 @@ fn touch_panel(app: &mut App, ui: &mut egui::Ui) {
 /// Files, undoing, the view and the lists.
 fn actions_row(app: &mut App, ui: &mut egui::Ui) {
     if ui
-        .button("Add drawings")
+        .add(TouchButton::new(Icon::AddDrawing, "Add drawings"))
         .on_hover_text("Choose PDF drawings to take off")
         .clicked()
     {
         files::ask(app, Ask::AddDrawings);
     }
     if ui
-        .button("Takeoffs")
+        .add(TouchButton::new(Icon::Folder, "Takeoffs"))
         .on_hover_text("Open another takeoff, or start a new one")
         .clicked()
     {
@@ -545,7 +556,7 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
     let share = ui
         .add_enabled(
             !app.job.sheets.is_empty(),
-            egui::Button::selectable(app.share_open, "Share"),
+            TouchButton::new(Icon::Share, "Share").selected(app.share_open),
         )
         .on_hover_text("Send the quantities or the marked-up drawings somewhere");
     if share.clicked() {
@@ -554,20 +565,20 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.separator();
     if ui
-        .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+        .add_enabled(app.can_undo(), TouchButton::new(Icon::Undo, "Undo"))
         .clicked()
     {
         app.undo();
     }
     if ui
-        .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+        .add_enabled(app.can_redo(), TouchButton::new(Icon::Redo, "Redo"))
         .clicked()
     {
         app.redo();
     }
     ui.separator();
     if ui
-        .button("Fit")
+        .add(TouchButton::new(Icon::Fit, "Fit"))
         .on_hover_text("Show the whole sheet")
         .clicked()
     {
@@ -576,10 +587,20 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
     scale_button(app, ui);
     ui.separator();
     let (sheets, list) = (app.show_sheets, app.show_list);
-    ui.toggle_value(&mut app.show_sheets, "Sheets")
-        .on_hover_text("Show or put away the list of sheets");
-    ui.toggle_value(&mut app.show_list, "List")
-        .on_hover_text("Show or put away the takeoff list");
+    if ui
+        .add(TouchButton::new(Icon::Sheets, "Sheets").selected(app.show_sheets))
+        .on_hover_text("Show or put away the list of sheets")
+        .clicked()
+    {
+        app.show_sheets = !app.show_sheets;
+    }
+    if ui
+        .add(TouchButton::new(Icon::List, "List").selected(app.show_list))
+        .on_hover_text("Show or put away the takeoff list")
+        .clicked()
+    {
+        app.show_list = !app.show_list;
+    }
     // Where the screen is narrow there is room for one of them, over the sheet.
     if app.compact {
         if app.show_sheets && !sheets {
@@ -588,7 +609,10 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
             app.show_sheets = false;
         }
     }
-    if ui.selectable_label(app.settings_open, "Settings").clicked() {
+    if ui
+        .add(TouchButton::new(Icon::Settings, "Settings").selected(app.settings_open))
+        .clicked()
+    {
         app.settings_open = !app.settings_open;
     }
     if app.revised() {
@@ -606,24 +630,40 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
 fn tools_row(app: &mut App, ui: &mut egui::Ui) {
     let shape = app.mode.shape().unwrap_or(ShapeKind::Polygon);
     let measures = [
-        ("Line", Mode::Line),
-        ("Area", Mode::Area(shape)),
-        ("Volume", Mode::Volume(shape)),
-        ("Cut-out", Mode::Cutout(shape)),
+        ("Line", Icon::Measure, Mode::Line),
+        ("Area", Icon::Area, Mode::Area(shape)),
+        ("Volume", Icon::Volume, Mode::Volume(shape)),
+        ("Cut-out", Icon::Cutout, Mode::Cutout(shape)),
     ];
     for tool in Tool::ALL {
         if tool == Tool::Measure {
-            for (label, mode) in measures {
+            for (label, icon, mode) in measures {
                 let on = app.tool == Tool::Measure
                     && std::mem::discriminant(&app.mode) == std::mem::discriminant(&mode);
-                if ui.selectable_label(on, label).clicked() && !on && app.may_switch() {
+                if ui.add(TouchButton::new(icon, label).selected(on)).clicked()
+                    && !on
+                    && app.may_switch()
+                {
                     app.set_mode(mode);
                 }
             }
             continue;
         }
         let on = app.tool == tool;
-        if ui.selectable_label(on, tool.label()).clicked() && app.may_switch() {
+        let icon = match tool {
+            Tool::Select => Icon::Select,
+            Tool::Symbol => Icon::Symbol,
+            Tool::Count => Icon::Count,
+            Tool::Measure => Icon::Measure,
+            Tool::Trace => Icon::Trace,
+            Tool::Calibrate => Icon::Calibrate,
+            Tool::Region => Icon::Region,
+        };
+        if ui
+            .add(TouchButton::new(icon, tool.label()).selected(on))
+            .clicked()
+            && app.may_switch()
+        {
             if tool == Tool::Region {
                 app.set_region(app.region);
             } else {
@@ -653,8 +693,13 @@ fn context_row(app: &mut App, ui: &mut egui::Ui) {
     if shaped {
         let now = app.mode.shape();
         for shape in ShapeKind::ALL {
+            let icon = match shape {
+                ShapeKind::Polygon => Icon::Area,
+                ShapeKind::Circle => Icon::Circle,
+                ShapeKind::Rectangle | ShapeKind::Square => Icon::Rectangle,
+            };
             if ui
-                .selectable_label(now == Some(shape), shape.label())
+                .add(TouchButton::new(icon, shape.label()).selected(now == Some(shape)))
                 .clicked()
                 && now != Some(shape)
                 && app.may_switch()
@@ -671,7 +716,16 @@ fn context_row(app: &mut App, ui: &mut egui::Ui) {
     if app.tool == Tool::Region {
         for region in RegionDraw::ALL {
             let label = region.label().trim_end_matches('…');
-            if ui.selectable_label(app.region == region, label).clicked() && app.may_switch() {
+            let icon = match region {
+                RegionDraw::Zone => Icon::Region,
+                RegionDraw::Exclude => Icon::Exclude,
+                RegionDraw::Only => Icon::Only,
+            };
+            if ui
+                .add(TouchButton::new(icon, label).selected(app.region == region))
+                .clicked()
+                && app.may_switch()
+            {
                 app.set_region(region);
             }
         }
@@ -679,7 +733,7 @@ fn context_row(app: &mut App, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
                 !app.overlapping(),
-                egui::Button::new("Find what is drawn twice"),
+                TouchButton::new(Icon::Copy, "Find what is drawn twice"),
             )
             .clicked()
         {
@@ -689,15 +743,18 @@ fn context_row(app: &mut App, ui: &mut egui::Ui) {
     if drawing {
         let needed = if app.mode.polygon() { 3 } else { 2 };
         if ui
-            .add_enabled(app.measure.len() >= needed, egui::Button::new("Finish"))
+            .add_enabled(
+                app.measure.len() >= needed,
+                TouchButton::new(Icon::Check, "Finish"),
+            )
             .clicked()
         {
             app.finish_measure();
         }
-        if ui.button("Cancel").clicked() {
+        if ui.add(TouchButton::new(Icon::Close, "Cancel")).clicked() {
             app.measure.clear();
         }
-        if ui.button("Undo point").clicked() {
+        if ui.add(TouchButton::new(Icon::Undo, "Undo point")).clicked() {
             app.measure.pop();
         }
     }
@@ -719,11 +776,15 @@ fn scale_button(app: &mut App, ui: &mut egui::Ui) {
         .and_then(|s| s.scale.as_ref())
         .map(|s| s.label());
     let text = match &label {
-        Some(l) => RichText::new(format!("Scale {l}")),
-        None => RichText::new("No scale").color(Color32::from_rgb(200, 120, 0)),
+        Some(l) => format!("Scale {l}"),
+        None => "No scale".to_string(),
     };
     if ui
-        .add(egui::Button::selectable(app.scale_open, text))
+        .add(
+            TouchButton::new(Icon::Calibrate, text)
+                .selected(app.scale_open)
+                .warn(label.is_none()),
+        )
         .on_hover_text("Set this sheet's scale, and the unit quantities are reported in")
         .clicked()
     {

@@ -1,5 +1,6 @@
-//! Desktop Signal theme and resolution-independent outline action icons.
-//! Tablet contexts keep their existing text controls until the iPad design pass.
+//! The Signal theme and resolution-independent outline action icons.
+//! With a pointer a button is its icon, named when the pointer rests on it. Where the screen
+//! is touched there is no resting, so a toolbar's button is its icon over its name.
 use egui::{Color32, InnerResponse, Response, Stroke, Ui, Widget};
 
 pub const ACCENT: Color32 = Color32::from_rgb(0, 159, 255);
@@ -20,6 +21,26 @@ pub fn desktop(ctx: &egui::Context) -> bool {
 pub fn install(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("stubup-desktop-theme"), true));
     ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals(visuals());
+    ctx.all_styles_mut(|s| {
+        s.spacing.interact_size = egui::vec2(30.0, 30.0);
+        s.spacing.button_padding = egui::vec2(7.0, 6.0);
+        s.spacing.item_spacing = egui::vec2(7.0, 6.0);
+        s.interaction.tooltip_delay = 0.25;
+    });
+}
+
+/// The same colours where the screen is touched. Sizes are left alone: they are a
+/// fingertip's. A button that is only words is filled, so it is seen to be one.
+pub fn install_touch(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut v = visuals();
+    v.widgets.inactive.weak_bg_fill = INPUT;
+    v.widgets.hovered.weak_bg_fill = INPUT;
+    ctx.set_visuals(v);
+}
+
+fn visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::from_rgb(14, 17, 23);
     v.window_fill = Color32::from_rgb(15, 18, 24);
@@ -58,17 +79,11 @@ pub fn install(ctx: &egui::Context) {
     v.widgets.active.weak_bg_fill = SELECTED;
     v.widgets.active.fg_stroke.color = ACCENT;
     v.widgets.open = v.widgets.active;
-    ctx.set_visuals(v);
-    ctx.all_styles_mut(|s| {
-        s.spacing.interact_size = egui::vec2(30.0, 30.0);
-        s.spacing.button_padding = egui::vec2(7.0, 6.0);
-        s.spacing.item_spacing = egui::vec2(7.0, 6.0);
-        s.interaction.tooltip_delay = 0.25;
-    });
+    v
 }
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub enum Icon {
     AddDrawing,
     Folder,
     Save,
@@ -114,6 +129,13 @@ enum Icon {
     Skip,
     Moon,
     Reset,
+    Share,
+    Sheets,
+    List,
+    Straight,
+    NoSnap,
+    Exclude,
+    Only,
 }
 
 fn icon(label: &str) -> Icon {
@@ -189,21 +211,26 @@ fn icon(label: &str) -> Icon {
     }
 }
 
-/// All shapes use the same 24-unit grid and 1.7-unit stroke, without font glyphs.
-fn paint(ui: &Ui, response: &Response, label: &str, selected: bool, menu: bool) {
-    let mut color = if selected {
+/// The colour of a button's icon, with a pointer.
+fn tint(response: &Response, selected: bool) -> Color32 {
+    let color = if selected {
         ACCENT
     } else if response.hovered() || response.has_focus() {
         TEXT
     } else {
         MUTED
     };
-    if !response.enabled() {
-        color = color.gamma_multiply(0.38);
+    if response.enabled() {
+        color
+    } else {
+        color.gamma_multiply(0.38)
     }
-    let rect = egui::Rect::from_center_size(response.rect.center(), egui::vec2(20.0, 20.0));
+}
+
+/// All shapes use the same 24-unit grid and 1.7-unit stroke, without font glyphs.
+fn paint(ui: &Ui, rect: egui::Rect, icon: Icon, color: Color32) {
     let p = |x: f32, y: f32| rect.min + egui::vec2(x, y) * (rect.width() / 24.0);
-    let stroke = Stroke::new(1.45, color);
+    let stroke = Stroke::new(1.45 * (rect.width() / 20.0).max(1.0), color);
     let path = |points: &[(f32, f32)]| {
         ui.painter().add(egui::Shape::line(
             points.iter().map(|&(x, y)| p(x, y)).collect(),
@@ -217,7 +244,7 @@ fn paint(ui: &Ui, response: &Response, label: &str, selected: bool, menu: bool) 
     let box_at = |x: f32, y: f32, w: f32, h: f32| {
         path(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]);
     };
-    match icon(label) {
+    match icon {
         Icon::AddDrawing => {
             box_at(4., 3., 12., 17.);
             path(&[(13., 15.), (21., 15.)]);
@@ -246,7 +273,7 @@ fn paint(ui: &Ui, response: &Response, label: &str, selected: bool, menu: bool) 
             ]);
             box_at(7., 3., 9., 6.);
             box_at(7., 14., 10., 7.);
-            if matches!(icon(label), Icon::SaveAs) {
+            if matches!(icon, Icon::SaveAs) {
                 path(&[(16., 12.), (22., 12.)]);
                 path(&[(19., 9.), (19., 15.)]);
             }
@@ -465,7 +492,7 @@ fn paint(ui: &Ui, response: &Response, label: &str, selected: bool, menu: bool) 
                 (2., 12.),
             ]);
             circle(12., 12., 3.);
-            if matches!(icon(label), Icon::EyeOff) {
+            if matches!(icon, Icon::EyeOff) {
                 path(&[(3., 3.), (21., 21.)]);
             }
         }
@@ -518,14 +545,125 @@ fn paint(ui: &Ui, response: &Response, label: &str, selected: bool, menu: bool) 
             ]);
             path(&[(3., 3.), (3., 10.), (10., 10.)]);
         }
+        Icon::Share => {
+            path(&[(5., 11.), (5., 21.), (19., 21.), (19., 11.)]);
+            path(&[(12., 15.), (12., 2.)]);
+            path(&[(8., 6.), (12., 2.), (16., 6.)]);
+        }
+        Icon::Sheets => {
+            box_at(3., 7., 13., 14.);
+            path(&[(7., 7.), (7., 3.), (21., 3.), (21., 17.), (16., 17.)]);
+        }
+        Icon::List => {
+            for y in [6., 12., 18.] {
+                circle(4., y, 1.2);
+                path(&[(9., y), (21., y)]);
+            }
+        }
+        Icon::Straight => {
+            path(&[(4., 3.), (4., 20.), (21., 20.)]);
+            path(&[(4., 14.), (10., 14.), (10., 20.)]);
+        }
+        Icon::NoSnap => {
+            circle(12., 12., 3.);
+            for (x, y) in [(12., 2.), (22., 12.), (12., 22.), (2., 12.)] {
+                path(&[(x, y), (12. + (x - 12.) * 0.6, 12. + (y - 12.) * 0.6)]);
+            }
+            path(&[(4., 4.), (20., 20.)]);
+        }
+        Icon::Exclude => {
+            box_at(3., 3., 18., 18.);
+            path(&[(8., 8.), (16., 16.)]);
+            path(&[(16., 8.), (8., 16.)]);
+        }
+        Icon::Only => {
+            box_at(3., 3., 18., 18.);
+            path(&[(7., 12.), (11., 16.), (17., 8.)]);
+        }
     }
-    if menu {
-        let a = response.rect.right_bottom() - egui::vec2(6.0, 5.0);
-        ui.painter().add(egui::Shape::convex_polygon(
-            vec![a - egui::vec2(3., 0.), a, a - egui::vec2(0., 3.)],
-            color,
-            Stroke::NONE,
-        ));
+}
+
+/// The small corner that says a button opens a menu.
+fn corner(ui: &Ui, response: &Response, color: Color32) {
+    let a = response.rect.right_bottom() - egui::vec2(6.0, 5.0);
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![a - egui::vec2(3., 0.), a, a - egui::vec2(0., 3.)],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// A toolbar's button where the screen is touched: its icon over its name, since there is
+/// no pointer to rest on it and be told. As high as a finger presses surely.
+pub struct TouchButton {
+    label: String,
+    icon: Icon,
+    selected: bool,
+    warn: bool,
+}
+impl TouchButton {
+    pub fn new(icon: Icon, label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            icon,
+            selected: false,
+            warn: false,
+        }
+    }
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+    /// Drawn in amber: something is missing that this button puts right.
+    pub fn warn(mut self, warn: bool) -> Self {
+        self.warn = warn;
+        self
+    }
+}
+impl Widget for TouchButton {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let font = egui::FontId::proportional(11.5);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(self.label.clone(), font, Color32::PLACEHOLDER);
+        let size = egui::vec2((galley.size().x + 14.0).max(52.0), 48.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                response.enabled(),
+                self.selected,
+                &self.label,
+            )
+        });
+        if ui.is_rect_visible(rect) {
+            let mut color = if self.selected {
+                ACCENT
+            } else if self.warn {
+                ui.visuals().warn_fg_color
+            } else {
+                TEXT
+            };
+            if !response.enabled() {
+                color = color.gamma_multiply(0.38);
+            }
+            if self.selected || response.is_pointer_button_down_on() {
+                ui.painter().rect_filled(rect, 8.0, SELECTED);
+            }
+            let at = egui::pos2(rect.center().x, rect.top() + 17.0);
+            paint(
+                ui,
+                egui::Rect::from_center_size(at, egui::vec2(22.0, 22.0)),
+                self.icon,
+                color,
+            );
+            let at = egui::pos2(
+                rect.center().x - galley.size().x / 2.0,
+                rect.bottom() - 5.0 - galley.size().y,
+            );
+            ui.painter().galley(at, galley, color);
+        }
+        response
     }
 }
 
@@ -567,7 +705,12 @@ impl Widget for ActionButton {
     }
 }
 fn decorate(ui: &Ui, response: Response, label: &str, selected: bool, menu: bool) -> Response {
-    paint(ui, &response, label, selected, menu);
+    let color = tint(&response, selected);
+    let rect = egui::Rect::from_center_size(response.rect.center(), egui::vec2(20.0, 20.0));
+    paint(ui, rect, icon(label), color);
+    if menu {
+        corner(ui, &response, color);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,

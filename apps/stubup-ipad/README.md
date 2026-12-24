@@ -23,7 +23,7 @@ check" below: nothing in the Simulator run can touch the screen.
 | Magnifier | Hold Shift | Rest a finger or the pencil on the sheet: it comes up clear of your hand with a cross where you are aiming. Slide to aim, lift to place. |
 | Gestures | | Three fingers swept left undo, swept right redo. Two taps of a finger that is not drawing show the whole sheet, or from the whole sheet a closer look. The pencil tapped twice on its side goes to Select and back. |
 | Tools | A Measure menu, a Regions menu | A button each: **Line**, **Area**, **Volume**, **Cut-out**. Under the tools, a row for what the one in hand can be told: its shape, the kind of region, **Finish**. |
-| Held keys | Shift, Alt, Backspace, Delete | Buttons in that row: **Square**, **No snap**, **Undo point**, **Delete**. A keyboard attached to the iPad works as on the desktop, with the keys from Settings. |
+| Held keys | Shift, Alt, Backspace, Delete | Buttons in that row: **Straight**, **No snap**, **Undo point**, **Delete**. A keyboard attached to the iPad works as on the desktop, with the keys from Settings. |
 | Scale | In the toolbar | A button showing the sheet's scale (amber when it has none) opens a window to set it and the unit. |
 | A row's menu | Right-click | A **•••** button on each sheet and item. |
 | Sizes | | Buttons 44 points high. Words 17 points, or smaller or larger in **Settings ▸ Words**. |

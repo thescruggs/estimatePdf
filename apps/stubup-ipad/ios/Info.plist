@@ -126,6 +126,9 @@
 		<string>UIInterfaceOrientationPortrait</string>
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 	</array>
+	<!-- The app is dark whatever the device is set to, so the status bar is drawn light. -->
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<!-- A trackpad or mouse on the iPad is a pointer, not a finger. -->
