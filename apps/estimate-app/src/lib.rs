@@ -1257,7 +1257,9 @@ impl App {
 
     pub fn set_context(&mut self, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
-        if !self.platform.touch {
+        if self.platform.touch {
+            theme::install_touch(ctx);
+        } else {
             theme::install(ctx);
         }
         self.style(ctx);
@@ -3833,11 +3835,13 @@ impl eframe::App for App {
         panels::dock(self, ui, bars::Edge::Left);
         panels::dock(self, ui, bars::Edge::Right);
         let sheet = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(if theme::desktop(ui.ctx()) {
-                theme::BACKGROUND
-            } else {
-                egui::Color32::from_gray(if self.dark { 44 } else { 70 })
-            }))
+            .frame(
+                egui::Frame::NONE.fill(if self.platform.touch || theme::desktop(ui.ctx()) {
+                    theme::BACKGROUND
+                } else {
+                    egui::Color32::from_gray(if self.dark { 44 } else { 70 })
+                }),
+            )
             .show(ui, |ui| canvas::show(self, ui));
         self.bar_move.sheet = Some(sheet.response.rect);
         panels::moving_bar(self, ui);
