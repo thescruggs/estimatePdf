@@ -670,6 +670,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             resp.drag_stopped_by(PointerButton::Primary),
         )
     };
+    // What is offered over the sheet is put away by a tap beside it, which does nothing else.
+    let click = if click.is_some() && (app.offer.is_some() || app.palette.is_some()) {
+        app.offer = None;
+        app.palette = None;
+        None
+    } else {
+        click
+    };
     match app.tool {
         Tool::Select => {
             if let Some(pos) = click {
@@ -752,7 +760,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         Tool::Count => {
             if let Some(pos) = click {
-                app.click_count(app.view.to_page(pos));
+                app.tap_count(app.view.to_page(pos), pos);
             }
             // Dragging a highlight moves it.
             if !space

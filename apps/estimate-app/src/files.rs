@@ -135,6 +135,9 @@ pub enum Event {
     Opened(Vec<PathBuf>),
     /// The pencil was tapped twice on its side.
     PencilTap,
+    /// The pencil was squeezed: where it was held over the window, in points, if the system
+    /// could tell.
+    PencilSqueeze(Option<[f32; 2]>),
 }
 
 /// What the system itself offers for files where the dialogs library does not reach (an
@@ -215,6 +218,7 @@ pub fn events(app: &mut App) {
                 app.take_in(paths);
             }
             Event::PencilTap => app.pencil_tapped(),
+            Event::PencilSqueeze(at) => app.pencil_squeezed(at.map(|[x, y]| egui::pos2(x, y))),
         }
     }
 }

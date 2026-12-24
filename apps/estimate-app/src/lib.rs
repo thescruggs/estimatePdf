@@ -911,6 +911,10 @@ pub struct App {
     pub text_size: TextSize,
     /// The tool that was in hand before the pencil's tap chose Select.
     tool_before: Option<Tool>,
+    /// A count of another item was tapped while counting: which to go on with is asked.
+    pub offer: Option<Offer>,
+    /// The tools are offered beside the pencil, which was squeezed: where on the screen.
+    pub palette: Option<egui::Pos2>,
     /// The app's files are kept in iCloud Drive, where the system offers it; whether it
     /// does; and the folder on the device that they are kept in otherwise.
     pub in_cloud: bool,
@@ -919,6 +923,18 @@ pub struct App {
     /// The screen is narrow (a phone, or a slice of a tablet's): one row of buttons at the
     /// top, the tools at the bottom, and the lists over the lower half of the sheet.
     pub compact: bool,
+}
+
+/// A tap with Add / remove on a count that is another item's: nothing is changed until it
+/// is said which item is meant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Offer {
+    /// The item whose count was tapped.
+    pub item: u64,
+    pub sheet: u64,
+    /// Where, on the sheet and on the screen.
+    pub at: Point,
+    pub pos: egui::Pos2,
 }
 
 /// What the computer the window is on is like. A desktop to begin with.
@@ -1210,6 +1226,8 @@ impl App {
             scale_open: false,
             text_size: TextSize::default(),
             tool_before: None,
+            offer: None,
+            palette: None,
             in_cloud: false,
             cloud_there: false,
             home: None,
@@ -2534,6 +2552,68 @@ impl App {
     }
 
     /// A click with the Add / remove tool.
+    /// A tap with Add / remove. On the count of another item than the one being counted it
+    /// asks which is meant (`pos` is where on the screen), since adding there is seldom it.
+    pub fn tap_count(&mut self, at: Point, pos: egui::Pos2) {
+        let Some(sheet) = self.current else {
+            return;
+        };
+        let counted = |job: &Job, id: u64| {
+            job.mark_at(id, sheet, at, job.mark_radius(id))
+                .is_some_and(|m| !m.excluded)
+        };
+        let active = self
+            .active
+            .filter(|id| self.job.item(*id).is_some_and(|i| i.what() == Kind::Count));
+        // The item's own count under the tap is taken off, as ever.
+        let own = active.is_some_and(|id| counted(&self.job, id));
+        let other = self
+            .job
+            .items
+            .iter()
+            .filter(|i| Some(i.id) != active && !i.hidden)
+            .find(|i| counted(&self.job, i.id))
+            .map(|i| (i.id, i.name.clone()));
+        match (own, other, active) {
+            (false, Some((item, _)), Some(_)) => {
+                self.offer = Some(Offer {
+                    item,
+                    sheet,
+                    at,
+                    pos,
+                });
+            }
+            // Nothing was being counted: what was tapped is.
+            (false, Some((item, name)), None) => {
+                self.active = Some(item);
+                self.say(format!("{name}. Tap to add to its count or take away."));
+            }
+            _ => self.click_count(at),
+        }
+    }
+
+    /// Make an item the one being worked on, with a tool in hand that suits it.
+    pub fn activate(&mut self, id: u64) {
+        if !self.may_switch() {
+            return;
+        }
+        let Some(kind) = self.job.item(id).map(|i| i.what()) else {
+            return;
+        };
+        self.active = Some(id);
+        match (self.mode_for(kind), self.tool) {
+            (None, Tool::Measure | Tool::Trace) => self.set_tool(Tool::Count),
+            (Some(mode), Tool::Trace) if kind == Kind::Length => self.mode = mode,
+            (Some(mode), Tool::Symbol | Tool::Count | Tool::Measure | Tool::Trace) => {
+                self.set_mode(mode)
+            }
+            (Some(mode), _) => self.mode = mode,
+            (None, _) => {}
+        }
+        // Choosing the tool may have chosen an item of its own.
+        self.active = Some(id);
+    }
+
     pub fn click_count(&mut self, at: Point) {
         let (Some(sheet), Some(item)) = (self.current, self.active_of(Kind::Count)) else {
             return;
@@ -3387,6 +3467,15 @@ impl App {
 
     /// The pencil was tapped twice on its side: between the tool in hand and Select, as
     /// between a pen and its eraser.
+    /// The pencil was squeezed: the tools are offered where it is held (`at`, where the
+    /// system says), or put away if they were out.
+    pub fn pencil_squeezed(&mut self, at: Option<egui::Pos2>) {
+        self.palette = match self.palette {
+            Some(_) => None,
+            None => Some(at.unwrap_or(self.view.rect.center())),
+        };
+    }
+
     pub fn pencil_tapped(&mut self) {
         if !self.may_switch() {
             return;
@@ -3845,6 +3934,7 @@ impl eframe::App for App {
             .show(ui, |ui| canvas::show(self, ui));
         self.bar_move.sheet = Some(sheet.response.rect);
         panels::moving_bar(self, ui);
+        panels::over_sheet(self, ui);
         panels::dialogs(self, ui);
         panels::settings(self, ui);
         if self.platform.touch {

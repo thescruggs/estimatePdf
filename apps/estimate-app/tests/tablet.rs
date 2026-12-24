@@ -958,3 +958,109 @@ fn the_status_bar_and_home_indicator_are_kept_clear() {
     shot(&mut h, "edges");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// With the list put away, the item being worked on is shown over the sheet and another is
+/// chosen there. A tap with Add / remove on another item's count asks which is meant. A
+/// squeezed pencil is offered the tools where it is held.
+#[test]
+fn what_is_in_hand_is_shown_and_changed_over_the_sheet() {
+    use takeoff::job::Kind;
+    let (mut h, dir) = tablet("over");
+    let pdf = dir.join("Job 12").join("E-101.pdf");
+    h.state_mut().add_files(&[pdf]);
+    settle(&mut h, "the sheet", |a| {
+        a.page().is_some() && a.view.rendered()
+    });
+    let count = |h: &Harness<'static, App>, id: u64| {
+        let marks = &h.state().job.item(id).unwrap().count().unwrap().marks;
+        marks.iter().filter(|m| !m.excluded).count()
+    };
+    let name = |h: &Harness<'static, App>, id: u64| h.state().job.item(id).unwrap().name.clone();
+
+    // Two items, each counted once, a little apart.
+    let s = h.state_mut();
+    s.show_list = false;
+    let first = s.new_item(Kind::Count).unwrap();
+    s.active = Some(first);
+    s.set_tool(Tool::Count);
+    h.run_steps(2);
+    let at = |h: &Harness<'static, App>, x: f64| h.state().view.to_screen([x, 120.0]);
+    let (one, two) = (at(&h, 120.0), at(&h, 260.0));
+    tap(&mut h, one, true);
+    let s = h.state_mut();
+    let second = s.new_item(Kind::Count).unwrap();
+    s.active = Some(second);
+    h.run_steps(2);
+    tap(&mut h, two, true);
+    assert_eq!((count(&h, first), count(&h, second)), (1, 1));
+    let (first_name, second_name) = (name(&h, first), name(&h, second));
+
+    // The item in hand is named over the sheet, with its quantity.
+    assert!(
+        h.query_by_label_contains(&format!("{second_name}  ·  1 ea"))
+            .is_some()
+    );
+    shot(&mut h, "tablet-working-on");
+
+    // A tap on the other item's count changes nothing: it asks.
+    tap(&mut h, one, true);
+    assert_eq!((count(&h, first), count(&h, second)), (1, 1));
+    assert_eq!(h.state().offer.map(|o| o.item), Some(first));
+    shot(&mut h, "tablet-offer");
+    // A tap beside the question puts it away, and counts nothing.
+    let beside = at(&h, 40.0);
+    tap(&mut h, beside, true);
+    assert!(h.state().offer.is_none());
+    assert_eq!((count(&h, first), count(&h, second)), (1, 1));
+
+    // Going on with the item that was tapped.
+    tap(&mut h, one, true);
+    press(&mut h, &format!("Switch to {first_name}"));
+    assert_eq!(h.state().active, Some(first));
+    assert!(h.state().offer.is_none());
+    assert_eq!(h.state().tool, Tool::Count);
+    assert!(
+        h.query_by_label_contains(&format!("{first_name}  ·  1 ea"))
+            .is_some()
+    );
+
+    // Or adding to the one in hand all the same.
+    tap(&mut h, two, true);
+    assert_eq!(h.state().offer.map(|o| o.item), Some(second));
+    press(&mut h, &format!("Add to {first_name} here"));
+    assert_eq!((count(&h, first), count(&h, second)), (2, 1));
+    // Its own count under a tap is taken off, as ever, without asking.
+    tap(&mut h, one, true);
+    assert!(h.state().offer.is_none());
+    assert_eq!(count(&h, first), 1);
+
+    // Another item is chosen from the one shown over the sheet, and pressing there counts
+    // nothing on the sheet under it.
+    h.get_by_label_contains(&format!("{first_name}  ·  "))
+        .click();
+    h.run_steps(3);
+    shot(&mut h, "tablet-working-on-open");
+    h.get_by_label(&second_name).click();
+    h.run_steps(3);
+    assert_eq!(h.state().active, Some(second));
+    assert_eq!((count(&h, first), count(&h, second)), (1, 1));
+
+    // A squeeze offers the tools where the pencil is; choosing one puts them away.
+    let held = at(&h, 200.0);
+    h.state_mut().pencil_squeezed(Some(held));
+    h.run_steps(3);
+    shot(&mut h, "tablet-pencil-tools");
+    assert_eq!(h.get_all_by_label("Line").count(), 2);
+    let offered = h.get_all_by_label("Line").last().unwrap().rect();
+    assert!(offered.center().distance(held) < 260.0, "{offered:?}");
+    h.get_all_by_label("Line").last().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(h.state().tool, Tool::Measure);
+    assert!(h.state().palette.is_none());
+    // Squeezed again with them out, they are put away.
+    h.state_mut().pencil_squeezed(None);
+    assert!(h.state().palette.is_some());
+    h.state_mut().pencil_squeezed(None);
+    assert!(h.state().palette.is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -21,7 +21,7 @@ check" below: nothing in the Simulator run can touch the screen.
 | Drawing on the sheet | The mouse | A finger, until an Apple Pencil touches the screen; from then on the pencil draws and one finger moves the sheet. **Settings ▸ Pencil and fingers** fixes it either way. |
 | Moving the sheet | Scroll, middle or right drag, Space | Two fingers move and pinch-zoom it, always. One finger too, when the pencil draws or with **Select**. |
 | Magnifier | Hold Shift | Rest a finger or the pencil on the sheet: it comes up clear of your hand with a cross where you are aiming. Slide to aim, lift to place. |
-| Gestures | | Three fingers swept left undo, swept right redo. Two taps of a finger that is not drawing show the whole sheet, or from the whole sheet a closer look. The pencil tapped twice on its side goes to Select and back. |
+| Gestures | | Three fingers swept left undo, swept right redo. Two taps of a finger that is not drawing show the whole sheet, or from the whole sheet a closer look. The pencil tapped twice on its side goes to Select and back. A pencil that can be squeezed (Apple Pencil Pro) brings up the tools where it is held, unless Settings ▸ Apple Pencil has squeezing do nothing or run a shortcut. |
 | Tools | A Measure menu, a Regions menu | A button each: **Line**, **Area**, **Volume**, **Cut-out**. Under the tools, a row for what the one in hand can be told: its shape, the kind of region, **Finish**. |
 | Held keys | Shift, Alt, Backspace, Delete | Buttons in that row: **Straight**, **No snap**, **Undo point**, **Delete**. A keyboard attached to the iPad works as on the desktop, with the keys from Settings. |
 | Scale | In the toolbar | A button showing the sheet's scale (amber when it has none) opens a window to set it and the unit. |
