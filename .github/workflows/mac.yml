@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: estimatePdf
+          # Every commit, not the last alone: the build number is how many there are.
+          fetch-depth: 0
       - uses: actions/checkout@v4
         with:
           repository: thescruggs/pdfcraft
@@ -42,8 +44,6 @@ jobs:
       - name: App and .dmg, ad-hoc signed
         if: ${{ !inputs.sign }}
         working-directory: estimatePdf
-        env:
-          STUBUP_BUILD: ${{ github.run_number }}
         run: apps/estimate-app/macos/build.sh
       - name: Signing files
         if: inputs.sign
@@ -82,7 +82,6 @@ jobs:
           STUBUP_ASC_KEY: ${{ runner.temp }}/asc.p8
           STUBUP_ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           STUBUP_ASC_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
-          STUBUP_BUILD: ${{ github.run_number }}
         run: apps/estimate-app/macos/build.sh
       - uses: actions/upload-artifact@v4
         with:

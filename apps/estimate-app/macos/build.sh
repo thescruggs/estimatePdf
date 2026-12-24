@@ -10,7 +10,8 @@
 # Optional:
 #   STUBUP_ARCH       universal (default: Apple silicon and Intel), arm64 or x86_64
 #   STUBUP_BUNDLE_ID  default org.thescruggs.stubup.mac
-#   STUBUP_BUILD      the build number, default 1
+#   STUBUP_BUILD      the build number, default the number of commits: the same on any
+#                     machine, and higher after each commit (TestFlight wants it to rise)
 # To sign for other Macs (from your Apple Developer account):
 #   STUBUP_IDENTITY   the certificate's name, as `security find-identity -v -p codesigning`
 #                     prints it ("Developer ID Application: Name (ID)")
@@ -25,7 +26,7 @@ set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
 bundle_id="${STUBUP_BUNDLE_ID:-org.thescruggs.stubup.mac}"
-build="${STUBUP_BUILD:-1}"
+build="${STUBUP_BUILD:-$(git -C "$(dirname "$0")" rev-list --count HEAD 2>/dev/null || echo 1)}"
 arch="${STUBUP_ARCH:-universal}"
 identity="${STUBUP_IDENTITY:-}"
 # The whole version, for the .dmg's name, like the other releases.
