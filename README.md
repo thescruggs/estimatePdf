@@ -83,7 +83,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ### macOS (11 Big Sur or later, Apple silicon and Intel)
 
-1. Download `StubUp-0.1.0-alpha.15-macos-universal.dmg`.
+1. Download `StubUp-0.1.0-alpha.16-macos-universal.dmg`.
 2. Open it and drag **StubUp** onto **Applications**.
 3. Open StubUp from Applications.
 
