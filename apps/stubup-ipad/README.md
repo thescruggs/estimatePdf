@@ -76,7 +76,7 @@ apps/stubup-ipad/ios/build.sh sim
 3. Install it with the command the script prints.
 
 **For TestFlight:** the same with a distribution certificate and an App Store profile, and
-`build.sh ipa`; upload the `.ipa` with Transporter. Each upload needs a new `STUBUP_BUILD`.
+`build.sh ipa`; upload the `.ipa` with Transporter. The build number is the number of commits, so each upload needs a new commit (or set `STUBUP_BUILD`).
 
 **Without a Mac:** `.github/workflows/ipad.yml` does the same on GitHub's Mac runners. It is
 started by hand (Actions ▸ iPad build ▸ Run workflow) and never by a push. `sim` gives an

@@ -12,7 +12,8 @@
 #   STUBUP_TEAM       the ten-character Team ID
 # Optional:
 #   STUBUP_BUNDLE_ID  default org.thescruggs.stubup
-#   STUBUP_BUILD      the build number, default 1 (TestFlight wants a new one each upload)
+#   STUBUP_BUILD      the build number, default the number of commits: the same on any
+#                     machine, and higher after each commit (TestFlight wants it to rise)
 #
 # NOT YET RUN ON A MAC: written from the documentation, on Linux. Expect to adjust it.
 set -eu
@@ -21,7 +22,7 @@ kind="${1:-sim}"
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
 bundle_id="${STUBUP_BUNDLE_ID:-org.thescruggs.stubup}"
-build="${STUBUP_BUILD:-1}"
+build="${STUBUP_BUILD:-$(git -C "$(dirname "$0")" rev-list --count HEAD 2>/dev/null || echo 1)}"
 # 0.1.0-alpha.14 -> 0.1.0: an App Store version is three numbers.
 version="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' "$root/Cargo.toml" | head -1)"
 
