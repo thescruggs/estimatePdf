@@ -116,7 +116,10 @@ pub fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     // ---- the keys that keep their jobs ----
     let pressed = |ui: &mut egui::Ui, k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
     if pressed(ui, Key::Escape) {
-        if !app.measure.is_empty() {
+        if app.offer.is_some() || app.palette.is_some() {
+            app.offer = None;
+            app.palette = None;
+        } else if !app.measure.is_empty() {
             app.measure.clear();
         } else if !app.calibrate.is_empty() {
             app.calibrate.clear();
@@ -265,7 +268,8 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                     RichText::new(
                         "When the pencil draws, one finger moves the sheet. Two fingers always \
                          move and zoom it. Rest a touch on the sheet to magnify under it, then \
-                         slide to aim and lift to place.",
+                         slide to aim and lift to place. Squeeze a pencil that can be squeezed \
+                         for the tools.",
                     )
                     .small()
                     .weak(),
@@ -880,6 +884,199 @@ pub fn share_window(app: &mut App, ui: &mut egui::Ui) {
         }
     } else if !open {
         app.share_open = false;
+    }
+}
+
+/// An item's colour, as a small square beside its name.
+fn swatch(ui: &mut egui::Ui, color: [u8; 3]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 3.0, Color32::from_rgb(color[0], color[1], color[2]));
+}
+
+/// The items, to choose one to work on: each with its colour and its quantity. Only those
+/// of `kind`, if one is given. The one chosen.
+fn item_picker(app: &mut App, ui: &mut egui::Ui, kind: Option<Kind>) -> Option<u64> {
+    let totals = app.totals();
+    let unit = app.job.unit;
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for item in &app.job.items {
+                let what = item.what();
+                if kind.is_some_and(|k| k != what) {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    swatch(ui, item.color);
+                    if ui
+                        .selectable_label(app.active == Some(item.id), &item.name)
+                        .clicked()
+                    {
+                        chosen = Some(item.id);
+                    }
+                    ui.label(
+                        RichText::new(quantity_text(&totals, unit, item.id, what, None)).weak(),
+                    );
+                });
+            }
+        });
+    chosen
+}
+
+/// What is shown over the sheet: the item being worked on while the list is put away, the
+/// question a tap on another item's count asks, and the tools beside a squeezed pencil.
+pub fn over_sheet(app: &mut App, ui: &mut egui::Ui) {
+    if app.dialog.is_some() || app.browser.is_some() {
+        app.offer = None;
+        app.palette = None;
+        return;
+    }
+    working_on(app, ui);
+    offer(app, ui);
+    palette(app, ui);
+}
+
+/// The item being worked on, in a corner of the sheet while the list is put away: pressed,
+/// it is the items to choose another from.
+fn working_on(app: &mut App, ui: &mut egui::Ui) {
+    if app.show_list || app.current.is_none() || app.job.items.is_empty() {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let totals = app.totals();
+    let active = app.active.and_then(|id| app.job.item(id)).map(|i| {
+        let total = quantity_text(&totals, app.job.unit, i.id, i.what(), None);
+        (i.color, format!("{}  ·  {total}", i.name))
+    });
+    let mut chosen = None;
+    egui::Area::new(egui::Id::new("working-on"))
+        .order(egui::Order::Middle)
+        .movable(false)
+        .sense(egui::Sense::click())
+        .pivot(Align2::RIGHT_TOP)
+        .fixed_pos(app.view.rect.right_top() + egui::vec2(-10.0, 10.0))
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let text = match &active {
+                            Some((color, text)) => {
+                                swatch(ui, *color);
+                                text.clone()
+                            }
+                            None => "No item chosen".to_string(),
+                        };
+                        ui.menu_button(text, |ui| {
+                            if let Some(id) = item_picker(app, ui, None) {
+                                chosen = Some(id);
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("The item being worked on. Press to choose another.");
+                    });
+                });
+        });
+    if let Some(id) = chosen {
+        app.activate(id);
+    }
+}
+
+/// A tap with Add / remove on another item's count: go on with that item, add to the one in
+/// hand all the same, or choose another.
+fn offer(app: &mut App, ui: &mut egui::Ui) {
+    let Some(o) = app.offer else {
+        return;
+    };
+    let names = |id: Option<u64>| {
+        id.and_then(|id| app.job.item(id))
+            .map(|i| (i.color, i.name.clone()))
+    };
+    let (Some((color, theirs)), Some((_, ours))) = (names(Some(o.item)), names(app.active)) else {
+        app.offer = None;
+        return;
+    };
+    if app.tool != Tool::Count || app.current != Some(o.sheet) {
+        app.offer = None;
+        return;
+    }
+    enum Chosen {
+        Theirs,
+        Ours,
+        Other(u64),
+    }
+    let mut chosen = None;
+    let ctx = ui.ctx().clone();
+    egui::Area::new(egui::Id::new("offer"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .sense(egui::Sense::click())
+        .fixed_pos(o.pos + egui::vec2(14.0, 14.0))
+        .constrain_to(ctx.content_rect())
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    swatch(ui, color);
+                    ui.label(RichText::new(format!("This is counted as {theirs}.")).strong());
+                });
+                if ui.button(format!("Switch to {theirs}")).clicked() {
+                    chosen = Some(Chosen::Theirs);
+                }
+                if ui.button(format!("Add to {ours} here")).clicked() {
+                    chosen = Some(Chosen::Ours);
+                }
+                ui.menu_button("Count another item", |ui| {
+                    if let Some(id) = item_picker(app, ui, Some(Kind::Count)) {
+                        chosen = Some(Chosen::Other(id));
+                        ui.close();
+                    }
+                });
+            });
+        });
+    let Some(chosen) = chosen else {
+        return;
+    };
+    app.offer = None;
+    match chosen {
+        Chosen::Ours => app.click_count(o.at),
+        Chosen::Theirs | Chosen::Other(_) => {
+            let id = match chosen {
+                Chosen::Other(id) => id,
+                _ => o.item,
+            };
+            app.activate(id);
+            if let Some(name) = app.job.item(id).map(|i| i.name.clone()) {
+                app.status = format!("{name}. Tap to add to its count or take away.");
+            }
+        }
+    }
+}
+
+/// The tools, beside the pencil that was squeezed. Choosing one puts them away.
+fn palette(app: &mut App, ui: &mut egui::Ui) {
+    let Some(at) = app.palette else {
+        return;
+    };
+    let before = (app.tool, std::mem::discriminant(&app.mode), app.region);
+    let ctx = ui.ctx().clone();
+    egui::Area::new(egui::Id::new("pencil-tools"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .sense(egui::Sense::click())
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(at - egui::vec2(0.0, 24.0))
+        .constrain_to(ctx.content_rect())
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(400.0);
+                ui.horizontal_wrapped(|ui| tools_row(app, ui));
+            });
+        });
+    if before != (app.tool, std::mem::discriminant(&app.mode), app.region) {
+        app.palette = None;
     }
 }
 
@@ -2241,26 +2438,7 @@ fn items_body(app: &mut App, ui: &mut egui::Ui) {
     }
     for act in acts {
         match act {
-            Act::Activate(id) => {
-                if !app.may_switch() {
-                    continue;
-                }
-                app.active = Some(id);
-                // Keep the tool usable with the newly active item.
-                let Some(kind) = app.job.item(id).map(|i| i.what()) else {
-                    continue;
-                };
-                match (app.mode_for(kind), app.tool) {
-                    (None, Tool::Measure | Tool::Trace) => app.set_tool(Tool::Count),
-                    (Some(mode), Tool::Trace) if kind == Kind::Length => app.mode = mode,
-                    (Some(mode), Tool::Symbol | Tool::Count | Tool::Measure | Tool::Trace) => {
-                        app.set_mode(mode)
-                    }
-                    (Some(mode), _) => app.mode = mode,
-                    (None, _) => {}
-                }
-                app.active = Some(id);
-            }
+            Act::Activate(id) => app.activate(id),
             Act::Delete(id) => app.remove_item(id),
             Act::Recount(id) => app.start_count(id),
             Act::Show(id) => app.show_sheet(id),

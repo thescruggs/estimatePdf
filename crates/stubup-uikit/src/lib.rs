@@ -155,6 +155,29 @@ define_class!(
             pencil();
         }
 
+        /// The pencil was squeezed (one that can be, since iPadOS 17.5).
+        #[unsafe(method(pencilInteraction:didReceiveSqueeze:))]
+        fn pencil_squeeze(&self, _interaction: &AnyObject, squeeze: &AnyObject) {
+            // 2 is "ended": the squeeze was let go.
+            let phase: usize = unsafe { msg_send![squeeze, phase] };
+            if phase != 2 {
+                return;
+            }
+            // 0 is "ignore", and 6 a shortcut of the system's, which it runs itself.
+            let action: isize =
+                unsafe { msg_send![class!(UIPencilInteraction), preferredSqueezeAction] };
+            if action == 0 || action == 6 {
+                return;
+            }
+            // Where the pencil is held over the view, if it is near enough to be told.
+            let pose: Option<Retained<AnyObject>> = unsafe { msg_send![squeeze, hoverPose] };
+            let at = pose.map(|pose| {
+                let at: CGPoint = unsafe { msg_send![&*pose, location] };
+                [at.x as f32, at.y as f32]
+            });
+            tell(Event::PencilSqueeze(at));
+        }
+
         /// Something is being dragged over the window: whether it is anything for the app.
         #[unsafe(method(dropInteraction:canHandleSession:))]
         fn can_drop(&self, _interaction: &AnyObject, session: &AnyObject) -> bool {
