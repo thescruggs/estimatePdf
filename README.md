@@ -1,4 +1,4 @@
-# StubUp
+# ![StubUp](docs/brand/measured-run/wordmark.png)
 
 *(Called Takeoff until now. The repository, the programs `estimate-app` and `estimate`, and the
 release files still carry the earlier names.)*
@@ -9,6 +9,8 @@ by hand, set each sheet's scale, and measure runs of conduit or pipe by size.
 It reads the vector linework that CAD-exported ("non-scanned") PDFs contain, so counts and
 lengths are computed from exact geometry, not from pixels. Scanned sheets have no linework: you
 can still calibrate and measure them by hand, but symbols on them are not found automatically.
+
+![An orange conduit run traced over a floor plan](docs/brand/measured-run/plan-artwork.png)
 
 > **Alpha.** Version 0.1.0-alpha.16. Expect rough edges, save often, and check quantities before
 > relying on them.
@@ -712,3 +714,6 @@ licences. [`licenses/NOTICE`](licenses/NOTICE) lists them; the licence texts are
 [`licenses/`](licenses), and every Rust library built in is listed in
 [`licenses/THIRD-PARTY-CRATES.txt`](licenses/THIRD-PARTY-CRATES.txt). Each release archive
 carries the same folder. StubUp does not use the ArtCraft name or logos, which are trademarks.
+
+The Measured Run icon, wordmark and plan artwork are in
+[`docs/brand/measured-run/`](docs/brand/measured-run/README.md).

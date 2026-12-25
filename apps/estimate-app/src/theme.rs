@@ -846,6 +846,6 @@ mod tests {
             icon.width as usize * icon.height as usize * 4
         );
         assert!(icon.rgba.chunks_exact(4).any(|p| p[3] == 0));
-        assert!(icon.rgba.chunks_exact(4).any(|p| p == [0, 159, 255, 255]));
+        assert!(icon.rgba.chunks_exact(4).any(|p| p == [255, 121, 0, 255]));
     }
 }
