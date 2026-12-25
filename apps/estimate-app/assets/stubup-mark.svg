@@ -1,7 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
-  <title>StubUp — conduit stub-up</title>
-  <path d="M48 184H104C144 184 176 152 176 112V56" stroke="#009fff" stroke-width="32" stroke-linecap="butt"/>
-  <ellipse cx="176" cy="56" rx="16" ry="6" fill="#3db4ff"/>
-  <ellipse cx="176" cy="56" rx="10" ry="3" fill="#090b0f"/>
-  <path d="M44 218H212" stroke="#808a99" stroke-width="4" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">StubUp Measured Run mark</title>
+  <path d="M46 201h94a53 53 0 0 0 53-53V51" fill="none" stroke="#ff7900" stroke-width="17"/>
+  <g fill="#202227" stroke="#fff" stroke-width="6">
+    <rect x="36" y="191" width="20" height="20"/>
+    <rect x="183" y="41" width="20" height="20"/>
+  </g>
 </svg>

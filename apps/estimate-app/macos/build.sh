@@ -98,8 +98,8 @@ copyright="$(grep -m1 '^Copyright' "$root/LICENSE-MIT")"
 plist "Set :NSHumanReadableCopyright '$copyright'"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-# The icon, from the one picture the iPad app has (a placeholder).
-picture="$root/apps/stubup-ipad/ios/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+# The icon: the Measured Run tile on Apple's grid (824 px inside 1024), see assets/README.md.
+picture="$root/apps/estimate-app/macos/icon-1024.png"
 mkdir -p "$out/StubUp.iconset"
 for size in 16 32 128 256 512; do
 	sips -z "$size" "$size" "$picture" --out "$out/StubUp.iconset/icon_${size}x$size.png" >/dev/null

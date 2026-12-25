@@ -149,7 +149,6 @@ In the order that would change the most if it fails:
   the pencil is ignored.
 - Whether the takeoff is saved in time when the app is left depends on the app being told so
   before it is suspended; the 20-second save does not depend on it.
-- The icon is a placeholder.
 
 ## Where the code is
 

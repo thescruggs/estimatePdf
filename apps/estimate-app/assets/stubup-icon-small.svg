@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">StubUp Measured Run, small sizes</title>
+  <rect width="256" height="256" rx="32" fill="#202227"/>
+  <path d="M56 200h88a56 56 0 0 0 56-56V56" fill="none" stroke="#ff7900" stroke-width="32"/>
+  <g fill="#202227" stroke="#fff" stroke-width="16">
+    <rect x="40" y="184" width="32" height="32"/>
+    <rect x="184" y="40" width="32" height="32"/>
+  </g>
+</svg>
