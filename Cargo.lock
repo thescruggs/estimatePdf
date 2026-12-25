@@ -1320,7 +1320,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "estimate-app"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "eframe",
  "egui",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-cli"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "clap",
  "serde",
@@ -3637,7 +3637,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stubup-appkit"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -3646,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "stubup-ipad"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "eframe",
  "egui",
@@ -3657,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "stubup-uikit"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "block2 0.6.2",
  "egui",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "hayro",
  "kurbo",

@@ -12,7 +12,7 @@ can still calibrate and measure them by hand, but symbols on them are not found 
 
 ![An orange conduit run traced over a floor plan](docs/brand/measured-run/plan-artwork.png)
 
-> **Alpha.** Version 0.1.0-alpha.16. Expect rough edges, save often, and check quantities before
+> **Alpha.** Version 0.1.0-alpha.17. Expect rough edges, save often, and check quantities before
 > relying on them.
 
 ## Screenshots
@@ -52,7 +52,7 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 
 ### Windows (64-bit, Windows 10 or later)
 
-1. Download `takeoff-0.1.0-alpha.16-windows-x64.zip`.
+1. Download `takeoff-0.1.0-alpha.17-windows-x64.zip`.
 2. Right-click it, choose **Extract All…**, and pick a folder (for example `C:\StubUp`).
 3. Double-click `estimate-app.exe`.
 4. The program is not code-signed, so the first run shows "Windows protected your PC". Choose
@@ -61,15 +61,15 @@ it and run. Each archive holds the viewer (`estimate-app`), the command-line too
 To open drawings straight away, drag PDF files onto `estimate-app.exe`, or from a terminal:
 
 ```powershell
-cd C:\StubUp\takeoff-0.1.0-alpha.16-windows-x64
+cd C:\StubUp\takeoff-0.1.0-alpha.17-windows-x64
 .\estimate-app.exe C:\Drawings\E-101.pdf C:\Drawings\E-102.pdf
 ```
 
 ### Linux (64-bit, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later)
 
 ```sh
-tar -xzf takeoff-0.1.0-alpha.16-linux-x64.tar.gz
-cd takeoff-0.1.0-alpha.16-linux-x64
+tar -xzf takeoff-0.1.0-alpha.17-linux-x64.tar.gz
+cd takeoff-0.1.0-alpha.17-linux-x64
 ./estimate-app ~/drawings/*.pdf
 ```
 
